@@ -2,5 +2,9 @@
     <qresource prefix="/shaders">
         <file>world.vert</file>
         <file>world.frag</file>
+        <file>debug_aabb.vert</file>
+        <file>debug_aabb.frag</file>
+        <file>debug_line.vert</file>
+        <file>debug_line.frag</file>
     </qresource>
 </RCC>

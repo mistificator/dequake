@@ -1,4 +1,5 @@
 #include "ViewportWidget.hpp"
+#include "RayPicker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,9 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QWheelEvent>
+
+#include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 
 namespace dequake::app {
 
@@ -21,11 +25,12 @@ ViewportWidget::ViewportWidget(QWidget* parent)
     last_frame_ns_ = clock_.nsecsElapsed();
 
     connect(&frame_timer_, &QTimer::timeout, this, &ViewportWidget::TickFrame);
-    frame_timer_.start(16); // ~60 Гц цикл обновления камеры
+    frame_timer_.start(16);
 }
 
 ViewportWidget::~ViewportWidget() {
     makeCurrent();
+    aabb_renderer_.Destroy();
     world_renderer_.Destroy();
     doneCurrent();
 }
@@ -57,14 +62,53 @@ void ViewportWidget::ReloadTextures(bool prefer_hd) {
     }
 }
 
-void ViewportWidget::SetUseTextures(bool enabled) {
-    render_settings_.use_textures = enabled;
+void ViewportWidget::SetEntityBoxes(std::vector<config::EntityBox> boxes) {
+    selected_entity_index_ = -1;
+    if (gl_initialized_) {
+        makeCurrent();
+        aabb_renderer_.SetBoxes(std::move(boxes));
+        doneCurrent();
+        update();
+    } else {
+        pending_boxes_ = std::move(boxes);
+    }
+}
+
+void ViewportWidget::SetSelectedEntity(int entity_index) {
+    if (selected_entity_index_ == entity_index) {
+        return;
+    }
+    selected_entity_index_ = entity_index;
     update();
 }
 
-void ViewportWidget::SetNearestFiltering(bool enabled) {
-    render_settings_.nearest_filtering = enabled;
-    update();
+void ViewportWidget::FocusOnEntity(int entity_index) {
+    const auto& boxes = aabb_renderer_.Boxes();
+    const auto it = std::find_if(boxes.begin(), boxes.end(), [entity_index](const config::EntityBox& b) {
+        return b.entity_index == entity_index;
+    });
+    if (it == boxes.end()) {
+        return;
+    }
+
+    const glm::vec3 center = it->Center();
+    const float diag = glm::length(it->Size());
+    const float dist = std::clamp(diag * 1.45f, 96.0f, 420.0f);
+
+    // Сохраняем текущий горизонтальный ракурс камеры, приподнимая точку обзора
+    glm::vec3 fwd = camera_.Forward();
+    glm::vec3 horiz(-fwd.x, -fwd.y, 0.0f);
+    if (glm::length(horiz) < 0.05f) {
+        horiz = glm::vec3(-1.0f, -1.0f, 0.0f);
+    }
+    const glm::vec3 offset_dir = glm::normalize(glm::normalize(horiz) + glm::vec3(0.0f, 0.0f, 0.45f));
+    const glm::vec3 cam_pos = center + offset_dir * dist;
+
+    const glm::vec3 look_dir = glm::normalize(center - cam_pos);
+    const float yaw_deg = glm::degrees(std::atan2(look_dir.y, look_dir.x));
+    const float pitch_deg = glm::degrees(std::asin(std::clamp(look_dir.z, -1.0f, 1.0f)));
+
+    SetCameraPose(cam_pos, yaw_deg, pitch_deg);
 }
 
 void ViewportWidget::SetCameraPose(const glm::vec3& position, float yaw_deg, float pitch_deg) {
@@ -88,9 +132,41 @@ void ViewportWidget::SetShowUvGrid(bool enabled) {
     update();
 }
 
+void ViewportWidget::SetUseTextures(bool enabled) {
+    render_settings_.use_textures = enabled;
+    update();
+}
+
+void ViewportWidget::SetNearestFiltering(bool enabled) {
+    render_settings_.nearest_filtering = enabled;
+    update();
+}
+
+void ViewportWidget::SetEntitiesVisible(bool enabled) {
+    entity_settings_.enabled = enabled;
+    update();
+}
+
+void ViewportWidget::SetShowEntityDirections(bool enabled) {
+    entity_settings_.show_directions = enabled;
+    update();
+}
+
+void ViewportWidget::SetEntityCategoryVisible(config::EntityCategory category, bool visible) {
+    const auto idx = static_cast<std::size_t>(category);
+    if (idx < entity_settings_.visible_categories.size()) {
+        entity_settings_.visible_categories[idx] = visible;
+        update();
+    }
+}
+
 void ViewportWidget::initializeGL() {
     if (!world_renderer_.Initialize()) {
         emit renderError(QString::fromStdString(world_renderer_.LastError()));
+        return;
+    }
+    if (!aabb_renderer_.Initialize()) {
+        emit renderError(QString::fromStdString(aabb_renderer_.LastError()));
         return;
     }
 
@@ -98,6 +174,10 @@ void ViewportWidget::initializeGL() {
     if (pending_geometry_) {
         world_renderer_.UploadGeometry(*pending_geometry_, tex_loader_.get(), prefer_hd_);
         pending_geometry_.reset();
+    }
+    if (pending_boxes_) {
+        aabb_renderer_.SetBoxes(std::move(*pending_boxes_));
+        pending_boxes_.reset();
     }
 }
 
@@ -118,7 +198,9 @@ void ViewportWidget::paintGL() {
     }
 
     if (gl_initialized_) {
-        world_renderer_.Render(camera_.ViewProjectionMatrix(), camera_.Position(), render_settings_);
+        const glm::mat4 vp = camera_.ViewProjectionMatrix();
+        world_renderer_.Render(vp, camera_.Position(), render_settings_);
+        aabb_renderer_.Render(vp, entity_settings_, selected_entity_index_);
     }
 
     ++fps_frames_;
@@ -159,10 +241,34 @@ void ViewportWidget::TickFrame() {
 
 void ViewportWidget::mousePressEvent(QMouseEvent* event) {
     setFocus(Qt::MouseFocusReason);
+
     if (event->button() == Qt::RightButton) {
         rmb_held_ = true;
         last_mouse_pos_ = event->position();
         setCursor(Qt::BlankCursor);
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton && gl_initialized_ && entity_settings_.enabled) {
+        const auto ray = render::RayPicker::BuildRayFromScreen(
+            static_cast<float>(event->position().x()),
+            static_cast<float>(event->position().y()),
+            static_cast<float>(width()),
+            static_cast<float>(height()),
+            camera_.ViewProjectionMatrix());
+
+        const auto hit = render::RayPicker::PickEntity(
+            ray,
+            aabb_renderer_.Boxes(),
+            entity_settings_.visible_categories,
+            selected_entity_index_);
+
+        const int picked = hit ? hit->entity_index : -1;
+        if (picked != selected_entity_index_) {
+            selected_entity_index_ = picked;
+            update();
+        }
+        emit entitySelected(selected_entity_index_);
     }
 }
 
@@ -195,7 +301,6 @@ void ViewportWidget::wheelEvent(QWheelEvent* event) {
 
 int ViewportWidget::NormalizeMoveKey(const QKeyEvent* event) noexcept {
 #ifdef _WIN32
-    // Поддержка WASD/QE независимо от активной раскладки (EN/RU)
     switch (event->nativeVirtualKey()) {
         case 'W': return Qt::Key_W;
         case 'S': return Qt::Key_S;
@@ -203,6 +308,7 @@ int ViewportWidget::NormalizeMoveKey(const QKeyEvent* event) noexcept {
         case 'D': return Qt::Key_D;
         case 'Q': return Qt::Key_Q;
         case 'E': return Qt::Key_E;
+        case 'F': return Qt::Key_F;
         default: break;
     }
 #endif
@@ -210,9 +316,23 @@ int ViewportWidget::NormalizeMoveKey(const QKeyEvent* event) noexcept {
 }
 
 void ViewportWidget::keyPressEvent(QKeyEvent* event) {
-    if (!event->isAutoRepeat()) {
-        pressed_keys_.insert(NormalizeMoveKey(event));
+    if (event->isAutoRepeat()) {
+        return;
     }
+
+    const int key = NormalizeMoveKey(event);
+    if (key == Qt::Key_F && selected_entity_index_ >= 0) {
+        FocusOnEntity(selected_entity_index_);
+        return;
+    }
+    if (key == Qt::Key_Escape && selected_entity_index_ >= 0) {
+        selected_entity_index_ = -1;
+        update();
+        emit entitySelected(-1);
+        return;
+    }
+
+    pressed_keys_.insert(key);
 }
 
 void ViewportWidget::keyReleaseEvent(QKeyEvent* event) {

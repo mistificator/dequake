@@ -1,6 +1,8 @@
 add_library(dequake_core STATIC
     config/ResourceConfig.hpp
     config/ResourceConfig.cpp
+    config/EntityDefRegistry.hpp
+    config/EntityDefRegistry.cpp
     io/BinaryReader.hpp
     vfs/IArchive.hpp
     vfs/PakArchive.hpp

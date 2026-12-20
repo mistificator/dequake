@@ -1,0 +1,45 @@
+{
+  "categories": {
+    "player":  { "color": [0.15, 0.95, 0.30], "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster": { "color": [0.95, 0.25, 0.20], "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "weapon":  { "color": [0.98, 0.80, 0.15], "mins": [-15, -15, -15], "maxs": [15, 15, 15] },
+    "item":    { "color": [0.20, 0.85, 0.95], "mins": [-15, -15, -15], "maxs": [15, 15, 15] },
+    "trigger": { "color": [0.75, 0.30, 0.95], "mins": [-8,  -8,  -8 ], "maxs": [8,  8,  8 ] },
+    "brush":   { "color": [0.30, 0.55, 0.95], "mins": [-8,  -8,  -8 ], "maxs": [8,  8,  8 ] },
+    "light":   { "color": [1.00, 0.95, 0.55], "mins": [-6,  -6,  -6 ], "maxs": [6,  6,  6 ] },
+    "logic":   { "color": [0.68, 0.72, 0.78], "mins": [-8,  -8,  -8 ], "maxs": [8,  8,  8 ] },
+    "other":   { "color": [0.85, 0.55, 0.85], "mins": [-8,  -8,  -8 ], "maxs": [8,  8,  8 ] }
+  },
+  "classes": {
+    "info_player_start":      { "category": "player",  "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "info_player_coop":       { "category": "player",  "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "info_player_deathmatch": { "category": "player",  "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+
+    "monster_soldier_light":  { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_soldier":        { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_soldier_ss":     { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_infantry":       { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_gunner":         { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_berserk":        { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_parasite":       { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 24] },
+    "monster_flyer":          { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_hover":          { "category": "monster", "mins": [-24, -24, -24], "maxs": [24, 24, 32] },
+    "monster_chick":          { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_brain":          { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_medic":          { "category": "monster", "mins": [-24, -24, -24], "maxs": [24, 24, 32] },
+    "monster_flipper":        { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32] },
+    "monster_floater":        { "category": "monster", "mins": [-24, -24, -24], "maxs": [24, 24, 32] },
+    "monster_mutant":         { "category": "monster", "mins": [-32, -32, -24], "maxs": [32, 32, 32] },
+    "monster_gladiator":      { "category": "monster", "mins": [-32, -32, -24], "maxs": [32, 32, 64] },
+    "monster_tank":           { "category": "monster", "mins": [-32, -32, -16], "maxs": [32, 32, 72] },
+    "monster_tank_commander": { "category": "monster", "mins": [-32, -32, -16], "maxs": [32, 32, 72] },
+    "monster_supertank":      { "category": "monster", "mins": [-64, -64, 0],   "maxs": [64, 64, 112] },
+    "monster_jorg":           { "category": "monster", "mins": [-80, -80, 0],   "maxs": [90, 90, 140] },
+    "monster_makron":         { "category": "monster", "mins": [-30, -30, 0],   "maxs": [30, 30, 90] },
+    "monster_boss2":          { "category": "monster", "mins": [-56, -56, 0],   "maxs": [56, 56, 80] },
+    "misc_insane":            { "category": "monster", "mins": [-16, -16, -24], "maxs": [16, 16, 32], "color": [1.0, 0.55, 0.15] },
+
+    "misc_explobox":          { "category": "item",    "mins": [-16, -16, 0],   "maxs": [16, 16, 40], "color": [0.95, 0.45, 0.10] },
+    "misc_deadsoldier":       { "category": "logic",   "mins": [-16, -16, 0],   "maxs": [16, 16, 16] }
+  }
+}

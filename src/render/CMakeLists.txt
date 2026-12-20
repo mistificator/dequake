@@ -5,6 +5,10 @@ add_library(dequake_render STATIC
     TextureCache.cpp
     WorldRenderer.hpp
     WorldRenderer.cpp
+    AabbRenderer.hpp
+    AabbRenderer.cpp
+    RayPicker.hpp
+    RayPicker.cpp
 )
 
 add_library(dequake::render ALIAS dequake_render)
