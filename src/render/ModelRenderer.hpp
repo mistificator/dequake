@@ -28,6 +28,7 @@ struct ModelRenderSettings {
     bool backface_culling = true;
     bool show_normals = false;
     bool nearest_filtering = false;
+    bool show_collision_meshes = false; // Отображать служебные Q4 *_collision / nodraw в каркасе
 };
 
 struct StudioHelperSettings {
@@ -36,6 +37,15 @@ struct StudioHelperSettings {
     bool show_q2_ref_box = true; // Эталонный бокс бойца Q2: [-16,-16,-24] .. [16,16,32] (32x32x56)
     float floor_z = -24.0f;      // -24 для моделей Q2/Q3, 0 для Q4 MD5
     float ref_box_z_offset = 0.0f;
+};
+
+struct MaterialDiagnostic {
+    std::string submesh_name;
+    std::string material_name;
+    std::string texture_path;
+    bool has_texture_path = false;
+    bool resolved = true;
+    bool is_non_visual = false;
 };
 
 class ModelRenderer : protected QOpenGLFunctions_4_5_Core {
@@ -53,11 +63,16 @@ public:
                         const textures::TextureLoader* tex_loader,
                         bool prefer_hd);
 
+    void ClearTextureCache();
+
     // Обновляет привязанные текстуры без пересоздания VBO/EBO (смена .skin Q3 или флага HD)
     void UpdateModelMaterials(ModelId id,
                               const std::vector<models::ModelMaterial>& materials,
                               const textures::TextureLoader* tex_loader,
-                              bool prefer_hd);
+                              bool prefer_hd,
+                              bool clear_cache = true);
+
+    std::vector<MaterialDiagnostic> GetModelDiagnostics(ModelId id) const;
 
     void DestroyModel(ModelId id);
     void ClearModels();
@@ -99,9 +114,10 @@ private:
         std::vector<GpuSubMesh> submeshes;
         std::vector<GLuint> material_textures;
         std::vector<glm::vec4> material_colors;
+        std::vector<bool> material_resolved;
+        std::vector<bool> material_non_visual;
         bool has_node_mesh_refs = false;
 
-        // Кэш последнего загруженного морф-кадра, чтобы не гонять VBO без изменений
         bool morph_uploaded = false;
         std::uint32_t last_frame0 = 0;
         std::uint32_t last_frame1 = 0;
@@ -113,6 +129,10 @@ private:
         glm::vec4 color{ 1.0f };
     };
 
+    void BindMaterialsForGpuModel(GpuModel& gpu,
+                                  const std::vector<models::ModelMaterial>& materials,
+                                  const textures::TextureLoader* tex_loader,
+                                  bool prefer_hd);
     void ReleaseGpuModel(GpuModel& model);
     void SyncMorphVertices(GpuModel& model, const EvaluatedPose& pose);
     void DrawDebugLines(const glm::mat4& view_proj,

@@ -82,6 +82,45 @@ void ModelRenderer::Destroy() {
     initialized_ = false;
 }
 
+void ModelRenderer::BindMaterialsForGpuModel(
+    GpuModel& gpu,
+    const std::vector<models::ModelMaterial>& materials,
+    const textures::TextureLoader* tex_loader,
+    bool prefer_hd) {
+    gpu.material_textures.clear();
+    gpu.material_colors.clear();
+    gpu.material_resolved.clear();
+    gpu.material_non_visual.clear();
+    gpu.material_textures.reserve(materials.size());
+    gpu.material_colors.reserve(materials.size());
+    gpu.material_resolved.reserve(materials.size());
+    gpu.material_non_visual.reserve(materials.size());
+
+    for (const auto& mat : materials) {
+        const std::string& lookup_key = !mat.diffuse_texture_path.empty()
+        ? mat.diffuse_texture_path
+        : mat.name;
+        const bool non_visual = tex_loader && tex_loader->IsNonVisualMaterial(lookup_key);
+
+        if (non_visual) {
+            gpu.material_textures.push_back(texture_cache_.WhiteTexture());
+            gpu.material_colors.push_back(glm::vec4(0.18f, 0.85f, 1.0f, 1.0f));
+            gpu.material_resolved.push_back(true);
+            gpu.material_non_visual.push_back(true);
+            continue;
+        }
+
+        const GLuint tex = texture_cache_.GetOrLoadAsset(
+            mat.diffuse_texture_path, gpu.asset_dir, tex_loader, prefer_hd);
+        const bool resolved = mat.diffuse_texture_path.empty() ||
+                              (tex != texture_cache_.FallbackTexture());
+        gpu.material_textures.push_back(tex);
+        gpu.material_colors.push_back(mat.diffuse_color);
+        gpu.material_resolved.push_back(resolved);
+        gpu.material_non_visual.push_back(false);
+    }
+}
+
 void ModelRenderer::ReleaseGpuModel(GpuModel& model) {
     for (auto& sub : model.submeshes) {
         if (sub.ebo != 0) { glDeleteBuffers(1, &sub.ebo); sub.ebo = 0; }
@@ -110,13 +149,7 @@ ModelId ModelRenderer::UploadModel(
         }
     }
 
-    gpu.material_textures.reserve(gpu.asset->materials.size());
-    gpu.material_colors.reserve(gpu.asset->materials.size());
-    for (const auto& mat : gpu.asset->materials) {
-        gpu.material_textures.push_back(
-            texture_cache_.GetOrLoadAsset(mat.diffuse_texture_path, gpu.asset_dir, tex_loader, prefer_hd));
-        gpu.material_colors.push_back(mat.diffuse_color);
-    }
+    BindMaterialsForGpuModel(gpu, gpu.asset->materials, tex_loader, prefer_hd);
 
     gpu.submeshes.reserve(gpu.asset->meshes.size());
     for (const auto& sub : gpu.asset->meshes) {
@@ -156,7 +189,6 @@ ModelId ModelRenderer::UploadModel(
         glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(models::ModelVertex),
                               reinterpret_cast<const void*>(offsetof(models::ModelVertex, uv)));
 
-        // Целочисленный атрибут для ivec4 aBoneIds
         glEnableVertexAttribArray(3);
         glVertexAttribIPointer(3, 4, GL_INT, sizeof(models::ModelVertex),
                                reinterpret_cast<const void*>(offsetof(models::ModelVertex, bone_ids)));
@@ -174,11 +206,18 @@ ModelId ModelRenderer::UploadModel(
     return id;
 }
 
+void ModelRenderer::ClearTextureCache() {
+    if (initialized_) {
+        texture_cache_.ClearTextures();
+    }
+}
+
 void ModelRenderer::UpdateModelMaterials(
     ModelId id,
     const std::vector<models::ModelMaterial>& materials,
     const textures::TextureLoader* tex_loader,
-    bool prefer_hd) {
+    bool prefer_hd,
+    bool clear_cache) {
     if (!initialized_) {
         return;
     }
@@ -187,33 +226,51 @@ void ModelRenderer::UpdateModelMaterials(
         return;
     }
 
-    // Сбрасываем кэш текстур, чтобы смена режима HD / Retro точно перечитала файлы
-    texture_cache_.ClearTextures();
-
-    auto& gpu = it->second;
-    gpu.material_textures.clear();
-    gpu.material_colors.clear();
-    gpu.material_textures.reserve(materials.size());
-    gpu.material_colors.reserve(materials.size());
-
-    for (const auto& mat : materials) {
-        gpu.material_textures.push_back(
-            texture_cache_.GetOrLoadAsset(mat.diffuse_texture_path, gpu.asset_dir, tex_loader, prefer_hd));
-        gpu.material_colors.push_back(mat.diffuse_color);
+    if (clear_cache) {
+        texture_cache_.ClearTextures();
     }
 
-    // Переподвязываем текстуры для всех остальных загруженных в сцену моделей
-    for (auto& [other_id, other] : models_) {
-        if (other_id == id || !other.asset) {
-            continue;
-        }
-        other.material_textures.clear();
-        other.material_textures.reserve(other.asset->materials.size());
-        for (const auto& mat : other.asset->materials) {
-            other.material_textures.push_back(
-                texture_cache_.GetOrLoadAsset(mat.diffuse_texture_path, other.asset_dir, tex_loader, prefer_hd));
+    BindMaterialsForGpuModel(it->second, materials, tex_loader, prefer_hd);
+
+    if (clear_cache) {
+        for (auto& [other_id, other] : models_) {
+            if (other_id == id || !other.asset) {
+                continue;
+            }
+            BindMaterialsForGpuModel(other, other.asset->materials, tex_loader, prefer_hd);
         }
     }
+}
+
+std::vector<MaterialDiagnostic> ModelRenderer::GetModelDiagnostics(ModelId id) const {
+    std::vector<MaterialDiagnostic> out;
+    const auto it = models_.find(id);
+    if (it == models_.end() || !it->second.asset) {
+        return out;
+    }
+
+    const auto& gpu = it->second;
+    const auto& asset = *gpu.asset;
+    out.reserve(asset.meshes.size());
+
+    for (const auto& sub : asset.meshes) {
+        MaterialDiagnostic d;
+        d.submesh_name = sub.name;
+        if (sub.material_index < asset.materials.size()) {
+            const auto& mat = asset.materials[sub.material_index];
+            d.material_name = mat.name;
+            d.texture_path = mat.diffuse_texture_path;
+            d.has_texture_path = !mat.diffuse_texture_path.empty();
+            d.resolved = (sub.material_index < gpu.material_resolved.size())
+                             ? gpu.material_resolved[sub.material_index]
+                             : true;
+            d.is_non_visual = (sub.material_index < gpu.material_non_visual.size())
+                                  ? gpu.material_non_visual[sub.material_index]
+                                  : false;
+        }
+        out.push_back(std::move(d));
+    }
+    return out;
 }
 
 void ModelRenderer::DestroyModel(ModelId id) {
@@ -311,15 +368,20 @@ void ModelRenderer::DrawModel(
         glDisable(GL_CULL_FACE);
     }
 
-    glPolygonMode(GL_FRONT_AND_BACK, settings.wireframe ? GL_LINE : GL_FILL);
+    const GLenum base_poly_mode = settings.wireframe ? GL_LINE : GL_FILL;
+    glPolygonMode(GL_FRONT_AND_BACK, base_poly_mode);
 
     model_shader_->bind();
     const int model_loc = model_shader_->uniformLocation("uModel");
+    const int use_tex_loc = model_shader_->uniformLocation("uUseTextures");
+    const int show_norm_loc = model_shader_->uniformLocation("uShowNormals");
+    const int color_loc = model_shader_->uniformLocation("uDiffuseColor");
+
     glUniformMatrix4fv(model_shader_->uniformLocation("uViewProj"), 1, GL_FALSE, glm::value_ptr(view_proj));
     glUniform3fv(model_shader_->uniformLocation("uCameraPos"), 1, glm::value_ptr(camera_pos));
     glUniform1i(model_shader_->uniformLocation("uAlbedoTex"), 0);
-    glUniform1i(model_shader_->uniformLocation("uUseTextures"), settings.use_textures ? 1 : 0);
-    glUniform1i(model_shader_->uniformLocation("uShowNormals"), settings.show_normals ? 1 : 0);
+    glUniform1i(use_tex_loc, settings.use_textures ? 1 : 0);
+    glUniform1i(show_norm_loc, settings.show_normals ? 1 : 0);
 
     const bool use_skinning = asset.HasSkeleton() && !pose.bone_matrices.empty();
     glUniform1i(model_shader_->uniformLocation("uUseSkinning"), use_skinning ? 1 : 0);
@@ -335,7 +397,6 @@ void ModelRenderer::DrawModel(
                            glm::value_ptr(bone_upload_scratch_[0]));
     }
 
-    const int color_loc = model_shader_->uniformLocation("uDiffuseColor");
     glActiveTexture(GL_TEXTURE0);
 
     auto draw_submesh = [&](std::size_t sub_idx, const glm::mat4& xform) {
@@ -344,6 +405,35 @@ void ModelRenderer::DrawModel(
         }
         const auto& gsub = gpu.submeshes[sub_idx];
         if (gsub.index_count == 0 || gsub.vao == 0) {
+            return;
+        }
+
+        const bool is_non_visual = (gsub.material_index < gpu.material_non_visual.size()) &&
+                                   gpu.material_non_visual[gsub.material_index];
+        if (is_non_visual) {
+            if (!settings.show_collision_meshes) {
+                return;
+            }
+            // Служебную коллизионную оболочку рисуем чистым голубым каркасом без заливки
+            glDisable(GL_CULL_FACE);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            glUniform1i(use_tex_loc, 0);
+            glUniform1i(show_norm_loc, 0);
+            glUniformMatrix4fv(model_loc, 1, GL_FALSE, glm::value_ptr(xform));
+            const glm::vec4 col(0.18f, 0.85f, 1.0f, 1.0f);
+            glUniform4fv(color_loc, 1, glm::value_ptr(col));
+            glBindTexture(GL_TEXTURE_2D, texture_cache_.WhiteTexture());
+
+            glBindVertexArray(gsub.vao);
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(gsub.index_count), GL_UNSIGNED_INT, nullptr);
+
+            // Восстанавливаем состояние для последующих визуальных сабмешей
+            glUniform1i(use_tex_loc, settings.use_textures ? 1 : 0);
+            glUniform1i(show_norm_loc, settings.show_normals ? 1 : 0);
+            glPolygonMode(GL_FRONT_AND_BACK, base_poly_mode);
+            if (settings.backface_culling) {
+                glEnable(GL_CULL_FACE);
+            }
             return;
         }
 
@@ -413,7 +503,6 @@ void ModelRenderer::DrawModelDebugOverlays(
             }
             const glm::vec3 child_pos = glm::vec3(world_transform * pose.node_model_transforms[i] * glm::vec4(0, 0, 0, 1));
 
-            // Рисуем небольшой крест в точке сустава
             constexpr float r = 1.2f;
             line_scratch_.push_back({ child_pos - glm::vec3(r, 0, 0), joint_col });
             line_scratch_.push_back({ child_pos + glm::vec3(r, 0, 0), joint_col });
@@ -454,7 +543,6 @@ void ModelRenderer::DrawModelDebugOverlays(
     }
 
     if (!line_scratch_.empty()) {
-        // Поверх меша (без depth test), чтобы кости и теги были видны внутри тела
         DrawDebugLines(view_proj, line_scratch_, false);
     }
 }
@@ -468,9 +556,8 @@ void ModelRenderer::DrawStudioHelpers(
 
     line_scratch_.clear();
 
-    // 1. Студийная сетка пола (шаг 16 юнитов — стандартный шаг сетки редакторов Quake)
     if (helpers.show_grid) {
-        constexpr int kHalfCells = 8; // 256 x 256 юнитов
+        constexpr int kHalfCells = 8;
         constexpr float kStep = 16.0f;
         const float extent = kHalfCells * kStep;
         const float z = helpers.floor_z;
@@ -479,9 +566,9 @@ void ModelRenderer::DrawStudioHelpers(
             const float coord = static_cast<float>(i) * kStep;
             const bool is_major = (i % 4 == 0);
             const glm::vec4 col = (i == 0)
-                ? glm::vec4(0.42f, 0.46f, 0.52f, 0.9f)
-                : (is_major ? glm::vec4(0.30f, 0.33f, 0.38f, 0.75f)
-                            : glm::vec4(0.21f, 0.23f, 0.27f, 0.55f));
+                                      ? glm::vec4(0.42f, 0.46f, 0.52f, 0.9f)
+                                      : (is_major ? glm::vec4(0.30f, 0.33f, 0.38f, 0.75f)
+                                                  : glm::vec4(0.21f, 0.23f, 0.27f, 0.55f));
 
             line_scratch_.push_back({ { coord, -extent, z }, col });
             line_scratch_.push_back({ { coord,  extent, z }, col });
@@ -490,7 +577,6 @@ void ModelRenderer::DrawStudioHelpers(
         }
     }
 
-    // 2. Оси координат в центре (X = красный фронт, Y = зелёный лево, Z = синий вверх)
     if (helpers.show_axes) {
         constexpr float kAxis = 28.0f;
         const glm::vec3 o(0.0f, 0.0f, helpers.floor_z + 0.1f);
@@ -502,11 +588,10 @@ void ModelRenderer::DrawStudioHelpers(
         line_scratch_.push_back({ o + glm::vec3(0, 0, kAxis), { 0.25f, 0.55f, 1.0f, 1.0f } });
     }
 
-    // 3. Эталонный bounding box бойца Quake II: 32 x 32 x 56 (mins -16,-16,-24; maxs +16,+16,+32)
     if (helpers.show_q2_ref_box) {
         const float z0 = -24.0f + helpers.ref_box_z_offset;
         const float z1 =  32.0f + helpers.ref_box_z_offset;
-        const float z_eye = 22.0f + helpers.ref_box_z_offset; // Высота глаз игрока в Q2
+        const float z_eye = 22.0f + helpers.ref_box_z_offset;
 
         const std::array<glm::vec3, 8> c = {
             glm::vec3(-16, -16, z0), glm::vec3( 16, -16, z0),
@@ -526,7 +611,6 @@ void ModelRenderer::DrawStudioHelpers(
             line_scratch_.push_back({ c[static_cast<std::size_t>(b)], box_col });
         }
 
-        // Маркер уровня глаз (+22) и направления взгляда (+X)
         const glm::vec4 eye_col(0.95f, 0.90f, 0.25f, 0.85f);
         line_scratch_.push_back({ { 16.0f, -10.0f, z_eye }, eye_col });
         line_scratch_.push_back({ { 16.0f,  10.0f, z_eye }, eye_col });

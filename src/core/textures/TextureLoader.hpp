@@ -26,6 +26,9 @@ public:
     const std::string& Prefix() const noexcept { return prefix_; }
     const Palette& DefaultPalette() const noexcept { return palette_; }
 
+    // Возвращает true для служебных нерендерящихся материалов (Q4 *_collision, nodraw, clip, caulk)
+    bool IsNonVisualMaterial(std::string_view raw_texture_path) const;
+
     // Возвращает базовый размер текстуры карты для UV (приоритет у .wal, кэшируется)
     glm::vec2 ResolveBaseSize(std::string_view texture_name) const;
 
@@ -33,7 +36,7 @@ public:
     std::optional<RgbaImage> LoadTexture(std::string_view texture_name, bool prefer_hd = true) const;
 
     // Загружает текстуру/скин модели по пути VFS, шейдеру Q3 (.shader) или материалу Q4 (.mtr)
-    // Поддерживает .png/.tga/.dds/.jpg/.pcx/.wal, зеркало dds/ и суффиксы _d/_c
+    // Поддерживает .png/.tga/.dds/.jpg/.pcx/.wal, зеркало dds/, суффиксы _d/_c и фоллбэки MD2
     std::optional<RgbaImage> LoadAssetTexture(
         std::string_view raw_texture_path,
         std::string_view asset_dir = {},
@@ -45,6 +48,7 @@ private:
         std::string_view extension) const;
     std::optional<RgbaImage> DecodeWithStb(std::span<const std::byte> bytes) const;
     std::optional<std::vector<std::byte>> ReadWithPrefixFallback(std::string_view relative_path) const;
+    std::optional<RgbaImage> TryFindFallbackSkinInDir(std::string_view dir, bool prefer_hd) const;
 
     static std::string CollapseDotSegments(std::string_view normalized_path);
 

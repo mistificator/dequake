@@ -8,6 +8,7 @@
 #include "vfs/VirtualFileSystem.hpp"
 
 #include <array>
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -54,6 +55,7 @@ private:
     void ResetCameraToStart();
     void ResetPanelsLayout();
     void ApplyCategoryPreset(const render::EntityCategoryMask& mask);
+    void SetEntityDisplayModeUi(render::EntityDisplayMode mode);
     void OnWorkspaceTabChanged(int new_index);
 
     vfs::VirtualFileSystem vfs_;
@@ -64,10 +66,11 @@ private:
     glm::vec3 current_bounds_min_{ 0.0f };
     glm::vec3 current_bounds_max_{ 0.0f };
     std::string current_map_path_;
+    std::size_t current_map_tris_ = 0;
+    std::size_t current_map_batches_ = 0;
     std::vector<SpawnPoint> spawn_points_;
     bool prefer_hd_textures_ = true;
 
-    // Сохранённое состояние видимости панелей Map Viewer при переходе на Model Studio
     int last_tab_index_ = TabMapViewer;
     bool saved_maps_dock_visible_ = true;
     bool saved_inspector_dock_visible_ = true;
@@ -87,6 +90,8 @@ private:
 
     QLineEdit* map_filter_edit_ = nullptr;
     QListWidget* map_list_ = nullptr;
+    QComboBox* entity_display_combo_ = nullptr;
+    std::array<QAction*, 3> display_mode_actions_{};
     QComboBox* spawn_combo_ = nullptr;
     QLabel* map_stats_label_ = nullptr;
     QLabel* camera_status_label_ = nullptr;

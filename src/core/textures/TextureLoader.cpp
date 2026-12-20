@@ -53,6 +53,39 @@ std::string EnsureTrailingSlash(std::string p) {
     return p;
 }
 
+std::string FileNameOnly(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    return std::string((slash == std::string_view::npos) ? path : path.substr(slash + 1));
+}
+
+std::string ParentDir(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string_view::npos) {
+        return {};
+    }
+    return std::string(path.substr(0, slash + 1));
+}
+
+std::string LeafDirName(std::string_view dir_with_slash) {
+    std::string_view s = dir_with_slash;
+    while (!s.empty() && s.back() == '/') {
+        s.remove_suffix(1);
+    }
+    const std::size_t slash = s.rfind('/');
+    return std::string((slash == std::string_view::npos) ? s : s.substr(slash + 1));
+}
+
+// Извлекает корень подмода/аддона из пути модели (напр. "q2_remaster/rogue/models/..." -> "q2_remaster/rogue/")
+std::string ExtractAssetModRoot(std::string_view asset_dir) {
+    if (const std::size_t pos = asset_dir.find("/models/"); pos != std::string_view::npos) {
+        return std::string(asset_dir.substr(0, pos + 1));
+    }
+    if (const std::size_t pos = asset_dir.find("/players/"); pos != std::string_view::npos) {
+        return std::string(asset_dir.substr(0, pos + 1));
+    }
+    return {};
+}
+
 bool HasQ4MapSuffix(std::string_view stem) noexcept {
     return stem.ends_with("_d") ||
            stem.ends_with("_c") ||
@@ -62,6 +95,26 @@ bool HasQ4MapSuffix(std::string_view stem) noexcept {
            stem.ends_with("_local") ||
            stem.ends_with("_bmp") ||
            stem.ends_with("_add");
+}
+
+bool IsAuxiliaryNonDiffuseStem(std::string_view stem) noexcept {
+    return stem.ends_with("_i") ||
+           stem.ends_with("_n") ||
+           stem.ends_with("_normal") ||
+           stem.ends_with("_local") ||
+           stem.ends_with("_bump") ||
+           stem.ends_with("_bmp") ||
+           stem.ends_with("_s") ||
+           stem.ends_with("_spec") ||
+           stem.ends_with("_g") ||
+           stem.ends_with("_glow") ||
+           stem.ends_with("_h") ||
+           stem.ends_with("_height") ||
+           stem.ends_with("_rough") ||
+           stem.ends_with("_metal") ||
+           stem.ends_with("_ao") ||
+           stem.ends_with("_add") ||
+           stem.ends_with("_mask");
 }
 
 } // namespace
@@ -131,6 +184,13 @@ TextureLoader::TextureLoader(const vfs::VirtualFileSystem& vfs, std::string sour
             }
         }
     }
+}
+
+bool TextureLoader::IsNonVisualMaterial(std::string_view raw_texture_path) const {
+    if (raw_texture_path.empty()) {
+        return false;
+    }
+    return q4_materials_.Lookup(raw_texture_path).kind == Q4MaterialKind::Invisible;
 }
 
 std::optional<std::vector<std::byte>> TextureLoader::ReadWithPrefixFallback(std::string_view relative_path) const {
@@ -251,6 +311,62 @@ std::optional<RgbaImage> TextureLoader::LoadTexture(std::string_view texture_nam
     return std::nullopt;
 }
 
+std::optional<RgbaImage> TextureLoader::TryFindFallbackSkinInDir(std::string_view dir, bool prefer_hd) const {
+    const std::string dir_norm = EnsureTrailingSlash(std::string(dir));
+    if (dir_norm.empty()) {
+        return std::nullopt;
+    }
+
+    struct Candidate {
+        std::string path;
+        std::string ext;
+        int score = 0;
+    };
+
+    std::vector<Candidate> candidates;
+    for (const auto& entry : vfs_.FindInDirectory(dir_norm, "", false)) {
+        const auto [full_stem, ext] = SplitKnownImageExtension(entry.virtual_path);
+        if (ext.empty()) {
+            continue;
+        }
+        const std::string fname = FileNameOnly(full_stem);
+        if (fname.empty() || IsAuxiliaryNonDiffuseStem(fname)) {
+            continue;
+        }
+
+        const bool is_hd = (ext == ".png" || ext == ".tga" || ext == ".dds" || ext == ".jpg" || ext == ".jpeg");
+        int score = 0;
+        if (prefer_hd ? is_hd : !is_hd) {
+            score += 100;
+        }
+        if (fname == "skin") {
+            score += 50;
+        } else if (fname.starts_with("skin")) {
+            score += 35;
+        } else if (fname == "tris") {
+            score += 20;
+        }
+
+        candidates.push_back(Candidate{ entry.virtual_path, ext, score });
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        return a.path < b.path;
+    });
+
+    for (const auto& c : candidates) {
+        if (auto bytes = vfs_.ReadBytes(c.path)) {
+            if (auto img = DecodeByExtension(*bytes, c.ext); img && img->Valid()) {
+                return img;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
     std::string_view raw_texture_path,
     std::string_view asset_dir,
@@ -261,18 +377,23 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
     }
 
     const std::string dir_norm = EnsureTrailingSlash(std::string(asset_dir));
+    const std::string mod_root = ExtractAssetModRoot(dir_norm);
 
     // 1. Резолв через таблицы материалов Quake 4 (.mtr) и шейдеров Quake III (.shader)
     std::vector<std::string> candidate_paths;
-    if (auto mtr_diffuse = q4_materials_.ResolveDiffuseMap(raw_norm)) {
-        candidate_paths.push_back(std::move(*mtr_diffuse));
+    const auto q4_lookup = q4_materials_.Lookup(raw_norm);
+    if (q4_lookup.kind == Q4MaterialKind::Invisible) {
+        return std::nullopt;
+    }
+    if (q4_lookup.kind == Q4MaterialKind::Visual && !q4_lookup.diffuse_path.empty()) {
+        candidate_paths.push_back(q4_lookup.diffuse_path);
     }
     if (auto q3_map = q3_shaders_.ResolveMap(raw_norm)) {
         candidate_paths.push_back(std::move(*q3_map));
     }
     candidate_paths.push_back(raw_norm);
 
-    // 2. Собираем упорядоченные основы путей (стандартные + зеркало dds/ для Quake 4)
+    // 2. Собираем упорядоченные основы путей (стандартные + корень подмода + папка модели + зеркало dds/)
     std::vector<std::string> stems;
     std::vector<std::string> dds_mirror_stems;
     std::unordered_set<std::string> seen_stems;
@@ -318,17 +439,27 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
             return;
         }
 
+        const std::string fname = FileNameOnly(collapsed);
+
         if (prefer_hd) {
             push_stem(collapsed);
             if (!dir_norm.empty()) {
+                push_stem(dir_norm + fname);
                 push_stem(dir_norm + raw_stem);
+            }
+            if (!mod_root.empty() && !collapsed.starts_with(mod_root)) {
+                push_stem(mod_root + collapsed);
             }
             if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
                 push_stem(prefix_ + collapsed);
             }
         } else {
             if (!dir_norm.empty()) {
+                push_stem(dir_norm + fname);
                 push_stem(dir_norm + raw_stem);
+            }
+            if (!mod_root.empty() && !collapsed.starts_with(mod_root)) {
+                push_stem(mod_root + collapsed);
             }
             if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
                 push_stem(prefix_ + collapsed);
@@ -339,6 +470,9 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
         push_dds_mirror(collapsed);
 
         if (!collapsed.starts_with("textures/")) {
+            if (!mod_root.empty() && !collapsed.starts_with(mod_root)) {
+                push_stem(mod_root + "textures/" + collapsed);
+            }
             if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
                 push_stem(prefix_ + "textures/" + collapsed);
             }
@@ -358,8 +492,18 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
             expand_one_stem(stem + "_d");
             expand_one_stem(stem + "_c");
         } else if (stem.size() > 2U && stem.ends_with("_d")) {
-            // Если Assimp дописал _d, а файл называется без суффикса
             expand_one_stem(stem.substr(0, stem.size() - 2U));
+        }
+
+        // Для подбираемого оружия Quake II (models/weapons/g_*) добавляем фоллбэк на парную v_*
+        if (const std::size_t gpos = stem.find("models/weapons/g_"); gpos != std::string::npos) {
+            std::string v_stem = stem;
+            v_stem[gpos + 15U] = 'v';
+            expand_one_stem(v_stem);
+            const std::string v_skin = ParentDir(v_stem) + "skin";
+            if (v_skin != v_stem) {
+                expand_one_stem(v_skin);
+            }
         }
     }
 
@@ -388,28 +532,51 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
             return img;
         }
         static constexpr std::array<std::string_view, 2> kRetroExts = { ".pcx", ".wal" };
-        return try_open_list(stems, kRetroExts);
-    }
-
-    std::vector<std::string_view> ordered_exts;
-    auto push_ext = [&](std::string_view ext) {
-        if (!ext.empty() && std::find(ordered_exts.begin(), ordered_exts.end(), ext) == ordered_exts.end()) {
-            ordered_exts.push_back(ext);
+        if (auto img = try_open_list(stems, kRetroExts)) {
+            return img;
         }
-    };
-    push_ext(preferred_orig_ext);
-    push_ext(".pcx");
-    push_ext(".wal");
-    push_ext(".tga");
-    push_ext(".dds");
-    push_ext(".jpg");
-    push_ext(".jpeg");
-    push_ext(".png");
+    } else {
+        std::vector<std::string_view> ordered_exts;
+        auto push_ext = [&](std::string_view ext) {
+            if (!ext.empty() && std::find(ordered_exts.begin(), ordered_exts.end(), ext) == ordered_exts.end()) {
+                ordered_exts.push_back(ext);
+            }
+        };
+        push_ext(preferred_orig_ext);
+        push_ext(".pcx");
+        push_ext(".wal");
+        push_ext(".tga");
+        push_ext(".dds");
+        push_ext(".jpg");
+        push_ext(".jpeg");
+        push_ext(".png");
 
-    if (auto img = try_open_list(stems, ordered_exts)) {
-        return img;
+        if (auto img = try_open_list(stems, ordered_exts)) {
+            return img;
+        }
+        if (auto img = try_open_list(dds_mirror_stems, kDdsOnly)) {
+            return img;
+        }
     }
-    return try_open_list(dds_mirror_stems, kDdsOnly);
+
+    // 3. Фоллбэк для MD2 с устаревшим именем скина в заголовке (напр. proxskin.pcx / ripper.pcx):
+    // ищем diffuse-скин прямо в папке модели или парной папке v_*
+    const bool same_leaf_dir = !dir_norm.empty() &&
+                               LeafDirName(dir_norm) == LeafDirName(ParentDir(raw_norm));
+    if (!dir_norm.empty() && (preferred_orig_ext == ".pcx" || same_leaf_dir)) {
+        if (auto img = TryFindFallbackSkinInDir(dir_norm, prefer_hd)) {
+            return img;
+        }
+        if (const std::size_t gpos = dir_norm.find("models/weapons/g_"); gpos != std::string::npos) {
+            std::string v_dir = dir_norm;
+            v_dir[gpos + 15U] = 'v';
+            if (auto img = TryFindFallbackSkinInDir(v_dir, prefer_hd)) {
+                return img;
+            }
+        }
+    }
+
+    return std::nullopt;
 }
 
 } // namespace dequake::textures

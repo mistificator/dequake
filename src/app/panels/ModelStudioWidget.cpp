@@ -5,9 +5,14 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 #include <QAbstractItemView>
 #include <QAction>
+#include <QApplication>
+#include <QBrush>
+#include <QClipboard>
+#include <QColor>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -17,7 +22,6 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSplitter>
-#include <QTabWidget>
 #include <QToolBar>
 #include <QVBoxLayout>
 
@@ -39,6 +43,17 @@ const char* SlotDisplayName(ModelSlot s) noexcept {
     case ModelSlot::Weapon:  return "Weapon (tag_weapon)";
     case ModelSlot::Count:
     default:                 return "Slot";
+    }
+}
+
+const char* SlotShortName(ModelSlot s) noexcept {
+    switch (s) {
+    case ModelSlot::Primary: return "Primary";
+    case ModelSlot::Upper:   return "Upper";
+    case ModelSlot::Head:    return "Head";
+    case ModelSlot::Weapon:  return "Weapon";
+    case ModelSlot::Count:
+    default:                 return "?";
     }
 }
 
@@ -195,11 +210,11 @@ void ModelStudioWidget::BuildUi() {
 
     center_layout->addWidget(timeline_bar);
 
-    // === 3. ПРАВАЯ ПАНЕЛЬ: Сборка/Калибровка и Анимации/Маркеры ===
-    auto* right_tabs = new QTabWidget(main_splitter);
+    // === 3. ПРАВАЯ ПАНЕЛЬ: Assembly | Animations | Materials ===
+    right_tabs_ = new QTabWidget(main_splitter);
 
     // --- Вкладка 1: Assembly & Calibration ---
-    auto* asm_scroll = new QScrollArea(right_tabs);
+    auto* asm_scroll = new QScrollArea(right_tabs_);
     asm_scroll->setWidgetResizable(true);
     auto* asm_widget = new QWidget(asm_scroll);
     auto* asm_layout = new QVBoxLayout(asm_widget);
@@ -211,6 +226,11 @@ void ModelStudioWidget::BuildUi() {
     model_stats_label_ = new QLabel("No model loaded", info_group);
     model_stats_label_->setWordWrap(true);
     info_layout->addWidget(model_stats_label_);
+
+    missing_shaders_banner_ = new QLabel("", info_group);
+    missing_shaders_banner_->setWordWrap(true);
+    missing_shaders_banner_->setVisible(false);
+    info_layout->addWidget(missing_shaders_banner_);
     asm_layout->addWidget(info_group);
 
     auto* slots_group = new QGroupBox("Assembly Slots & Skins", asm_widget);
@@ -296,10 +316,10 @@ void ModelStudioWidget::BuildUi() {
     asm_layout->addStretch(1);
 
     asm_scroll->setWidget(asm_widget);
-    right_tabs->addTab(asm_scroll, "Assembly");
+    right_tabs_->addTab(asm_scroll, "Assembly");
 
     // --- Вкладка 2: Animations & C++ Frame Markers ---
-    auto* anim_widget = new QWidget(right_tabs);
+    auto* anim_widget = new QWidget(right_tabs_);
     auto* anim_layout = new QVBoxLayout(anim_widget);
     anim_layout->setContentsMargins(6, 6, 6, 6);
     anim_layout->setSpacing(6);
@@ -359,9 +379,42 @@ void ModelStudioWidget::BuildUi() {
     markers_layout->addLayout(export_row);
 
     anim_layout->addWidget(markers_group, 1);
-    right_tabs->addTab(anim_widget, "Animations");
+    right_tabs_->addTab(anim_widget, "Animations");
 
-    main_splitter->setSizes({ 310, 850, 360 });
+    // --- Вкладка 3: Materials / Shaders Diagnostics ---
+    auto* mat_widget = new QWidget(right_tabs_);
+    auto* mat_layout = new QVBoxLayout(mat_widget);
+    mat_layout->setContentsMargins(6, 6, 6, 6);
+    mat_layout->setSpacing(6);
+
+    materials_summary_label_ = new QLabel("No models loaded", mat_widget);
+    materials_summary_label_->setWordWrap(true);
+    mat_layout->addWidget(materials_summary_label_);
+
+    auto* mat_ctrl_row = new QHBoxLayout();
+    missing_only_check_ = new QCheckBox("Show MISSING only", mat_widget);
+    mat_ctrl_row->addWidget(missing_only_check_, 1);
+
+    copy_missing_btn_ = new QPushButton("Copy Missing", mat_widget);
+    copy_missing_btn_->setEnabled(false);
+    mat_ctrl_row->addWidget(copy_missing_btn_);
+    mat_layout->addLayout(mat_ctrl_row);
+
+    materials_table_ = new QTableWidget(0, 4, mat_widget);
+    materials_table_->setHorizontalHeaderLabels({ "Slot", "Submesh", "Shader / Texture", "Status" });
+    materials_table_->verticalHeader()->setVisible(false);
+    materials_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    materials_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    materials_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    materials_table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    materials_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    materials_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    materials_table_->setAlternatingRowColors(true);
+    mat_layout->addWidget(materials_table_, 1);
+
+    materials_tab_index_ = right_tabs_->addTab(mat_widget, "Materials");
+
+    main_splitter->setSizes({ 310, 830, 380 });
     main_splitter->setStretchFactor(0, 0);
     main_splitter->setStretchFactor(1, 1);
     main_splitter->setStretchFactor(2, 0);
@@ -388,6 +441,7 @@ void ModelStudioWidget::BuildUi() {
     toolbar->addSeparator();
     add_toggle("Skeleton", true, [this](bool c) { viewport_->SetShowSkeleton(c); });
     add_toggle("Tags", true, [this](bool c) { viewport_->SetShowTags(c); });
+    add_toggle("Collision", false, [this](bool c) { viewport_->SetShowCollisionMeshes(c); });
     add_toggle("Grid", true, [this](bool c) { viewport_->SetShowGrid(c); });
     add_toggle("Axes", true, [this](bool c) { viewport_->SetShowAxes(c); });
     add_toggle("Q2 Box (32x32x56)", true, [this](bool c) { viewport_->SetShowQ2RefBox(c); });
@@ -399,12 +453,20 @@ void ModelStudioWidget::BuildUi() {
     // --- Подключение сигналов ---
     connect(viewport_, &ModelViewportWidget::renderError, this, &ModelStudioWidget::renderError);
     connect(viewport_, &ModelViewportWidget::playbackUpdated, this, &ModelStudioWidget::OnPlaybackUpdated);
+    connect(viewport_, &ModelViewportWidget::materialDiagnosticsUpdated,
+            this, &ModelStudioWidget::RefreshMaterialDiagnostics);
     connect(viewport_, &ModelViewportWidget::statusUpdated, this, [this](float fps, float dist) {
         emit studioStatusUpdated(
             QString("Model Studio | Orbit: LMB | Pan: MMB/Shift+LMB | Dist: %1 | %2 FPS")
                 .arg(dist, 0, 'f', 1)
                 .arg(fps, 0, 'f', 0));
     });
+
+    connect(missing_only_check_, &QCheckBox::toggled, this, [this](bool) {
+        RefreshMaterialDiagnostics();
+    });
+    connect(copy_missing_btn_, &QPushButton::clicked,
+            this, &ModelStudioWidget::CopyMissingShadersToClipboard);
 
     connect(format_filter_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         PopulateModelList();
@@ -424,7 +486,6 @@ void ModelStudioWidget::BuildUi() {
         }
     });
     connect(auto_assemble_check_, &QCheckBox::toggled, this, [this](bool checked) {
-        // Если уже открыта модель, пересобираем её согласно новому состоянию флажка
         if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
             const std::string path = primary->source_virtual_path;
             if (checked || viewport_->SlotAsset(ModelSlot::Upper) || viewport_->SlotAsset(ModelSlot::Head)) {
@@ -534,6 +595,7 @@ void ModelStudioWidget::SetVfs(
     all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
     PopulateModelList();
     RefreshSlotInfoUi();
+    RefreshMaterialDiagnostics();
     RefreshAnimationControls();
     RefreshExternalMd5List();
 }
@@ -624,7 +686,6 @@ void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
         }
     }
 
-    // Обычное открытие одиночной модели без автосборки
     q4_head_options_.clear();
     q4_head_row_widget_->setVisible(false);
     markers_.clear();
@@ -741,7 +802,6 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
         }
     }
 
-    // Ставим естественные стойки до финальной загрузки/кадра, чтобы боец не лежал в BOTH_DEATH1
     if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
         int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
         if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
@@ -763,7 +823,6 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
     RefreshAnimationControls();
     RefreshExternalMd5List();
 
-    // Синхронизируем выпадающие списки клипов с выбранными позами
     if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
         int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
         if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
@@ -829,7 +888,6 @@ void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
 
     viewport_->EndBatchUpdate(true);
 
-    // Заполняем переключатель вариантов голов Q4
     {
         QSignalBlocker b(q4_head_combo_);
         q4_head_combo_->clear();
@@ -953,6 +1011,145 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
             .arg(sz.z, 0, 'f', 1)
             .arg(primary->bounds_min.z, 0, 'f', 1)
             .arg(primary->bounds_max.z, 0, 'f', 1));
+}
+
+void ModelStudioWidget::RefreshMaterialDiagnostics() {
+    cached_material_diags_ = viewport_->CollectMaterialDiagnostics();
+
+    std::size_t total = cached_material_diags_.size();
+    std::size_t missing_count = 0;
+    std::size_t non_visual_count = 0;
+    std::size_t no_tex_count = 0;
+    for (const auto& item : cached_material_diags_) {
+        if (item.diag.is_non_visual) {
+            ++non_visual_count;
+        } else if (!item.diag.resolved) {
+            ++missing_count;
+        } else if (!item.diag.has_texture_path) {
+            ++no_tex_count;
+        }
+    }
+
+    const bool only_missing = missing_only_check_ && missing_only_check_->isChecked();
+    materials_table_->setRowCount(0);
+
+    for (const auto& item : cached_material_diags_) {
+        if (only_missing && (item.diag.resolved || item.diag.is_non_visual)) {
+            continue;
+        }
+
+        const int row = materials_table_->rowCount();
+        materials_table_->insertRow(row);
+
+        const QString slot_txt = SlotShortName(item.slot);
+        const QString sub_txt = QString::fromStdString(
+            item.diag.submesh_name.empty() ? "<mesh>" : item.diag.submesh_name);
+        const QString path_txt = QString::fromStdString(
+            item.diag.has_texture_path ? item.diag.texture_path
+                                       : (item.diag.material_name.empty() ? "<none>" : item.diag.material_name));
+
+        QString status_txt;
+        QColor status_color;
+        if (item.diag.is_non_visual) {
+            status_txt = "COLLISION";
+            status_color = QColor(90, 200, 245);
+        } else if (!item.diag.resolved) {
+            status_txt = "MISSING";
+            status_color = QColor(255, 77, 196);
+        } else if (!item.diag.has_texture_path) {
+            status_txt = "NO TEX";
+            status_color = QColor(165, 165, 175);
+        } else {
+            status_txt = "OK";
+            status_color = QColor(78, 201, 112);
+        }
+
+        auto* slot_item = new QTableWidgetItem(slot_txt);
+        auto* sub_item = new QTableWidgetItem(sub_txt);
+        auto* path_item = new QTableWidgetItem(path_txt);
+        auto* status_item = new QTableWidgetItem(status_txt);
+
+        const QString tooltip = QString("Material: %1\nTexture/Shader: %2")
+                                    .arg(QString::fromStdString(item.diag.material_name))
+                                    .arg(QString::fromStdString(item.diag.texture_path));
+        path_item->setToolTip(tooltip);
+        sub_item->setToolTip(tooltip);
+
+        status_item->setForeground(QBrush(status_color));
+        if (!item.diag.resolved && !item.diag.is_non_visual) {
+            path_item->setForeground(QBrush(QColor(255, 120, 210)));
+        } else if (item.diag.is_non_visual) {
+            path_item->setForeground(QBrush(QColor(135, 195, 225)));
+        }
+
+        materials_table_->setItem(row, 0, slot_item);
+        materials_table_->setItem(row, 1, sub_item);
+        materials_table_->setItem(row, 2, path_item);
+        materials_table_->setItem(row, 3, status_item);
+    }
+
+    if (total == 0) {
+        materials_summary_label_->setText("No models loaded");
+        missing_shaders_banner_->setVisible(false);
+    } else if (missing_count > 0) {
+        QString txt = QString("Surfaces: %1 | <span style='color:#4ec970;'>OK: %2</span> | "
+                              "<span style='color:#ff4dc4;'><b>MISSING: %3</b></span>")
+                          .arg(total)
+                          .arg(total - missing_count - non_visual_count)
+                          .arg(missing_count);
+        if (non_visual_count > 0) {
+            txt += QString(" | <span style='color:#5ac8f5;'>Collision: %1</span>").arg(non_visual_count);
+        }
+        materials_summary_label_->setText(txt);
+        missing_shaders_banner_->setText(
+            QString("<span style='color:#ff4dc4;'><b>Unresolved shaders/textures: %1</b> "
+                    "(see Materials tab)</span>")
+                .arg(missing_count));
+        missing_shaders_banner_->setVisible(true);
+    } else {
+        QString txt = QString("Surfaces: %1 | <span style='color:#4ec970;'><b>All visual resolved</b></span>")
+        .arg(total);
+        if (non_visual_count > 0) {
+            txt += QString(" | <span style='color:#5ac8f5;'>Collision: %1</span>").arg(non_visual_count);
+        }
+        if (no_tex_count > 0) {
+            txt += QString(" (%1 untextured)").arg(no_tex_count);
+        }
+        materials_summary_label_->setText(txt);
+        missing_shaders_banner_->setVisible(false);
+    }
+
+    copy_missing_btn_->setEnabled(missing_count > 0);
+    if (right_tabs_ && materials_tab_index_ >= 0) {
+        right_tabs_->setTabText(
+            materials_tab_index_,
+            missing_count > 0 ? QString("Materials (%1!)").arg(missing_count) : QString("Materials"));
+    }
+}
+
+void ModelStudioWidget::CopyMissingShadersToClipboard() {
+    std::unordered_set<std::string> seen;
+    QStringList lines;
+
+    for (const auto& item : cached_material_diags_) {
+        if (item.diag.resolved || item.diag.is_non_visual) {
+            continue;
+        }
+        const std::string& key = item.diag.has_texture_path ? item.diag.texture_path : item.diag.material_name;
+        if (!key.empty() && seen.insert(key).second) {
+            lines.push_back(QString::fromStdString(key));
+        }
+    }
+
+    if (lines.isEmpty()) {
+        return;
+    }
+
+    if (QClipboard* cb = QApplication::clipboard()) {
+        cb->setText(lines.join('\n'));
+        emit statusMessageRequested(
+            QString("Copied %1 unresolved shader/texture path(s) to clipboard").arg(lines.size()));
+    }
 }
 
 void ModelStudioWidget::RefreshAnimationControls() {

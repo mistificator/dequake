@@ -2,13 +2,17 @@
 
 #include "AabbRenderer.hpp"
 #include "FlyCamera.hpp"
+#include "MapEntityScene.hpp"
+#include "ModelRenderer.hpp"
 #include "WorldRenderer.hpp"
 #include "bsp/BspMeshBuilder.hpp"
 #include "config/EntityDefRegistry.hpp"
 #include "textures/TextureLoader.hpp"
+#include "vfs/VirtualFileSystem.hpp"
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -31,7 +35,11 @@ public:
                           bool prefer_hd);
     void ReloadTextures(bool prefer_hd);
 
-    void SetEntityBoxes(std::vector<config::EntityBox> boxes);
+    void SetEntityScene(const vfs::VirtualFileSystem* vfs,
+                        std::string map_prefix,
+                        std::vector<config::EntityBox> boxes);
+    void ClearEntityScene();
+
     void SetSelectedEntity(int entity_index);
     void FocusOnEntity(int entity_index);
 
@@ -44,6 +52,7 @@ public:
     void SetNearestFiltering(bool enabled);
 
     void SetEntitiesVisible(bool enabled);
+    void SetEntityDisplayMode(render::EntityDisplayMode mode);
     void SetShowEntityDirections(bool enabled);
     void SetEntityCategoryVisible(config::EntityCategory category, bool visible);
     const render::EntityRenderSettings& EntitySettings() const noexcept { return entity_settings_; }
@@ -51,6 +60,8 @@ public:
 signals:
     void statusUpdated(float fps, float camX, float camY, float camZ, float moveSpeed);
     void entitySelected(int entity_index);
+    void entityModelsUpdated(const std::vector<config::EntityBox>& boxes,
+                             const render::MapEntityLoadSummary& summary);
     void renderError(const QString& message);
 
 protected:
@@ -68,14 +79,19 @@ protected:
 
 private:
     void TickFrame();
+    void ApplyEntitySceneNow(std::vector<config::EntityBox> boxes);
     static int NormalizeMoveKey(const QKeyEvent* event) noexcept;
 
     render::FlyCamera camera_;
     render::WorldRenderer world_renderer_;
+    render::MapEntityScene map_entity_scene_;
     render::AabbRenderer aabb_renderer_;
     render::WorldRenderSettings render_settings_;
+    render::ModelRenderSettings model_render_settings_;
     render::EntityRenderSettings entity_settings_;
 
+    const vfs::VirtualFileSystem* vfs_ = nullptr;
+    std::string map_prefix_;
     std::shared_ptr<textures::TextureLoader> tex_loader_;
     bool prefer_hd_ = true;
 

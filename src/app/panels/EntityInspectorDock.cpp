@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include <QAbstractItemView>
+#include <QBrush>
 #include <QColor>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -55,7 +56,7 @@ void EntityInspectorDock::BuildUi() {
     list_layout->setSpacing(4);
 
     filter_edit_ = new QLineEdit(list_panel);
-    filter_edit_->setPlaceholderText("Filter by classname, target, #index...");
+    filter_edit_->setPlaceholderText("Filter classname, target, MISSING, #index...");
     filter_edit_->setClearButtonEnabled(true);
     list_layout->addWidget(filter_edit_);
 
@@ -66,7 +67,7 @@ void EntityInspectorDock::BuildUi() {
     entity_list_->setUniformItemSizes(true);
     list_layout->addWidget(entity_list_);
 
-    // --- Нижняя часть: свойства выбранной сущности ---
+    // --- Нижняя часть: свойства и статус модели выбранной сущности ---
     auto* props_panel = new QWidget(splitter);
     auto* props_layout = new QVBoxLayout(props_panel);
     props_layout->setContentsMargins(0, 0, 0, 0);
@@ -84,6 +85,10 @@ void EntityInspectorDock::BuildUi() {
     header_row->addWidget(focus_button_);
 
     props_layout->addLayout(header_row);
+
+    model_status_label_ = new QLabel("", props_panel);
+    model_status_label_->setWordWrap(true);
+    props_layout->addWidget(model_status_label_);
 
     properties_table_ = new QTableWidget(0, 2, props_panel);
     properties_table_->setHorizontalHeaderLabels({ "Key", "Value" });
@@ -132,13 +137,25 @@ void EntityInspectorDock::SetEntities(
     const config::EntityDefRegistry& registry) {
     entities_ = entities;
     registry_ = registry;
+    boxes_by_entity_.clear();
     selected_entity_index_ = -1;
     RebuildEntityList();
     PopulatePropertiesTable(nullptr);
 }
 
+void EntityInspectorDock::UpdateEntityBoxes(const std::vector<config::EntityBox>& boxes) {
+    boxes_by_entity_.clear();
+    boxes_by_entity_.reserve(boxes.size());
+    for (const auto& b : boxes) {
+        boxes_by_entity_[b.entity_index] = b;
+    }
+    RebuildEntityList();
+    PopulatePropertiesTable(FindEntityByIndex(selected_entity_index_));
+}
+
 void EntityInspectorDock::Clear() {
     entities_.clear();
+    boxes_by_entity_.clear();
     selected_entity_index_ = -1;
     {
         QSignalBlocker blocker(entity_list_);
@@ -169,7 +186,6 @@ void EntityInspectorDock::SelectEntity(int entity_index) {
         }
     }
 
-    // Сущность есть, но скрыта текущим текстовым фильтром списка
     entity_list_->clearSelection();
 }
 
@@ -193,8 +209,22 @@ void EntityInspectorDock::RebuildEntityList() {
             label += QString("  -> %1").arg(ToQString(*tg));
         }
 
+        const config::EntityBox* box = FindBoxByEntityIndex(ent.index);
+        bool is_missing_model = false;
+        if (box) {
+            if (box->model_state == config::EntityModelState::Missing) {
+                label += "  [MISSING]";
+                is_missing_model = true;
+            } else if (box->model_state == config::EntityModelState::NoModel && !box->is_brush) {
+                label += "  [BOX]";
+            }
+        }
+
         if (!needle.isEmpty()) {
             bool matched = label.contains(needle, Qt::CaseInsensitive);
+            if (!matched && box && !box->model_status_note.empty()) {
+                matched = QString::fromStdString(box->model_status_note).contains(needle, Qt::CaseInsensitive);
+            }
             if (!matched) {
                 for (const auto& [k, v] : ent.properties) {
                     if (QString::fromStdString(k).contains(needle, Qt::CaseInsensitive) ||
@@ -211,9 +241,13 @@ void EntityInspectorDock::RebuildEntityList() {
 
         const bool is_brush = ent.brush_model_index.has_value() && *ent.brush_model_index > 0;
         const auto def = registry_.Resolve(ent.classname, is_brush);
+        const glm::vec3 swatch = is_missing_model ? glm::vec3(1.0f, 0.22f, 0.78f) : def.color;
 
-        auto* item = new QListWidgetItem(MakeColorSwatchIcon(def.color), label, entity_list_);
+        auto* item = new QListWidgetItem(MakeColorSwatchIcon(swatch), label, entity_list_);
         item->setData(Qt::UserRole, ent.index);
+        if (is_missing_model) {
+            item->setForeground(QBrush(QColor(235, 95, 195)));
+        }
         ++shown;
 
         if (ent.index == selected_entity_index_) {
@@ -232,7 +266,8 @@ void EntityInspectorDock::PopulatePropertiesTable(const bsp::Entity* entity) {
     properties_table_->setRowCount(0);
 
     if (!entity) {
-        selected_header_label_->setText("No entity selected (LMB on AABB)");
+        selected_header_label_->setText("No entity selected (LMB on model or AABB)");
+        model_status_label_->setText("");
         focus_button_->setEnabled(false);
         return;
     }
@@ -246,6 +281,30 @@ void EntityInspectorDock::PopulatePropertiesTable(const bsp::Entity* entity) {
             .arg(entity->index)
             .arg(QString::fromStdString(entity->classname))
             .arg(cat));
+
+    if (const auto* box = FindBoxByEntityIndex(entity->index)) {
+        const QString note = QString::fromStdString(box->model_status_note).toHtmlEscaped();
+        switch (box->model_state) {
+        case config::EntityModelState::Loaded:
+            model_status_label_->setText(
+                QString("<span style='color:#4ec970;'><b>[MODEL OK]</b></span> %1").arg(note));
+            break;
+        case config::EntityModelState::Missing:
+            model_status_label_->setText(
+                QString("<span style='color:#ff4dc4;'><b>[MODEL MISSING]</b></span> %1").arg(note));
+            break;
+        case config::EntityModelState::NoModel:
+            model_status_label_->setText(
+                QString("<span style='color:#b8b8c0;'><b>[NO MODEL — AABB]</b></span> %1").arg(note));
+            break;
+        case config::EntityModelState::Pending:
+        default:
+            model_status_label_->setText("<span style='color:#d0b850;'><b>[PENDING]</b></span>");
+            break;
+        }
+    } else {
+        model_status_label_->setText("<span style='color:#9a9aa4;'>[NO SPATIAL BOX]</span>");
+    }
 
     const bool has_spatial_pos = entity->origin.has_value() || is_brush;
     focus_button_->setEnabled(has_spatial_pos);
@@ -267,6 +326,13 @@ const bsp::Entity* EntityInspectorDock::FindEntityByIndex(int entity_index) cons
         if (ent.index == entity_index) {
             return &ent;
         }
+    }
+    return nullptr;
+}
+
+const config::EntityBox* EntityInspectorDock::FindBoxByEntityIndex(int entity_index) const noexcept {
+    if (const auto it = boxes_by_entity_.find(entity_index); it != boxes_by_entity_.end()) {
+        return &it->second;
     }
     return nullptr;
 }

@@ -1,9 +1,12 @@
 #include "config/EntityDefRegistry.hpp"
+#include "vfs/VirtualFileSystem.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 
 #include <glm/geometric.hpp>
@@ -43,30 +46,45 @@ glm::vec3 ReadVec3(const nlohmann::json& arr, const glm::vec3& fallback) {
         arr[0].get<float>(),
         arr[1].get<float>(),
         arr[2].get<float>()
-    );
+        );
+}
+
+std::optional<int> ParseInt(std::string_view sv) {
+    std::istringstream iss{ std::string(sv) };
+    iss.imbue(std::locale::classic());
+    int v = 0;
+    if (iss >> v) {
+        return v;
+    }
+    return std::nullopt;
 }
 
 } // namespace
 
 std::string_view EntityCategoryName(EntityCategory cat) noexcept {
     switch (cat) {
-        case EntityCategory::Player:  return "Player";
-        case EntityCategory::Monster: return "Monster";
-        case EntityCategory::Weapon:  return "Weapon";
-        case EntityCategory::Item:    return "Item";
-        case EntityCategory::Trigger: return "Trigger";
-        case EntityCategory::Brush:   return "Brush";
-        case EntityCategory::Light:   return "Light";
-        case EntityCategory::Logic:   return "Logic";
-        case EntityCategory::Other:
-        case EntityCategory::Count:
-        default:                      return "Other";
+    case EntityCategory::Player:  return "Player";
+    case EntityCategory::Monster: return "Monster";
+    case EntityCategory::Weapon:  return "Weapon";
+    case EntityCategory::Item:    return "Item";
+    case EntityCategory::Trigger: return "Trigger";
+    case EntityCategory::Brush:   return "Brush";
+    case EntityCategory::Light:   return "Light";
+    case EntityCategory::Logic:   return "Logic";
+    case EntityCategory::Other:
+    case EntityCategory::Count:
+    default:                      return "Other";
     }
 }
 
 EntityDefRegistry::EntityDefRegistry() {
     auto set_default = [&](EntityCategory cat, glm::vec3 color, glm::vec3 mins, glm::vec3 maxs) {
-        category_defaults_[static_cast<std::size_t>(cat)] = EntityDef{ cat, color, mins, maxs };
+        EntityDef def;
+        def.category = cat;
+        def.color = color;
+        def.mins = mins;
+        def.maxs = maxs;
+        category_defaults_[static_cast<std::size_t>(cat)] = std::move(def);
     };
 
     set_default(EntityCategory::Player,  { 0.15f, 0.95f, 0.30f }, { -16, -16, -24 }, { 16, 16, 32 });
@@ -105,16 +123,28 @@ EntityDefRegistry EntityDefRegistry::LoadFromFile(const std::filesystem::path& f
     if (root.contains("classes") && root["classes"].is_object()) {
         for (const auto& [cls_name, val] : root["classes"].items()) {
             const EntityCategory cat = val.contains("category")
-                ? ParseCategoryName(val["category"].get<std::string>())
-                : GuessCategory(cls_name, false);
+            ? ParseCategoryName(val["category"].get<std::string>())
+            : GuessCategory(cls_name, false);
 
             EntityDef def = reg.category_defaults_[static_cast<std::size_t>(cat)];
             def.category = cat;
-            if (val.contains("color")) def.color = ReadVec3(val["color"], def.color);
-            if (val.contains("mins"))  def.mins  = ReadVec3(val["mins"],  def.mins);
-            if (val.contains("maxs"))  def.maxs  = ReadVec3(val["maxs"],  def.maxs);
+            if (val.contains("color"))          def.color = ReadVec3(val["color"], def.color);
+            if (val.contains("mins"))           def.mins  = ReadVec3(val["mins"],  def.mins);
+            if (val.contains("maxs"))           def.maxs  = ReadVec3(val["maxs"],  def.maxs);
+            if (val.contains("model") && val["model"].is_string()) {
+                def.model_path = vfs::VirtualFileSystem::NormalizePath(val["model"].get<std::string>());
+            }
+            if (val.contains("skin_index") && val["skin_index"].is_number_integer()) {
+                def.skin_index = std::max(0, val["skin_index"].get<int>());
+            }
+            if (val.contains("scale") && val["scale"].is_number()) {
+                def.model_scale = std::max(0.01f, val["scale"].get<float>());
+            }
+            if (val.contains("z_offset") && val["z_offset"].is_number()) {
+                def.model_z_offset = val["z_offset"].get<float>();
+            }
 
-            reg.class_defs_[ToLowerAscii(cls_name)] = def;
+            reg.class_defs_[ToLowerAscii(cls_name)] = std::move(def);
         }
     }
 
@@ -169,7 +199,7 @@ glm::vec3 EntityDefRegistry::ForwardFromQuakeAngles(const glm::vec3& angles_deg)
         cp * std::cos(yaw),
         cp * std::sin(yaw),
         -std::sin(pitch)
-    ));
+        ));
 }
 
 std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(const bsp::BspMap& map) const {
@@ -182,11 +212,11 @@ std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(const bsp::BspMap& ma
         }
 
         const bool has_valid_brush = ent.brush_model_index.has_value() &&
-            *ent.brush_model_index > 0 &&
-            static_cast<std::size_t>(*ent.brush_model_index) < map.models.size();
+                                     *ent.brush_model_index > 0 &&
+                                     static_cast<std::size_t>(*ent.brush_model_index) < map.models.size();
 
         if (!has_valid_brush && !ent.origin.has_value()) {
-            continue; // Сущности без координат и без браша не имеют позиции в 3D
+            continue;
         }
 
         const EntityDef def = Resolve(ent.classname, has_valid_brush);
@@ -196,15 +226,40 @@ std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(const bsp::BspMap& ma
         box.category = def.category;
         box.color = def.color;
         box.is_brush = has_valid_brush;
+        box.angles = ent.angles.value_or(glm::vec3(0.0f));
+        box.skin_index = def.skin_index;
+        box.model_scale = def.model_scale;
+        box.model_z_offset = def.model_z_offset;
 
         if (has_valid_brush) {
             const auto& model = map.models[static_cast<std::size_t>(*ent.brush_model_index)];
             const glm::vec3 offset = ent.origin.value_or(glm::vec3(0.0f));
+            box.origin = offset;
             box.world_mins = model.mins + offset;
             box.world_maxs = model.maxs + offset;
+            box.model_state = EntityModelState::NoModel;
         } else {
+            box.origin = *ent.origin;
             box.world_mins = *ent.origin + def.mins;
             box.world_maxs = *ent.origin + def.maxs;
+
+            // Явный путь модели в свойствах сущности (не браш "*N") имеет приоритет над q2_entities.json
+            if (const auto prop_model = ent.FindProperty("model");
+                prop_model && !prop_model->empty() && !prop_model->starts_with('*')) {
+                box.model_path = vfs::VirtualFileSystem::NormalizePath(*prop_model);
+            } else {
+                box.model_path = def.model_path;
+            }
+
+            if (const auto prop_skin = ent.FindProperty("skin")) {
+                if (const auto parsed_skin = ParseInt(*prop_skin); parsed_skin && *parsed_skin >= 0) {
+                    box.skin_index = *parsed_skin;
+                }
+            }
+
+            box.model_state = box.model_path.empty()
+                                  ? EntityModelState::NoModel
+                                  : EntityModelState::Pending;
         }
 
         const bool show_dir_by_category =
@@ -213,11 +268,11 @@ std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(const bsp::BspMap& ma
             box.forward = ForwardFromQuakeAngles(*ent.angles);
             box.has_direction = true;
         } else if (show_dir_by_category) {
-            box.forward = glm::vec3(1.0f, 0.0f, 0.0f); // В Quake II угол по умолчанию = 0 (+X)
+            box.forward = glm::vec3(1.0f, 0.0f, 0.0f);
             box.has_direction = true;
         }
 
-        boxes.push_back(box);
+        boxes.push_back(std::move(box));
     }
 
     return boxes;

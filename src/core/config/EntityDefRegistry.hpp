@@ -31,23 +31,43 @@ constexpr std::size_t kEntityCategoryCount = static_cast<std::size_t>(EntityCate
 
 std::string_view EntityCategoryName(EntityCategory cat) noexcept;
 
+enum class EntityModelState : std::uint8_t {
+    NoModel = 0, // Для сущности не задана 3D-модель (триггеры, свет, логика)
+    Pending,     // Модель задана, ожидает загрузки на GPU
+    Loaded,      // Модель успешно загружена и отображается в 3D
+    Missing      // Модель задана, но файл не найден или не удалось загрузить
+};
+
 struct EntityDef {
     EntityCategory category = EntityCategory::Other;
     glm::vec3 color{ 0.85f, 0.55f, 0.85f };
     glm::vec3 mins{ -8.0f, -8.0f, -8.0f };
     glm::vec3 maxs{  8.0f,  8.0f,  8.0f };
+    std::string model_path;
+    int skin_index = 0;
+    float model_scale = 1.0f;
+    float model_z_offset = 0.0f;
 };
 
-// Готовый world-space AABB одной сущности на карте для рендера и RayPicker
+// Готовый world-space AABB и метаданные модели одной сущности на карте
 struct EntityBox {
     int entity_index = -1;
     EntityCategory category = EntityCategory::Other;
+    glm::vec3 origin{ 0.0f };
+    glm::vec3 angles{ 0.0f }; // (pitch, yaw, roll) в градусах Quake II
     glm::vec3 world_mins{ 0.0f };
     glm::vec3 world_maxs{ 0.0f };
     glm::vec3 color{ 1.0f };
     glm::vec3 forward{ 1.0f, 0.0f, 0.0f };
     bool has_direction = false;
     bool is_brush = false;
+
+    std::string model_path;
+    int skin_index = 0;
+    float model_scale = 1.0f;
+    float model_z_offset = 0.0f;
+    EntityModelState model_state = EntityModelState::NoModel;
+    std::string model_status_note;
 
     glm::vec3 Center() const noexcept { return (world_mins + world_maxs) * 0.5f; }
     glm::vec3 Size() const noexcept { return world_maxs - world_mins; }
@@ -61,7 +81,7 @@ public:
 
     EntityDef Resolve(std::string_view classname, bool is_brush_entity = false) const;
 
-    // Строит список AABB для всех отображаемых сущностей карты (пропуская worldspawn)
+    // Строит список AABB и привязок моделей для всех отображаемых сущностей карты
     std::vector<EntityBox> BuildEntityBoxes(const bsp::BspMap& map) const;
 
 private:

@@ -15,6 +15,8 @@ add_library(dequake_render STATIC
     ModelAnimator.cpp
     ModelRenderer.hpp
     ModelRenderer.cpp
+    MapEntityScene.hpp
+    MapEntityScene.cpp
 )
 
 add_library(dequake::render ALIAS dequake_render)

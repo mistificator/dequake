@@ -4,10 +4,12 @@
 #include "config/ResourceConfig.hpp"
 #include "textures/TextureLoader.hpp"
 
+#include <QActionGroup>
 #include <QFileDialog>
 #include <QKeySequence>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -54,7 +56,9 @@ MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* par
 }
 
 MainWindow::~MainWindow() {
-    // Отвязываем ссылку на vfs_ до разрушения членов MainWindow и дочерних виджетов
+    if (viewport_) {
+        viewport_->ClearEntityScene();
+    }
     if (model_studio_) {
         model_studio_->SetVfs(nullptr);
     }
@@ -121,6 +125,26 @@ void MainWindow::BuildUi() {
     connect(entity_inspector_dock_, &EntityInspectorDock::focusEntityRequested,
             viewport_, &ViewportWidget::FocusOnEntity);
 
+    connect(viewport_, &ViewportWidget::entityModelsUpdated, this,
+            [this](const std::vector<config::EntityBox>& boxes,
+                   const render::MapEntityLoadSummary& summary) {
+                entity_inspector_dock_->UpdateEntityBoxes(boxes);
+                if (current_map_) {
+                    last_map_stats_text_ =
+                        QString("%1 | %2 tris | %3 batches | Entities: %4 (%5 models, %6 box-only, %7 missing)")
+                            .arg(QString::fromStdString(current_map_path_))
+                            .arg(current_map_tris_)
+                            .arg(current_map_batches_)
+                            .arg(current_map_->entities.size())
+                            .arg(summary.loaded_entities)
+                            .arg(summary.no_model_entities)
+                            .arg(summary.missing_entities);
+                    if (workspace_tabs_->currentIndex() == TabMapViewer) {
+                        map_stats_label_->setText(last_map_stats_text_);
+                    }
+                }
+            });
+
     // --- Тулбар вьюпорта карты ---
     viewport_toolbar_ = addToolBar("Viewport");
     viewport_toolbar_->setObjectName("ViewportToolBar");
@@ -159,11 +183,25 @@ void MainWindow::BuildUi() {
 
     viewport_toolbar_->addSeparator();
 
-    auto* show_entities_act = new QAction("Entities AABB", this);
+    auto* show_entities_act = new QAction("Entities", this);
     show_entities_act->setCheckable(true);
     show_entities_act->setChecked(viewport_->EntitySettings().enabled);
     connect(show_entities_act, &QAction::toggled, viewport_, &ViewportWidget::SetEntitiesVisible);
     viewport_toolbar_->addAction(show_entities_act);
+
+    // Переключатель режима отображения сущностей: Models (по умолчанию) / AABB Only / Models + AABB
+    entity_display_combo_ = new QComboBox(viewport_toolbar_);
+    entity_display_combo_->addItem("Models", static_cast<int>(render::EntityDisplayMode::Models));
+    entity_display_combo_->addItem("AABB Only", static_cast<int>(render::EntityDisplayMode::AabbOnly));
+    entity_display_combo_->addItem("Models + AABB", static_cast<int>(render::EntityDisplayMode::ModelsAndAabb));
+    entity_display_combo_->setToolTip("Entity display mode (Models falls back to marked AABB if no model)");
+    viewport_toolbar_->addWidget(entity_display_combo_);
+    connect(entity_display_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (idx >= 0) {
+            SetEntityDisplayModeUi(static_cast<render::EntityDisplayMode>(
+                entity_display_combo_->itemData(idx).toInt()));
+        }
+    });
 
     auto* show_dirs_act = new QAction("Arrows", this);
     show_dirs_act->setCheckable(true);
@@ -209,7 +247,7 @@ void MainWindow::BuildUi() {
     viewport_toolbar_->addSeparator();
     viewport_toolbar_->addWidget(new QLabel(" Spawn: ", this));
     spawn_combo_ = new QComboBox(this);
-    spawn_combo_->setMinimumWidth(180);
+    spawn_combo_->setMinimumWidth(170);
     viewport_toolbar_->addWidget(spawn_combo_);
     connect(spawn_combo_, QOverload<int>::of(&QComboBox::activated),
             this, &MainWindow::JumpToSpawnIndex);
@@ -239,8 +277,9 @@ void MainWindow::BuildUi() {
                 entity_defs_ = config::EntityDefRegistry::LoadFromFile(
                     std::filesystem::path(chosen.toStdU16String()));
                 if (current_map_) {
-                    viewport_->SetEntityBoxes(entity_defs_.BuildEntityBoxes(*current_map_));
+                    const std::string map_prefix = vfs_.FindMountPrefix(current_map_path_);
                     entity_inspector_dock_->SetEntities(current_map_->entities, entity_defs_);
+                    viewport_->SetEntityScene(&vfs_, map_prefix, entity_defs_.BuildEntityBoxes(*current_map_));
                 }
             } catch (const std::exception& ex) {
                 QMessageBox::warning(this, "Entity Definitions Error", QString::fromUtf8(ex.what()));
@@ -252,7 +291,7 @@ void MainWindow::BuildUi() {
     auto* quit_action = file_menu->addAction("Exit");
     connect(quit_action, &QAction::triggered, this, &QWidget::close);
 
-    // Меню View: переключение режимов и возврат закрытых док-окон
+    // Меню View
     auto* view_menu = menuBar()->addMenu("&View");
 
     auto* tab_map_act = view_menu->addAction("Switch to &Map Viewer");
@@ -290,13 +329,34 @@ void MainWindow::BuildUi() {
     entities_menu_->addAction(show_entities_act);
     entities_menu_->addAction(show_dirs_act);
     entities_menu_->addSeparator();
+
+    auto* mode_group = new QActionGroup(this);
+    mode_group->setExclusive(true);
+    const std::array<std::pair<const char*, render::EntityDisplayMode>, 3> mode_defs = {{
+        { "Display: Models (AABB fallback)", render::EntityDisplayMode::Models },
+        { "Display: AABB Only",              render::EntityDisplayMode::AabbOnly },
+        { "Display: Models + AABB",          render::EntityDisplayMode::ModelsAndAabb }
+    }};
+    for (std::size_t i = 0; i < mode_defs.size(); ++i) {
+        auto* act = entities_menu_->addAction(mode_defs[i].first);
+        act->setCheckable(true);
+        act->setChecked(i == 0);
+        mode_group->addAction(act);
+        display_mode_actions_[i] = act;
+        const auto mode = mode_defs[i].second;
+        connect(act, &QAction::triggered, this, [this, mode]() {
+            SetEntityDisplayModeUi(mode);
+        });
+    }
+
+    entities_menu_->addSeparator();
     for (QAction* act : category_actions_) {
         entities_menu_->addAction(act);
     }
 
     // --- Статус-бар ---
     last_map_stats_text_ = "No map loaded | LMB: pick entity | RMB+WASD/QE: fly | F: focus";
-    last_studio_status_text_ = "Model Studio | Select any model on the left or click Auto-Assemble Q3";
+    last_studio_status_text_ = "Model Studio | Select any model on the left (Auto-Assemble is ON)";
 
     map_stats_label_ = new QLabel(last_map_stats_text_, this);
     camera_status_label_ = new QLabel("", this);
@@ -326,6 +386,25 @@ void MainWindow::BuildUi() {
             });
 
     connect(workspace_tabs_, &QTabWidget::currentChanged, this, &MainWindow::OnWorkspaceTabChanged);
+}
+
+void MainWindow::SetEntityDisplayModeUi(render::EntityDisplayMode mode) {
+    viewport_->SetEntityDisplayMode(mode);
+
+    const int mode_int = static_cast<int>(mode);
+    if (entity_display_combo_) {
+        QSignalBlocker blocker(entity_display_combo_);
+        const int idx = entity_display_combo_->findData(mode_int);
+        if (idx >= 0) {
+            entity_display_combo_->setCurrentIndex(idx);
+        }
+    }
+    if (mode_int >= 0 && static_cast<std::size_t>(mode_int) < display_mode_actions_.size()) {
+        if (QAction* act = display_mode_actions_[static_cast<std::size_t>(mode_int)]) {
+            QSignalBlocker blocker(act);
+            act->setChecked(true);
+        }
+    }
 }
 
 void MainWindow::OnWorkspaceTabChanged(int new_index) {
@@ -384,7 +463,7 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         vfs::VirtualFileSystem new_vfs;
         const auto report = new_vfs.MountFromConfig(cfg);
 
-        // Отвязываем старую VFS от Студии перед перемещением, затем передаём обновлённую
+        viewport_->ClearEntityScene();
         model_studio_->SetVfs(nullptr);
         vfs_ = std::move(new_vfs);
         model_studio_->SetVfs(&vfs_, workspace_output_dir_);
@@ -451,28 +530,26 @@ void MainWindow::OpenMap(const std::string& virtual_path) {
         current_map_path_ = virtual_path;
         current_bounds_min_ = geom.bounds_min;
         current_bounds_max_ = geom.bounds_max;
-
-        const std::size_t tris = geom.indices.size() / 3;
-        const std::size_t batches = geom.batches.size();
-        const std::size_t entities = parsed.entities.size();
-        const std::size_t boxes_count = entity_boxes.size();
+        current_map_tris_ = geom.indices.size() / 3;
+        current_map_batches_ = geom.batches.size();
 
         current_map_ = std::move(parsed);
-        viewport_->SetWorldGeometry(std::move(geom), std::move(tex_loader), prefer_hd_textures_);
-        viewport_->SetEntityBoxes(std::move(entity_boxes));
         entity_inspector_dock_->SetEntities(current_map_->entities, entity_defs_);
+
+        // Сначала передаём геометрию и общий TextureLoader, затем грузим 3D-модели сущностей
+        viewport_->SetWorldGeometry(std::move(geom), tex_loader, prefer_hd_textures_);
+        viewport_->SetEntityScene(&vfs_, map_prefix, std::move(entity_boxes));
 
         RebuildSpawnPoints();
         ResetCameraToStart();
 
         setWindowTitle(QString("Dequake Studio — %1").arg(QString::fromStdString(virtual_path)));
         last_map_stats_text_ =
-            QString("%1 | %2 tris | %3 batches | %4 entities (%5 AABBs) | LMB: pick | F: focus")
+            QString("%1 | %2 tris | %3 batches | Entities: %4 | LMB: pick | F: focus")
                 .arg(QString::fromStdString(virtual_path))
-                .arg(tris)
-                .arg(batches)
-                .arg(entities)
-                .arg(boxes_count);
+                .arg(current_map_tris_)
+                .arg(current_map_batches_)
+                .arg(current_map_->entities.size());
 
         if (workspace_tabs_->currentIndex() == TabMapViewer) {
             map_stats_label_->setText(last_map_stats_text_);

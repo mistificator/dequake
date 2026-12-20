@@ -29,10 +29,13 @@ ViewportWidget::ViewportWidget(QWidget* parent)
 }
 
 ViewportWidget::~ViewportWidget() {
-    makeCurrent();
-    aabb_renderer_.Destroy();
-    world_renderer_.Destroy();
-    doneCurrent();
+    if (gl_initialized_ && context()) {
+        makeCurrent();
+        map_entity_scene_.Destroy();
+        aabb_renderer_.Destroy();
+        world_renderer_.Destroy();
+        doneCurrent();
+    }
 }
 
 void ViewportWidget::SetWorldGeometry(
@@ -54,23 +57,60 @@ void ViewportWidget::SetWorldGeometry(
 
 void ViewportWidget::ReloadTextures(bool prefer_hd) {
     prefer_hd_ = prefer_hd;
-    if (gl_initialized_ && tex_loader_) {
+    if (gl_initialized_) {
         makeCurrent();
-        world_renderer_.ReloadTextures(tex_loader_.get(), prefer_hd_);
+        if (tex_loader_) {
+            world_renderer_.ReloadTextures(tex_loader_.get(), prefer_hd_);
+        }
+        map_entity_scene_.ReloadTextures(prefer_hd_);
         doneCurrent();
         update();
     }
 }
 
-void ViewportWidget::SetEntityBoxes(std::vector<config::EntityBox> boxes) {
+void ViewportWidget::ApplyEntitySceneNow(std::vector<config::EntityBox> boxes) {
+    render::MapEntityLoadSummary summary;
+    if (vfs_) {
+        summary = map_entity_scene_.LoadForEntities(
+            *vfs_, map_prefix_, boxes, tex_loader_, prefer_hd_);
+    } else {
+        map_entity_scene_.Clear();
+    }
+
+    aabb_renderer_.SetBoxes(std::move(boxes));
+    emit entityModelsUpdated(aabb_renderer_.Boxes(), summary);
+}
+
+void ViewportWidget::SetEntityScene(
+    const vfs::VirtualFileSystem* vfs,
+    std::string map_prefix,
+    std::vector<config::EntityBox> boxes) {
+    vfs_ = vfs;
+    map_prefix_ = std::move(map_prefix);
     selected_entity_index_ = -1;
+
     if (gl_initialized_) {
         makeCurrent();
-        aabb_renderer_.SetBoxes(std::move(boxes));
+        ApplyEntitySceneNow(std::move(boxes));
         doneCurrent();
         update();
     } else {
         pending_boxes_ = std::move(boxes);
+    }
+}
+
+void ViewportWidget::ClearEntityScene() {
+    vfs_ = nullptr;
+    map_prefix_.clear();
+    pending_boxes_.reset();
+    selected_entity_index_ = -1;
+
+    if (gl_initialized_) {
+        makeCurrent();
+        map_entity_scene_.Clear();
+        aabb_renderer_.SetBoxes({});
+        doneCurrent();
+        update();
     }
 }
 
@@ -95,7 +135,6 @@ void ViewportWidget::FocusOnEntity(int entity_index) {
     const float diag = glm::length(it->Size());
     const float dist = std::clamp(diag * 1.45f, 96.0f, 420.0f);
 
-    // Сохраняем текущий горизонтальный ракурс камеры, приподнимая точку обзора
     glm::vec3 fwd = camera_.Forward();
     glm::vec3 horiz(-fwd.x, -fwd.y, 0.0f);
     if (glm::length(horiz) < 0.05f) {
@@ -119,11 +158,13 @@ void ViewportWidget::SetCameraPose(const glm::vec3& position, float yaw_deg, flo
 
 void ViewportWidget::SetWireframe(bool enabled) {
     render_settings_.wireframe = enabled;
+    model_render_settings_.wireframe = enabled;
     update();
 }
 
 void ViewportWidget::SetBackfaceCulling(bool enabled) {
     render_settings_.backface_culling = enabled;
+    model_render_settings_.backface_culling = enabled;
     update();
 }
 
@@ -134,16 +175,26 @@ void ViewportWidget::SetShowUvGrid(bool enabled) {
 
 void ViewportWidget::SetUseTextures(bool enabled) {
     render_settings_.use_textures = enabled;
+    model_render_settings_.use_textures = enabled;
     update();
 }
 
 void ViewportWidget::SetNearestFiltering(bool enabled) {
     render_settings_.nearest_filtering = enabled;
+    model_render_settings_.nearest_filtering = enabled;
     update();
 }
 
 void ViewportWidget::SetEntitiesVisible(bool enabled) {
     entity_settings_.enabled = enabled;
+    update();
+}
+
+void ViewportWidget::SetEntityDisplayMode(render::EntityDisplayMode mode) {
+    if (entity_settings_.display_mode == mode) {
+        return;
+    }
+    entity_settings_.display_mode = mode;
     update();
 }
 
@@ -169,6 +220,10 @@ void ViewportWidget::initializeGL() {
         emit renderError(QString::fromStdString(aabb_renderer_.LastError()));
         return;
     }
+    if (!map_entity_scene_.Initialize()) {
+        emit renderError(QString::fromStdString(map_entity_scene_.LastError()));
+        return;
+    }
 
     gl_initialized_ = true;
     if (pending_geometry_) {
@@ -176,8 +231,9 @@ void ViewportWidget::initializeGL() {
         pending_geometry_.reset();
     }
     if (pending_boxes_) {
-        aabb_renderer_.SetBoxes(std::move(*pending_boxes_));
+        auto boxes = std::move(*pending_boxes_);
         pending_boxes_.reset();
+        ApplyEntitySceneNow(std::move(boxes));
     }
 }
 
@@ -199,7 +255,10 @@ void ViewportWidget::paintGL() {
 
     if (gl_initialized_) {
         const glm::mat4 vp = camera_.ViewProjectionMatrix();
-        world_renderer_.Render(vp, camera_.Position(), render_settings_);
+        const glm::vec3 cam_pos = camera_.Position();
+
+        world_renderer_.Render(vp, cam_pos, render_settings_);
+        map_entity_scene_.Render(vp, cam_pos, entity_settings_, model_render_settings_, selected_entity_index_);
         aabb_renderer_.Render(vp, entity_settings_, selected_entity_index_);
     }
 
@@ -210,6 +269,10 @@ void ViewportWidget::TickFrame() {
     const qint64 now_ns = clock_.nsecsElapsed();
     const float dt = std::clamp(static_cast<float>(now_ns - last_frame_ns_) * 1e-9f, 0.0f, 0.1f);
     last_frame_ns_ = now_ns;
+
+    if (!isVisible()) {
+        return;
+    }
 
     float fwd = 0.0f;
     float right = 0.0f;

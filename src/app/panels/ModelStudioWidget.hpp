@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ModelViewportWidget.hpp"
+#include "models/Q3AnimConfig.hpp"
 #include "models/Q3SkinParser.hpp"
 #include "models/Q4AssemblyResolver.hpp"
-#include "models/Q3AnimConfig.hpp"
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
@@ -22,6 +22,7 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QSlider>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QWidget>
 
@@ -74,6 +75,8 @@ private:
     void OnClearSlot(ModelSlot slot);
 
     void RefreshSlotInfoUi();
+    void RefreshMaterialDiagnostics();
+    void CopyMissingShadersToClipboard();
     void RefreshAnimationControls();
     void RefreshExternalMd5List();
     void OnLoadExternalMd5Anim();
@@ -94,7 +97,6 @@ private:
     std::vector<vfs::FileEntry> all_models_;
     bool prefer_hd_textures_ = true;
 
-    // Кэш загрузчиков на сессию VFS (чтобы не перепарсивать .mtr / .def / colormap.pcx)
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> tex_loader_cache_;
     std::unordered_map<std::string, std::shared_ptr<models::Q4AssemblyResolver>> q4_resolver_cache_;
 
@@ -113,8 +115,13 @@ private:
     QLabel* frame_readout_label_ = nullptr;
     QDoubleSpinBox* speed_spin_ = nullptr;
 
-    // Инспектор сборки и калибровки (правая панель, вкладка 1)
+    // Правые вкладки
+    QTabWidget* right_tabs_ = nullptr;
+    int materials_tab_index_ = -1;
+
+    // Вкладка 1: Assembly & Calibration
     QLabel* model_stats_label_ = nullptr;
+    QLabel* missing_shaders_banner_ = nullptr;
     std::array<SlotUi, kModelSlotCount> slot_ui_{};
     QComboBox* upper_clip_combo_ = nullptr;
     QWidget* q4_head_row_widget_ = nullptr;
@@ -123,13 +130,20 @@ private:
     QDoubleSpinBox* scale_spin_ = nullptr;
     QDoubleSpinBox* z_offset_spin_ = nullptr;
 
-    // Анимации, .md5anim и маркеры кадров (правая панель, вкладка 2)
+    // Вкладка 2: Animations & Markers
     QComboBox* primary_clip_combo_ = nullptr;
     QWidget* md5_anim_group_ = nullptr;
     QComboBox* md5_anim_combo_ = nullptr;
     QComboBox* event_name_combo_ = nullptr;
     QTableWidget* markers_table_ = nullptr;
     std::vector<FrameEventMarker> markers_;
+
+    // Вкладка 3: Materials / Shaders Diagnostics
+    QLabel* materials_summary_label_ = nullptr;
+    QCheckBox* missing_only_check_ = nullptr;
+    QPushButton* copy_missing_btn_ = nullptr;
+    QTableWidget* materials_table_ = nullptr;
+    std::vector<SlotMaterialDiagnostic> cached_material_diags_;
 };
 
 } // namespace dequake::app

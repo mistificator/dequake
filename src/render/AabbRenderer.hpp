@@ -18,6 +18,12 @@ namespace dequake::render {
 
 using EntityCategoryMask = std::array<bool, config::kEntityCategoryCount>;
 
+enum class EntityDisplayMode : std::uint8_t {
+    Models = 0,     // По умолчанию: 3D-модели, а при отсутствии модели — AABB с 3D-пометкой
+    AabbOnly,       // Только схематичные AABB-коробки
+    ModelsAndAabb   // 3D-модели вместе с AABB-коробками (для проверки коллизий)
+};
+
 inline EntityCategoryMask DefaultEntityCategoryMask() noexcept {
     EntityCategoryMask mask{};
     mask.fill(false);
@@ -31,6 +37,7 @@ inline EntityCategoryMask DefaultEntityCategoryMask() noexcept {
 
 struct EntityRenderSettings {
     bool enabled = true;
+    EntityDisplayMode display_mode = EntityDisplayMode::Models;
     bool show_directions = true;
     float fill_alpha = 0.24f;
     EntityCategoryMask visible_categories = DefaultEntityCategoryMask();
@@ -68,7 +75,9 @@ private:
         glm::vec4 color{ 1.0f };
     };
 
-    void RebuildGpuBuffers(const EntityCategoryMask& visible_categories, int selected_entity_index);
+    void RebuildGpuBuffers(const EntityCategoryMask& visible_categories,
+                           EntityDisplayMode display_mode,
+                           int selected_entity_index);
 
     bool initialized_ = false;
     std::unique_ptr<QOpenGLShaderProgram> box_shader_;
@@ -86,10 +95,13 @@ private:
 
     std::vector<config::EntityBox> boxes_;
     std::size_t instance_count_ = 0;
-    std::size_t line_vertex_count_ = 0;
+    std::size_t mark_vertex_count_ = 0;
+    std::size_t arrow_vertex_offset_ = 0;
+    std::size_t arrow_vertex_count_ = 0;
 
     bool buffers_dirty_ = true;
     EntityCategoryMask cached_mask_{};
+    EntityDisplayMode cached_display_mode_ = EntityDisplayMode::Models;
     int cached_selected_index_ = -1;
     std::string last_error_;
 };

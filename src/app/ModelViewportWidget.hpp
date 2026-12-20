@@ -9,7 +9,9 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include <QElapsedTimer>
 #include <QOpenGLWidget>
@@ -33,6 +35,11 @@ constexpr std::size_t kModelSlotCount = static_cast<std::size_t>(ModelSlot::Coun
 struct SlotAttachment {
     std::string joint_name;          // Пусто -> стандартный тег слота (tag_torso / tag_head / tag_weapon)
     glm::vec3 local_offset{ 0.0f };  // Дополнительное смещение в локальном пространстве кости/тега
+};
+
+struct SlotMaterialDiagnostic {
+    ModelSlot slot = ModelSlot::Primary;
+    render::MaterialDiagnostic diag;
 };
 
 struct PlaybackInfo {
@@ -70,6 +77,7 @@ public:
     void ReloadAllTextures(bool prefer_hd);
 
     std::shared_ptr<models::ModelAsset> SlotAsset(ModelSlot slot) const noexcept;
+    std::vector<SlotMaterialDiagnostic> CollectMaterialDiagnostics() const;
 
     // Управление анимацией
     void SetSlotClip(ModelSlot slot, int clip_index);
@@ -91,6 +99,7 @@ public:
     void SetBackfaceCulling(bool enabled);
     void SetShowNormals(bool enabled);
     void SetNearestFiltering(bool enabled);
+    void SetShowCollisionMeshes(bool enabled);
     void SetShowSkeleton(bool enabled);
     void SetShowTags(bool enabled);
     void SetShowGrid(bool enabled);
@@ -110,6 +119,7 @@ public:
 
 signals:
     void playbackUpdated(const PlaybackInfo& info);
+    void materialDiagnosticsUpdated();
     void statusUpdated(float fps, float cameraDistance);
     void renderError(const QString& message);
 

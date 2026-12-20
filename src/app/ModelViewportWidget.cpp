@@ -115,6 +115,7 @@ void ModelViewportWidget::EndBatchUpdate(bool reset_camera) {
     }
 
     emit playbackUpdated(CurrentPlaybackInfo());
+    emit materialDiagnosticsUpdated();
     update();
 }
 
@@ -167,6 +168,7 @@ void ModelViewportWidget::SetSlotModel(
     }
 
     emit playbackUpdated(CurrentPlaybackInfo());
+    emit materialDiagnosticsUpdated();
     update();
 }
 
@@ -191,6 +193,7 @@ void ModelViewportWidget::ClearSlot(ModelSlot slot) {
         if (slot == ModelSlot::Primary) {
             emit playbackUpdated(CurrentPlaybackInfo());
         }
+        emit materialDiagnosticsUpdated();
         update();
     }
 }
@@ -206,6 +209,7 @@ void ModelViewportWidget::ClearAllSlots() {
     }
     if (!in_batch_update_) {
         emit playbackUpdated(CurrentPlaybackInfo());
+        emit materialDiagnosticsUpdated();
         update();
     }
 }
@@ -236,6 +240,7 @@ void ModelViewportWidget::RefreshSlotMaterials(ModelSlot slot, bool prefer_hd) {
         ReuploadAllSlotsToGpu();
     }
     doneCurrent();
+    emit materialDiagnosticsUpdated();
     update();
 }
 
@@ -247,11 +252,31 @@ void ModelViewportWidget::ReloadAllTextures(bool prefer_hd) {
     makeCurrent();
     ReuploadAllSlotsToGpu();
     doneCurrent();
+    emit materialDiagnosticsUpdated();
     update();
 }
 
 std::shared_ptr<models::ModelAsset> ModelViewportWidget::SlotAsset(ModelSlot slot) const noexcept {
     return slots_[SlotIdx(slot)].asset;
+}
+
+std::vector<SlotMaterialDiagnostic> ModelViewportWidget::CollectMaterialDiagnostics() const {
+    std::vector<SlotMaterialDiagnostic> out;
+    if (!gl_initialized_) {
+        return out;
+    }
+
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        const auto& st = slots_[i];
+        if (!st.asset || st.gpu_id == render::kInvalidModelId) {
+            continue;
+        }
+        auto diags = model_renderer_.GetModelDiagnostics(st.gpu_id);
+        for (auto& d : diags) {
+            out.push_back(SlotMaterialDiagnostic{ static_cast<ModelSlot>(i), std::move(d) });
+        }
+    }
+    return out;
 }
 
 void ModelViewportWidget::SetSlotClip(ModelSlot slot, int clip_index) {
@@ -401,6 +426,11 @@ void ModelViewportWidget::SetNearestFiltering(bool enabled) {
     update();
 }
 
+void ModelViewportWidget::SetShowCollisionMeshes(bool enabled) {
+    render_settings_.show_collision_meshes = enabled;
+    update();
+}
+
 void ModelViewportWidget::SetShowSkeleton(bool enabled) {
     show_skeleton_ = enabled;
     update();
@@ -490,6 +520,8 @@ void ModelViewportWidget::initializeGL() {
         FrameCameraToScene();
         pending_frame_camera_ = false;
     }
+
+    emit materialDiagnosticsUpdated();
 }
 
 void ModelViewportWidget::resizeGL(int w, int h) {
@@ -562,7 +594,6 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
         return std::nullopt;
     }
 
-    // 1. Точный или регистронезависимый поиск среди тегов MD3
     if (auto exact_tag = parent_slot.pose.FindTagTransform(joint_or_tag_name)) {
         return exact_tag;
     }
@@ -572,7 +603,6 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
         }
     }
 
-    // 2. Поиск среди узлов/костей скелета (MD5 / glTF / FBX)
     const auto& nodes = parent_slot.asset->nodes;
     const auto& xforms = parent_slot.pose.node_model_transforms;
     if (nodes.size() == xforms.size()) {
@@ -598,7 +628,6 @@ void ModelViewportWidget::UpdateSlotTransforms() {
 
     primary.world_transform = root;
 
-    // Upper крепится к tag_torso (или заданной кости) модели Primary
     if (upper.asset) {
         if (primary.asset) {
             const std::string_view target = upper.attachment.joint_name.empty()
@@ -613,13 +642,11 @@ void ModelViewportWidget::UpdateSlotTransforms() {
         }
     }
 
-    // Head крепится к tag_head модели Upper (Q3) либо к head_joint модели Primary (Q4 MD5)
     if (head.asset) {
         const SlotState* parent = upper.asset ? &upper : (primary.asset ? &primary : nullptr);
         if (!parent) {
             head.world_transform = root;
         } else if (head.asset->format == models::ModelFormat::Md5 && head.asset->bounds_min.z > 25.0f) {
-            // Защита от двойного смещения для редких голов, экспортированных сразу в мировых координатах
             head.world_transform = parent->world_transform;
         } else {
             std::optional<glm::mat4> attach;
@@ -642,7 +669,6 @@ void ModelViewportWidget::UpdateSlotTransforms() {
         }
     }
 
-    // Weapon крепится к tag_weapon модели Upper (или Primary)
     if (weapon.asset) {
         const SlotState* parent = upper.asset ? &upper : (primary.asset ? &primary : nullptr);
         if (!parent) {
