@@ -13,3 +13,12 @@
 [submodule "third_party/assimp"]
 	path = third_party/assimp
 	url = https://github.com/assimp/assimp.git
+[submodule "third_party/q2_rerelease"]
+	path = third_party/q2_rerelease
+	url = https://github.com/id-Software/quake2-rerelease-dll.git
+[submodule "third_party/jsoncpp"]
+	path = third_party/jsoncpp
+	url = https://github.com/open-source-parsers/jsoncpp.git
+[submodule "third_party/fmt"]
+	path = third_party/fmt
+	url = https://github.com/fmtlib/fmt.git

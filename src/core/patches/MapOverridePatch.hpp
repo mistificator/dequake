@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -71,7 +72,11 @@ public:
     static void SaveEntFile(const std::filesystem::path& file_path,
                             const std::vector<bsp::Entity>& active_entities);
 
-    // Применяет дельту поверх неизменяемой оригинальной карты
+    // Применяет дельту поверх неизменяемого списка сущностей (используется и в Студии, и в игровой DLL)
+    AppliedEntitySet ApplyToEntities(
+        std::span<const bsp::Entity> base_entities,
+        std::vector<std::string>* out_warnings = nullptr) const;
+
     AppliedEntitySet ApplyTo(const bsp::BspMap& base_map) const;
 
     // Операции редактирования патча

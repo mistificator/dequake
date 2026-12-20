@@ -24,6 +24,19 @@ std::string_view TrimAscii(std::string_view sv) noexcept {
     return sv;
 }
 
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::optional<glm::vec3> ParseVec3(std::string_view sv) {
     std::istringstream iss{ std::string(sv) };
     iss.imbue(std::locale::classic());
@@ -77,7 +90,8 @@ void UpsertProperty(std::vector<std::pair<std::string, std::string>>& props,
                     const std::string& key,
                     const std::string& val) {
     for (auto& [k, v] : props) {
-        if (k == key) {
+        if (EqualsIgnoreCase(k, key)) {
+            k = key;
             v = val;
             return;
         }
@@ -89,7 +103,7 @@ void EraseProperty(std::vector<std::pair<std::string, std::string>>& props,
                    std::string_view key) {
     props.erase(
         std::remove_if(props.begin(), props.end(), [&](const auto& kv) {
-            return kv.first == key;
+            return EqualsIgnoreCase(kv.first, key);
         }),
         props.end());
 }
@@ -113,10 +127,10 @@ std::string MapOverridePatch::NormalizeKey(std::string_view raw_key) {
 }
 
 std::string MapOverridePatch::ExtractMapStem(std::string_view virtual_path) {
-    const std::size_t slash = virtual_path.rfind('/');
+    const std::size_t slash = virtual_path.find_last_of("/\\");
     const std::string_view file = (slash == std::string_view::npos)
-        ? virtual_path
-        : virtual_path.substr(slash + 1);
+                                      ? virtual_path
+                                      : virtual_path.substr(slash + 1);
     const std::size_t dot = file.rfind('.');
     return std::string((dot == std::string_view::npos) ? file : file.substr(0, dot));
 }
@@ -329,28 +343,48 @@ void MapOverridePatch::SaveEntFile(
     out << ExportEntText(active_entities);
 }
 
-AppliedEntitySet MapOverridePatch::ApplyTo(const bsp::BspMap& base_map) const {
+AppliedEntitySet MapOverridePatch::ApplyToEntities(
+    std::span<const bsp::Entity> base_entities,
+    std::vector<std::string>* out_warnings) const {
     AppliedEntitySet out;
-    out.active_entities.reserve(base_map.entities.size() + added_.size());
+    out.active_entities.reserve(base_entities.size() + added_.size());
 
-    for (const auto& orig : base_map.entities) {
-        if (deleted_.contains(orig.index)) {
-            out.deleted_entities.push_back(orig);
-            out.status_by_index[orig.index] = EntityPatchStatus::Deleted;
-            continue;
+    for (const auto& orig : base_entities) {
+        if (const auto dit = deleted_.find(orig.index); dit != deleted_.end()) {
+            const auto& del = dit->second;
+            if (!del.match_classname.empty() && !EqualsIgnoreCase(orig.classname, del.match_classname)) {
+                if (out_warnings) {
+                    out_warnings->push_back(
+                        "Skipped delete #" + std::to_string(orig.index) + ": expected '" +
+                        del.match_classname + "', found '" + orig.classname + "'");
+                }
+            } else {
+                out.deleted_entities.push_back(orig);
+                out.status_by_index[orig.index] = EntityPatchStatus::Deleted;
+                continue;
+            }
         }
 
         bsp::Entity ent = orig;
-        if (const auto it = modified_.find(orig.index); it != modified_.end()) {
-            const auto& mod = it->second;
-            for (const auto& rk : mod.remove_properties) {
-                EraseProperty(ent.properties, rk);
+        if (const auto mit = modified_.find(orig.index); mit != modified_.end()) {
+            const auto& mod = mit->second;
+            if (!mod.match_classname.empty() && !EqualsIgnoreCase(orig.classname, mod.match_classname)) {
+                if (out_warnings) {
+                    out_warnings->push_back(
+                        "Skipped modify #" + std::to_string(orig.index) + ": expected '" +
+                        mod.match_classname + "', found '" + orig.classname + "'");
+                }
+                out.status_by_index[orig.index] = EntityPatchStatus::Unchanged;
+            } else {
+                for (const auto& rk : mod.remove_properties) {
+                    EraseProperty(ent.properties, rk);
+                }
+                for (const auto& [k, v] : mod.set_properties) {
+                    UpsertProperty(ent.properties, k, v);
+                }
+                RefreshParsedFields(ent);
+                out.status_by_index[orig.index] = EntityPatchStatus::Modified;
             }
-            for (const auto& [k, v] : mod.set_properties) {
-                UpsertProperty(ent.properties, k, v);
-            }
-            RefreshParsedFields(ent);
-            out.status_by_index[orig.index] = EntityPatchStatus::Modified;
         } else {
             out.status_by_index[orig.index] = EntityPatchStatus::Unchanged;
         }
@@ -368,6 +402,10 @@ AppliedEntitySet MapOverridePatch::ApplyTo(const bsp::BspMap& base_map) const {
     }
 
     return out;
+}
+
+AppliedEntitySet MapOverridePatch::ApplyTo(const bsp::BspMap& base_map) const {
+    return ApplyToEntities(base_map.entities, nullptr);
 }
 
 void MapOverridePatch::SetProperty(
@@ -391,7 +429,6 @@ void MapOverridePatch::SetProperty(
         return;
     }
 
-    // Если сущность была помечена на удаление, редактирование возвращает её в строй
     deleted_.erase(entity_index);
 
     auto& mod = modified_[entity_index];
@@ -404,7 +441,6 @@ void MapOverridePatch::SetProperty(
         std::remove(mod.remove_properties.begin(), mod.remove_properties.end(), nk),
         mod.remove_properties.end());
 
-    // Автоочистка: если значение вернулось к исходному из BSP, не храним лишнюю дельту
     if (base_entity) {
         if (const auto orig_val = base_entity->FindProperty(nk); orig_val && *orig_val == value) {
             mod.set_properties.erase(nk);
@@ -424,7 +460,7 @@ void MapOverridePatch::RemoveProperty(
     std::string_view key) {
     const std::string nk = NormalizeKey(key);
     if (nk.empty() || nk == "classname") {
-        return; // classname удалять нельзя
+        return;
     }
 
     if (IsAddedEntityIndex(entity_index)) {
@@ -461,7 +497,7 @@ void MapOverridePatch::RemoveProperty(
 
 void MapOverridePatch::DeleteEntity(int entity_index, std::string_view match_classname) {
     if (entity_index <= 0) {
-        return; // worldspawn (#0) не удаляем
+        return;
     }
 
     if (IsAddedEntityIndex(entity_index)) {

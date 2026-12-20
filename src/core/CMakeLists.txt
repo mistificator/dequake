@@ -1,3 +1,34 @@
+# Лёгкий рантайм патчей (без Qt, Assimp, miniz, stb) — общий для Dequake Studio и игровой DLL Quake II
+add_library(dequake_patch_runtime STATIC
+    bsp/BspTypes.hpp
+    bsp/EntityParser.hpp
+    bsp/EntityParser.cpp
+    patches/MapOverridePatch.hpp
+    patches/MapOverridePatch.cpp
+    patches/EntityPatchRuntime.hpp
+    patches/EntityPatchRuntime.cpp
+    patches/dequake_patch_bridge.h
+    patches/dequake_patch_bridge.cpp
+)
+
+add_library(dequake::patch_runtime ALIAS dequake_patch_runtime)
+
+target_include_directories(dequake_patch_runtime
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(dequake_patch_runtime
+    PUBLIC
+        glm::glm
+        nlohmann_json::nlohmann_json
+)
+
+if(MSVC)
+    target_compile_options(dequake_patch_runtime PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+endif()
+
+# Полное ядро Dequake Studio (VFS, BSP-геометрия, текстуры, модели)
 add_library(dequake_core STATIC
     config/ResourceConfig.hpp
     config/ResourceConfig.cpp
@@ -13,17 +44,12 @@ add_library(dequake_core STATIC
     vfs/DirArchive.cpp
     vfs/VirtualFileSystem.hpp
     vfs/VirtualFileSystem.cpp
-    bsp/BspTypes.hpp
     bsp/BspParser.hpp
     bsp/BspParser.cpp
-    bsp/EntityParser.hpp
-    bsp/EntityParser.cpp
     bsp/BspMeshBuilder.hpp
     bsp/BspMeshBuilder.cpp
     bsp/EntityLogicGraph.hpp
     bsp/EntityLogicGraph.cpp
-    patches/MapOverridePatch.hpp
-    patches/MapOverridePatch.cpp
     textures/ImageData.hpp
     textures/Palette.hpp
     textures/Palette.cpp
@@ -69,8 +95,7 @@ target_include_directories(dequake_core
 
 target_link_libraries(dequake_core
     PUBLIC
-        glm::glm
-        nlohmann_json::nlohmann_json
+        dequake::patch_runtime
     PRIVATE
         miniz
         assimp::assimp
