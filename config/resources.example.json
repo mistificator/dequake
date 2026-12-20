@@ -1,0 +1,27 @@
+{
+  "workspace_output_dir": "D:/Dev/DequakeMod/overrides",
+  "mounts": [
+    {
+      "id": "q2_base",
+      "path": "C:/Games/Quake II/baseq2",
+      "kind": "game_dir",
+      "read_only": true,
+      "auto_mount_archives": [".pak", ".kpf", ".pkz"]
+    },
+    {
+      "id": "q2_remaster",
+      "path": "C:/Games/Quake II/rerelease/baseq2",
+      "kind": "game_dir",
+      "read_only": true,
+      "auto_mount_archives": [".pak", ".kpf"]
+    },
+    {
+      "id": "q3_arena",
+      "path": "C:/Games/Quake III Arena/baseq3",
+      "kind": "game_dir",
+      "read_only": true,
+      "virtual_prefix": "q3/",
+      "auto_mount_archives": [".pk3"]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+add_library(dequake_render STATIC
+    FlyCamera.hpp
+    FlyCamera.cpp
+    TextureCache.hpp
+    TextureCache.cpp
+    WorldRenderer.hpp
+    WorldRenderer.cpp
+)
+
+add_library(dequake::render ALIAS dequake_render)
+
+target_include_directories(dequake_render
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(dequake_render
+    PUBLIC
+        dequake::core
+        Qt6::OpenGL
+)
+
+if(MSVC)
+    target_compile_options(dequake_render PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+endif()

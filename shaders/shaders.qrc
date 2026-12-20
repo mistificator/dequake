@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/shaders">
+        <file>world.vert</file>
+        <file>world.frag</file>
+    </qresource>
+</RCC>
