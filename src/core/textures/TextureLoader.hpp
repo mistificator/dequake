@@ -2,9 +2,12 @@
 
 #include "textures/ImageData.hpp"
 #include "textures/Palette.hpp"
+#include "textures/Q3ShaderTable.hpp"
+#include "textures/Q4MaterialTable.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -15,24 +18,41 @@ namespace dequake::textures {
 
 class TextureLoader {
 public:
-    TextureLoader(const vfs::VirtualFileSystem& vfs, std::string map_virtual_prefix = {});
+    TextureLoader(const vfs::VirtualFileSystem& vfs, std::string source_virtual_prefix = {});
 
-    // Извлекает префикс источника из пути карты (например, "q2_remaster/maps/base1.bsp" -> "q2_remaster/")
+    // Извлекает префикс источника из пути карты (напр. "q2_remaster/maps/base1.bsp" -> "q2_remaster/")
     static std::string ExtractMapPrefix(std::string_view map_virtual_path);
 
-    // Возвращает базовый размер текстуры для UV (приоритет у .wal, кэшируется)
+    const std::string& Prefix() const noexcept { return prefix_; }
+    const Palette& DefaultPalette() const noexcept { return palette_; }
+
+    // Возвращает базовый размер текстуры карты для UV (приоритет у .wal, кэшируется)
     glm::vec2 ResolveBaseSize(std::string_view texture_name) const;
 
-    // Загружает RGBA8-текстуру (если prefer_hd == true, сначала ищет .png/.tga/.jpg)
+    // Загружает текстуру мира Quake II (из каталога textures/)
     std::optional<RgbaImage> LoadTexture(std::string_view texture_name, bool prefer_hd = true) const;
 
+    // Загружает текстуру/скин модели по пути VFS, шейдеру Q3 (.shader) или материалу Q4 (.mtr)
+    // Поддерживает .png/.tga/.dds/.jpg/.pcx/.wal, зеркало dds/ и суффиксы _d/_c
+    std::optional<RgbaImage> LoadAssetTexture(
+        std::string_view raw_texture_path,
+        std::string_view asset_dir = {},
+        bool prefer_hd = true) const;
+
 private:
+    std::optional<RgbaImage> DecodeByExtension(
+        std::span<const std::byte> bytes,
+        std::string_view extension) const;
     std::optional<RgbaImage> DecodeWithStb(std::span<const std::byte> bytes) const;
     std::optional<std::vector<std::byte>> ReadWithPrefixFallback(std::string_view relative_path) const;
+
+    static std::string CollapseDotSegments(std::string_view normalized_path);
 
     const vfs::VirtualFileSystem& vfs_;
     std::string prefix_;
     Palette palette_;
+    Q3ShaderTable q3_shaders_;
+    Q4MaterialTable q4_materials_;
     mutable std::unordered_map<std::string, glm::vec2> size_cache_;
 };
 

@@ -25,8 +25,33 @@ add_library(dequake_core STATIC
     textures/Palette.cpp
     textures/WalLoader.hpp
     textures/WalLoader.cpp
+    textures/PcxLoader.hpp
+    textures/PcxLoader.cpp
+    textures/DdsLoader.hpp
+    textures/DdsLoader.cpp
+    textures/Q3ShaderTable.hpp
+    textures/Q3ShaderTable.cpp
+    textures/Q4MaterialTable.hpp
+    textures/Q4MaterialTable.cpp
     textures/TextureLoader.hpp
     textures/TextureLoader.cpp
+    models/ModelTypes.hpp
+    models/AssimpVfsIOSystem.hpp
+    models/AssimpVfsIOSystem.cpp
+    models/AssimpModelLoader.hpp
+    models/AssimpModelLoader.cpp
+    models/Q3SkinParser.hpp
+    models/Q3SkinParser.cpp
+    models/Q3AnimConfig.hpp
+    models/Q3AnimConfig.cpp
+    models/Q4AssemblyResolver.hpp
+    models/Q4AssemblyResolver.cpp
+    models/Md2Loader.hpp
+    models/Md2Loader.cpp
+    models/Md3Loader.hpp
+    models/Md3Loader.cpp
+    models/ModelLoader.hpp
+    models/ModelLoader.cpp
 )
 
 add_library(dequake::core ALIAS dequake_core)
@@ -44,6 +69,7 @@ target_link_libraries(dequake_core
         nlohmann_json::nlohmann_json
     PRIVATE
         miniz
+        assimp::assimp
 )
 
 if(MSVC)

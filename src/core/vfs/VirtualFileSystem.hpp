@@ -3,10 +3,12 @@
 #include "config/ResourceConfig.hpp"
 #include "vfs/IArchive.hpp"
 
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace dequake::vfs {
@@ -23,12 +25,21 @@ public:
     MountReport MountFromConfig(const config::ResourceConfig& cfg);
 
     bool Exists(std::string_view path) const;
+    std::string FindMountPrefix(std::string_view path) const;
     std::optional<std::vector<std::byte>> ReadBytes(std::string_view path) const;
     std::optional<std::string> ReadText(std::string_view path) const;
 
-    // Возвращает дедуплицированный список файлов (победитель по приоритету)
-    std::vector<FileEntry> ListAll() const;
+    // Кэшированный отсортированный список всех файлов (победители по приоритету слоёв)
+    const std::vector<FileEntry>& ListAll() const;
+
+    // Быстрый поиск по расширению (использует индекс по расширениям)
     std::vector<FileEntry> FindByExtension(std::string_view extension) const;
+
+    // Быстрый поиск внутри каталога через std::lower_bound — O(log N + K)
+    std::vector<FileEntry> FindInDirectory(
+        std::string_view dir_prefix,
+        std::string_view extension = {},
+        bool recursive = false) const;
 
     static std::string NormalizePath(std::string_view raw_path);
 
@@ -38,11 +49,19 @@ private:
         std::string prefix; // Пусто или оканчивается на '/'
     };
 
+    void EnsureIndexBuilt() const;
+
     static std::string NormalizePrefix(std::string_view raw_prefix);
+    static std::string ExtractExtensionLower(std::string_view normalized_path);
     static std::unique_ptr<IArchive> OpenArchiveByExtension(
         std::string source_id, const std::filesystem::path& file_path);
 
     std::vector<MountedLayer> layers_;
+
+    // Кэш индекса (сбрасывается только при вызове Mount)
+    mutable bool index_dirty_ = true;
+    mutable std::vector<FileEntry> cached_files_;
+    mutable std::unordered_map<std::string, std::vector<std::size_t>> ext_index_;
 };
 
 } // namespace dequake::vfs

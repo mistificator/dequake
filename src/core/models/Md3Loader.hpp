@@ -1,0 +1,22 @@
+#pragma once
+
+#include "models/ModelTypes.hpp"
+#include "vfs/VirtualFileSystem.hpp"
+
+#include <cstddef>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace dequake::models {
+
+class Md3Loader {
+public:
+    static ModelAsset Parse(std::span<const std::byte> data, std::string source_virtual_path = {});
+
+    static ModelAsset LoadFromVfs(
+        const vfs::VirtualFileSystem& vfs,
+        std::string_view virtual_path);
+};
+
+} // namespace dequake::models

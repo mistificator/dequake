@@ -7,8 +7,12 @@ add_executable(dequake_studio
     MainWindow.cpp
     ViewportWidget.hpp
     ViewportWidget.cpp
+    ModelViewportWidget.hpp
+    ModelViewportWidget.cpp
     panels/EntityInspectorDock.hpp
     panels/EntityInspectorDock.cpp
+    panels/ModelStudioWidget.hpp
+    panels/ModelStudioWidget.cpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc
 )
 

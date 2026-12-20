@@ -4,6 +4,7 @@
 #include "bsp/BspTypes.hpp"
 #include "config/EntityDefRegistry.hpp"
 #include "panels/EntityInspectorDock.hpp"
+#include "panels/ModelStudioWidget.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
 #include <array>
@@ -18,6 +19,8 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QMenu>
+#include <QTabWidget>
 #include <QToolBar>
 
 namespace dequake::app {
@@ -27,8 +30,14 @@ class MainWindow final : public QMainWindow {
 
 public:
     explicit MainWindow(const std::filesystem::path& initial_config = {}, QWidget* parent = nullptr);
+    ~MainWindow() override;
 
 private:
+    enum WorkspaceTab : int {
+        TabMapViewer = 0,
+        TabModelStudio = 1
+    };
+
     struct SpawnPoint {
         QString label;
         glm::vec3 eye_position{ 0.0f };
@@ -45,8 +54,10 @@ private:
     void ResetCameraToStart();
     void ResetPanelsLayout();
     void ApplyCategoryPreset(const render::EntityCategoryMask& mask);
+    void OnWorkspaceTabChanged(int new_index);
 
     vfs::VirtualFileSystem vfs_;
+    std::filesystem::path workspace_output_dir_;
     config::EntityDefRegistry entity_defs_;
     std::vector<vfs::FileEntry> bsp_entries_;
     std::optional<bsp::BspMap> current_map_;
@@ -56,10 +67,24 @@ private:
     std::vector<SpawnPoint> spawn_points_;
     bool prefer_hd_textures_ = true;
 
+    // Сохранённое состояние видимости панелей Map Viewer при переходе на Model Studio
+    int last_tab_index_ = TabMapViewer;
+    bool saved_maps_dock_visible_ = true;
+    bool saved_inspector_dock_visible_ = true;
+    bool saved_toolbar_visible_ = true;
+    QString last_map_stats_text_;
+    QString last_map_camera_text_;
+    QString last_studio_status_text_;
+
+    QTabWidget* workspace_tabs_ = nullptr;
     ViewportWidget* viewport_ = nullptr;
+    ModelStudioWidget* model_studio_ = nullptr;
+
     QToolBar* viewport_toolbar_ = nullptr;
     QDockWidget* maps_dock_ = nullptr;
     EntityInspectorDock* entity_inspector_dock_ = nullptr;
+    QMenu* entities_menu_ = nullptr;
+
     QLineEdit* map_filter_edit_ = nullptr;
     QListWidget* map_list_ = nullptr;
     QComboBox* spawn_combo_ = nullptr;

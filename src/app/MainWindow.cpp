@@ -5,7 +5,7 @@
 #include "textures/TextureLoader.hpp"
 
 #include <QFileDialog>
-#include <QMenu>
+#include <QKeySequence>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QStatusBar>
@@ -53,13 +53,34 @@ MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* par
     }
 }
 
+MainWindow::~MainWindow() {
+    // Отвязываем ссылку на vfs_ до разрушения членов MainWindow и дочерних виджетов
+    if (model_studio_) {
+        model_studio_->SetVfs(nullptr);
+    }
+}
+
 void MainWindow::BuildUi() {
-    viewport_ = new ViewportWidget(this);
-    setCentralWidget(viewport_);
+    workspace_tabs_ = new QTabWidget(this);
+    workspace_tabs_->setDocumentMode(true);
+
+    viewport_ = new ViewportWidget(workspace_tabs_);
+    model_studio_ = new ModelStudioWidget(workspace_tabs_);
+
+    workspace_tabs_->addTab(viewport_, "Map Viewer");
+    workspace_tabs_->addTab(model_studio_, "Model Studio");
+    setCentralWidget(workspace_tabs_);
 
     connect(viewport_, &ViewportWidget::renderError, this, [this](const QString& msg) {
-        QMessageBox::critical(this, "OpenGL Error", msg);
+        QMessageBox::critical(this, "OpenGL Error (Map Viewer)", msg);
     });
+    connect(model_studio_, &ModelStudioWidget::renderError, this, [this](const QString& msg) {
+        QMessageBox::critical(this, "OpenGL Error (Model Studio)", msg);
+    });
+    connect(model_studio_, &ModelStudioWidget::statusMessageRequested, this,
+            [this](const QString& msg, int timeout_ms) {
+                statusBar()->showMessage(msg, timeout_ms);
+            });
 
     // --- Левый док: список карт VFS ---
     maps_dock_ = new QDockWidget("VFS Maps (.bsp)", this);
@@ -84,6 +105,7 @@ void MainWindow::BuildUi() {
     connect(map_filter_edit_, &QLineEdit::textChanged, this, &MainWindow::PopulateMapList);
     connect(map_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (item) {
+            workspace_tabs_->setCurrentIndex(TabMapViewer);
             OpenMap(item->data(Qt::UserRole).toString().toStdString());
         }
     });
@@ -99,7 +121,7 @@ void MainWindow::BuildUi() {
     connect(entity_inspector_dock_, &EntityInspectorDock::focusEntityRequested,
             viewport_, &ViewportWidget::FocusOnEntity);
 
-    // --- Тулбар вьюпорта ---
+    // --- Тулбар вьюпорта карты ---
     viewport_toolbar_ = addToolBar("Viewport");
     viewport_toolbar_->setObjectName("ViewportToolBar");
     viewport_toolbar_->setMovable(false);
@@ -230,8 +252,23 @@ void MainWindow::BuildUi() {
     auto* quit_action = file_menu->addAction("Exit");
     connect(quit_action, &QAction::triggered, this, &QWidget::close);
 
-    // Меню View: позволяет вернуть любую закрытую док-панель или тулбар
+    // Меню View: переключение режимов и возврат закрытых док-окон
     auto* view_menu = menuBar()->addMenu("&View");
+
+    auto* tab_map_act = view_menu->addAction("Switch to &Map Viewer");
+    tab_map_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_1));
+    connect(tab_map_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(TabMapViewer);
+    });
+
+    auto* tab_studio_act = view_menu->addAction("Switch to Model &Studio");
+    tab_studio_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_2));
+    connect(tab_studio_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(TabModelStudio);
+    });
+
+    view_menu->addSeparator();
+
     QAction* toggle_maps_act = maps_dock_->toggleViewAction();
     toggle_maps_act->setText("&VFS Maps (.bsp)");
     view_menu->addAction(toggle_maps_act);
@@ -248,31 +285,79 @@ void MainWindow::BuildUi() {
     auto* reset_layout_act = view_menu->addAction("Reset Panels Layout");
     connect(reset_layout_act, &QAction::triggered, this, &MainWindow::ResetPanelsLayout);
 
-    // Меню Entities: дублирует переключатели AABB и категорий
-    auto* entities_menu = menuBar()->addMenu("&Entities");
-    entities_menu->addAction(show_entities_act);
-    entities_menu->addAction(show_dirs_act);
-    entities_menu->addSeparator();
+    // Меню Entities
+    entities_menu_ = menuBar()->addMenu("&Entities");
+    entities_menu_->addAction(show_entities_act);
+    entities_menu_->addAction(show_dirs_act);
+    entities_menu_->addSeparator();
     for (QAction* act : category_actions_) {
-        entities_menu->addAction(act);
+        entities_menu_->addAction(act);
     }
 
     // --- Статус-бар ---
-    map_stats_label_ = new QLabel("No map loaded | LMB: pick entity | RMB+WASD/QE: fly | F: focus", this);
+    last_map_stats_text_ = "No map loaded | LMB: pick entity | RMB+WASD/QE: fly | F: focus";
+    last_studio_status_text_ = "Model Studio | Select any model on the left or click Auto-Assemble Q3";
+
+    map_stats_label_ = new QLabel(last_map_stats_text_, this);
     camera_status_label_ = new QLabel("", this);
     statusBar()->addWidget(map_stats_label_, 1);
     statusBar()->addPermanentWidget(camera_status_label_);
 
     connect(viewport_, &ViewportWidget::statusUpdated, this,
             [this](float fps, float x, float y, float z, float speed) {
-                camera_status_label_->setText(
+                last_map_camera_text_ =
                     QString("XYZ: (%1, %2, %3) | Speed: %4 | %5 FPS")
                         .arg(x, 0, 'f', 1)
                         .arg(y, 0, 'f', 1)
                         .arg(z, 0, 'f', 1)
                         .arg(speed, 0, 'f', 0)
-                        .arg(fps, 0, 'f', 0));
+                        .arg(fps, 0, 'f', 0);
+                if (workspace_tabs_->currentIndex() == TabMapViewer) {
+                    camera_status_label_->setText(last_map_camera_text_);
+                }
             });
+
+    connect(model_studio_, &ModelStudioWidget::studioStatusUpdated, this,
+            [this](const QString& text) {
+                last_studio_status_text_ = text;
+                if (workspace_tabs_->currentIndex() == TabModelStudio) {
+                    camera_status_label_->setText(last_studio_status_text_);
+                }
+            });
+
+    connect(workspace_tabs_, &QTabWidget::currentChanged, this, &MainWindow::OnWorkspaceTabChanged);
+}
+
+void MainWindow::OnWorkspaceTabChanged(int new_index) {
+    if (last_tab_index_ == TabMapViewer && new_index != TabMapViewer) {
+        saved_maps_dock_visible_ = maps_dock_->isVisible();
+        saved_inspector_dock_visible_ = entity_inspector_dock_->isVisible();
+        saved_toolbar_visible_ = viewport_toolbar_->isVisible();
+
+        maps_dock_->hide();
+        entity_inspector_dock_->hide();
+        viewport_toolbar_->hide();
+    } else if (last_tab_index_ != TabMapViewer && new_index == TabMapViewer) {
+        maps_dock_->setVisible(saved_maps_dock_visible_);
+        entity_inspector_dock_->setVisible(saved_inspector_dock_visible_);
+        viewport_toolbar_->setVisible(saved_toolbar_visible_);
+    }
+
+    const bool in_map_mode = (new_index == TabMapViewer);
+    maps_dock_->toggleViewAction()->setEnabled(in_map_mode);
+    entity_inspector_dock_->toggleViewAction()->setEnabled(in_map_mode);
+    viewport_toolbar_->toggleViewAction()->setEnabled(in_map_mode);
+    entities_menu_->setEnabled(in_map_mode);
+
+    if (in_map_mode) {
+        map_stats_label_->setText(last_map_stats_text_);
+        camera_status_label_->setText(last_map_camera_text_);
+    } else {
+        map_stats_label_->setText("Model Studio | Double-click model to open | Space: Play/Pause | Left/Right: Step");
+        camera_status_label_->setText(last_studio_status_text_);
+    }
+
+    last_tab_index_ = new_index;
 }
 
 void MainWindow::LoadEntityDefinitions(const std::filesystem::path& config_hint) {
@@ -294,9 +379,16 @@ void MainWindow::LoadEntityDefinitions(const std::filesystem::path& config_hint)
 void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
     try {
         const auto cfg = config::ResourceConfig::LoadFromFile(config_path);
+        workspace_output_dir_ = cfg.workspace_output_dir;
+
         vfs::VirtualFileSystem new_vfs;
         const auto report = new_vfs.MountFromConfig(cfg);
+
+        // Отвязываем старую VFS от Студии перед перемещением, затем передаём обновлённую
+        model_studio_->SetVfs(nullptr);
         vfs_ = std::move(new_vfs);
+        model_studio_->SetVfs(&vfs_, workspace_output_dir_);
+
         bsp_entries_ = vfs_.FindByExtension(".bsp");
         PopulateMapList(map_filter_edit_->text());
 
@@ -344,7 +436,7 @@ void MainWindow::OpenMap(const std::string& virtual_path) {
 
         auto parsed = bsp::BspParser::Parse(*bytes);
 
-        const std::string map_prefix = textures::TextureLoader::ExtractMapPrefix(virtual_path);
+        const std::string map_prefix = vfs_.FindMountPrefix(virtual_path);
         auto tex_loader = std::make_shared<textures::TextureLoader>(vfs_, map_prefix);
 
         auto geom = bsp::BspMeshBuilder::Build(
@@ -374,13 +466,17 @@ void MainWindow::OpenMap(const std::string& virtual_path) {
         ResetCameraToStart();
 
         setWindowTitle(QString("Dequake Studio — %1").arg(QString::fromStdString(virtual_path)));
-        map_stats_label_->setText(
+        last_map_stats_text_ =
             QString("%1 | %2 tris | %3 batches | %4 entities (%5 AABBs) | LMB: pick | F: focus")
                 .arg(QString::fromStdString(virtual_path))
                 .arg(tris)
                 .arg(batches)
                 .arg(entities)
-                .arg(boxes_count));
+                .arg(boxes_count);
+
+        if (workspace_tabs_->currentIndex() == TabMapViewer) {
+            map_stats_label_->setText(last_map_stats_text_);
+        }
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, "BSP Load Failed", QString::fromUtf8(ex.what()));
     }
@@ -452,6 +548,12 @@ void MainWindow::ResetCameraToStart() {
 }
 
 void MainWindow::ResetPanelsLayout() {
+    workspace_tabs_->setCurrentIndex(TabMapViewer);
+
+    saved_toolbar_visible_ = true;
+    saved_maps_dock_visible_ = true;
+    saved_inspector_dock_visible_ = true;
+
     viewport_toolbar_->show();
 
     maps_dock_->setFloating(false);

@@ -1,0 +1,1263 @@
+#include "ModelStudioWidget.hpp"
+#include "models/ModelLoader.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+
+#include <QAbstractItemView>
+#include <QAction>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QMessageBox>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QTabWidget>
+#include <QToolBar>
+#include <QVBoxLayout>
+
+#include <nlohmann/json.hpp>
+
+namespace dequake::app {
+
+namespace {
+
+constexpr std::size_t SlotIdx(ModelSlot s) noexcept {
+    return static_cast<std::size_t>(s);
+}
+
+const char* SlotDisplayName(ModelSlot s) noexcept {
+    switch (s) {
+    case ModelSlot::Primary: return "Primary / Body / Lower";
+    case ModelSlot::Upper:   return "Upper (tag_torso)";
+    case ModelSlot::Head:    return "Head (tag_head / head_joint)";
+    case ModelSlot::Weapon:  return "Weapon (tag_weapon)";
+    case ModelSlot::Count:
+    default:                 return "Slot";
+    }
+}
+
+const char* FormatDisplayName(models::ModelFormat fmt) noexcept {
+    switch (fmt) {
+    case models::ModelFormat::Md2:  return "MD2";
+    case models::ModelFormat::Md3:  return "MD3";
+    case models::ModelFormat::Md5:  return "MD5";
+    case models::ModelFormat::Iqm:  return "IQM";
+    case models::ModelFormat::Gltf: return "glTF";
+    case models::ModelFormat::Fbx:  return "FBX";
+    case models::ModelFormat::Obj:  return "OBJ";
+    case models::ModelFormat::Unknown:
+    case models::ModelFormat::Other:
+    default:                        return "Other";
+    }
+}
+
+std::string SanitizeIdentifier(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '_') {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty() || std::isdigit(static_cast<unsigned char>(out.front()))) {
+        out.insert(out.begin(), '_');
+    }
+    return out;
+}
+
+} // namespace
+
+ModelStudioWidget::ModelStudioWidget(QWidget* parent)
+    : QWidget(parent) {
+    BuildUi();
+}
+
+void ModelStudioWidget::BuildUi() {
+    auto* root_layout = new QVBoxLayout(this);
+    root_layout->setContentsMargins(0, 0, 0, 0);
+    root_layout->setSpacing(0);
+
+    // --- Верхний тулбар Студии ---
+    auto* toolbar = new QToolBar("Model Studio", this);
+    toolbar->setMovable(false);
+    root_layout->addWidget(toolbar);
+
+    // --- Главный горизонтальный сплиттер: Браузер | Вьюпорт+Таймлайн | Инспектор ---
+    auto* main_splitter = new QSplitter(Qt::Horizontal, this);
+    root_layout->addWidget(main_splitter, 1);
+
+    // === 1. ЛЕВАЯ ПАНЕЛЬ: браузер моделей VFS ===
+    auto* left_panel = new QWidget(main_splitter);
+    auto* left_layout = new QVBoxLayout(left_panel);
+    left_layout->setContentsMargins(6, 6, 6, 6);
+    left_layout->setSpacing(4);
+
+    auto* filter_row = new QHBoxLayout();
+    format_filter_combo_ = new QComboBox(left_panel);
+    format_filter_combo_->addItem("All", "");
+    format_filter_combo_->addItem("MD2", ".md2");
+    format_filter_combo_->addItem("MD3", ".md3");
+    format_filter_combo_->addItem("MD5", ".md5mesh");
+    format_filter_combo_->addItem("glTF/GLB", "gltf");
+    format_filter_combo_->addItem("FBX/OBJ", "fbxobj");
+    format_filter_combo_->setFixedWidth(92);
+    filter_row->addWidget(format_filter_combo_);
+
+    model_filter_edit_ = new QLineEdit(left_panel);
+    model_filter_edit_->setPlaceholderText("Filter models (sarge, marine...)");
+    model_filter_edit_->setClearButtonEnabled(true);
+    filter_row->addWidget(model_filter_edit_, 1);
+    left_layout->addLayout(filter_row);
+
+    model_count_label_ = new QLabel("Models: 0", left_panel);
+    left_layout->addWidget(model_count_label_);
+
+    model_list_ = new QListWidget(left_panel);
+    model_list_->setUniformItemSizes(true);
+    left_layout->addWidget(model_list_, 1);
+
+    auto* open_row = new QHBoxLayout();
+    auto* open_primary_btn = new QPushButton("Open Primary", left_panel);
+    auto_assemble_check_ = new QCheckBox("Auto-Assemble (Q3/Q4)", left_panel);
+    auto_assemble_check_->setChecked(true);
+    auto_assemble_check_->setToolTip(
+        "Automatically assemble Q3 lower+upper+head and attach Q4 def_head on open");
+    open_row->addWidget(open_primary_btn);
+    open_row->addWidget(auto_assemble_check_);
+    left_layout->addLayout(open_row);
+
+    auto* attach_row = new QHBoxLayout();
+    auto* attach_upper_btn = new QPushButton("+ Upper", left_panel);
+    auto* attach_head_btn = new QPushButton("+ Head", left_panel);
+    auto* attach_weapon_btn = new QPushButton("+ Weapon", left_panel);
+    attach_row->addWidget(attach_upper_btn);
+    attach_row->addWidget(attach_head_btn);
+    attach_row->addWidget(attach_weapon_btn);
+    left_layout->addLayout(attach_row);
+
+    // === 2. ЦЕНТРАЛЬНАЯ ПАНЕЛЬ: 3D-вьюпорт + таймлайн ===
+    auto* center_panel = new QWidget(main_splitter);
+    auto* center_layout = new QVBoxLayout(center_panel);
+    center_layout->setContentsMargins(0, 0, 0, 0);
+    center_layout->setSpacing(0);
+
+    viewport_ = new ModelViewportWidget(center_panel);
+    center_layout->addWidget(viewport_, 1);
+
+    auto* timeline_bar = new QWidget(center_panel);
+    auto* tl_layout = new QHBoxLayout(timeline_bar);
+    tl_layout->setContentsMargins(8, 5, 8, 5);
+    tl_layout->setSpacing(6);
+
+    play_pause_btn_ = new QPushButton("Pause", timeline_bar);
+    play_pause_btn_->setFixedWidth(64);
+    tl_layout->addWidget(play_pause_btn_);
+
+    auto* prev_frame_btn = new QPushButton("<", timeline_bar);
+    prev_frame_btn->setFixedWidth(28);
+    prev_frame_btn->setToolTip("Previous frame (Left Arrow)");
+    tl_layout->addWidget(prev_frame_btn);
+
+    auto* next_frame_btn = new QPushButton(">", timeline_bar);
+    next_frame_btn->setFixedWidth(28);
+    next_frame_btn->setToolTip("Next frame (Right Arrow)");
+    tl_layout->addWidget(next_frame_btn);
+
+    loop_check_ = new QCheckBox("Loop", timeline_bar);
+    loop_check_->setChecked(true);
+    tl_layout->addWidget(loop_check_);
+
+    timeline_slider_ = new QSlider(Qt::Horizontal, timeline_bar);
+    timeline_slider_->setRange(0, 0);
+    timeline_slider_->setEnabled(false);
+    tl_layout->addWidget(timeline_slider_, 1);
+
+    frame_readout_label_ = new QLabel("Frame: 0 / 0", timeline_bar);
+    frame_readout_label_->setMinimumWidth(145);
+    tl_layout->addWidget(frame_readout_label_);
+
+    tl_layout->addWidget(new QLabel("Speed:", timeline_bar));
+    speed_spin_ = new QDoubleSpinBox(timeline_bar);
+    speed_spin_->setRange(0.10, 4.00);
+    speed_spin_->setSingleStep(0.10);
+    speed_spin_->setValue(1.00);
+    speed_spin_->setSuffix("x");
+    speed_spin_->setFixedWidth(72);
+    tl_layout->addWidget(speed_spin_);
+
+    center_layout->addWidget(timeline_bar);
+
+    // === 3. ПРАВАЯ ПАНЕЛЬ: Сборка/Калибровка и Анимации/Маркеры ===
+    auto* right_tabs = new QTabWidget(main_splitter);
+
+    // --- Вкладка 1: Assembly & Calibration ---
+    auto* asm_scroll = new QScrollArea(right_tabs);
+    asm_scroll->setWidgetResizable(true);
+    auto* asm_widget = new QWidget(asm_scroll);
+    auto* asm_layout = new QVBoxLayout(asm_widget);
+    asm_layout->setContentsMargins(6, 6, 6, 6);
+    asm_layout->setSpacing(8);
+
+    auto* info_group = new QGroupBox("Primary Model Info", asm_widget);
+    auto* info_layout = new QVBoxLayout(info_group);
+    model_stats_label_ = new QLabel("No model loaded", info_group);
+    model_stats_label_->setWordWrap(true);
+    info_layout->addWidget(model_stats_label_);
+    asm_layout->addWidget(info_group);
+
+    auto* slots_group = new QGroupBox("Assembly Slots & Skins", asm_widget);
+    auto* slots_layout = new QVBoxLayout(slots_group);
+    slots_layout->setSpacing(6);
+
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        const auto slot = static_cast<ModelSlot>(i);
+        auto* slot_box = new QGroupBox(SlotDisplayName(slot), slots_group);
+        auto* s_layout = new QVBoxLayout(slot_box);
+        s_layout->setContentsMargins(6, 4, 6, 6);
+        s_layout->setSpacing(4);
+
+        auto* top_row = new QHBoxLayout();
+        slot_ui_[i].path_label = new QLabel("<empty>", slot_box);
+        slot_ui_[i].path_label->setWordWrap(true);
+        top_row->addWidget(slot_ui_[i].path_label, 1);
+
+        slot_ui_[i].clear_button = new QPushButton("X", slot_box);
+        slot_ui_[i].clear_button->setFixedWidth(26);
+        slot_ui_[i].clear_button->setEnabled(false);
+        top_row->addWidget(slot_ui_[i].clear_button);
+        s_layout->addLayout(top_row);
+
+        auto* skin_row = new QHBoxLayout();
+        skin_row->addWidget(new QLabel("Skin:", slot_box));
+        slot_ui_[i].skin_combo = new QComboBox(slot_box);
+        slot_ui_[i].skin_combo->setEnabled(false);
+        skin_row->addWidget(slot_ui_[i].skin_combo, 1);
+        s_layout->addLayout(skin_row);
+
+        if (slot == ModelSlot::Upper) {
+            auto* uclip_row = new QHBoxLayout();
+            uclip_row->addWidget(new QLabel("Torso Clip:", slot_box));
+            upper_clip_combo_ = new QComboBox(slot_box);
+            upper_clip_combo_->setEnabled(false);
+            uclip_row->addWidget(upper_clip_combo_, 1);
+            s_layout->addLayout(uclip_row);
+        }
+
+        if (slot == ModelSlot::Head) {
+            q4_head_row_widget_ = new QWidget(slot_box);
+            auto* q4h_row = new QHBoxLayout(q4_head_row_widget_);
+            q4h_row->setContentsMargins(0, 0, 0, 0);
+            q4h_row->addWidget(new QLabel("Q4 Head:", q4_head_row_widget_));
+            q4_head_combo_ = new QComboBox(q4_head_row_widget_);
+            q4h_row->addWidget(q4_head_combo_, 1);
+            q4_head_row_widget_->setVisible(false);
+            s_layout->addWidget(q4_head_row_widget_);
+        }
+
+        connect(slot_ui_[i].clear_button, &QPushButton::clicked, this, [this, slot]() {
+            OnClearSlot(slot);
+        });
+        connect(slot_ui_[i].skin_combo, &QComboBox::currentIndexChanged, this, [this, slot](int idx) {
+            OnSlotSkinChanged(slot, idx);
+        });
+
+        slots_layout->addWidget(slot_box);
+    }
+    asm_layout->addWidget(slots_group);
+
+    auto* calib_group = new QGroupBox("Calibration vs Q2 Box (32x32x56)", asm_widget);
+    auto* calib_form = new QFormLayout(calib_group);
+
+    scale_spin_ = new QDoubleSpinBox(calib_group);
+    scale_spin_->setRange(0.05, 10.0);
+    scale_spin_->setSingleStep(0.05);
+    scale_spin_->setDecimals(3);
+    scale_spin_->setValue(1.0);
+    calib_form->addRow("Scale:", scale_spin_);
+
+    z_offset_spin_ = new QDoubleSpinBox(calib_group);
+    z_offset_spin_->setRange(-256.0, 256.0);
+    z_offset_spin_->setSingleStep(1.0);
+    z_offset_spin_->setDecimals(1);
+    z_offset_spin_->setValue(0.0);
+    calib_form->addRow("Z Offset:", z_offset_spin_);
+
+    auto* reset_xform_btn = new QPushButton("Reset Scale / Z", calib_group);
+    calib_form->addRow(reset_xform_btn);
+    asm_layout->addWidget(calib_group);
+    asm_layout->addStretch(1);
+
+    asm_scroll->setWidget(asm_widget);
+    right_tabs->addTab(asm_scroll, "Assembly");
+
+    // --- Вкладка 2: Animations & C++ Frame Markers ---
+    auto* anim_widget = new QWidget(right_tabs);
+    auto* anim_layout = new QVBoxLayout(anim_widget);
+    anim_layout->setContentsMargins(6, 6, 6, 6);
+    anim_layout->setSpacing(6);
+
+    auto* clip_group = new QGroupBox("Primary Animation Clip", anim_widget);
+    auto* clip_layout = new QVBoxLayout(clip_group);
+    primary_clip_combo_ = new QComboBox(clip_group);
+    primary_clip_combo_->setEnabled(false);
+    clip_layout->addWidget(primary_clip_combo_);
+    anim_layout->addWidget(clip_group);
+
+    md5_anim_group_ = new QGroupBox("External Quake 4 .md5anim", anim_widget);
+    auto* md5_layout = new QVBoxLayout(md5_anim_group_);
+    md5_anim_combo_ = new QComboBox(md5_anim_group_);
+    md5_layout->addWidget(md5_anim_combo_);
+    auto* load_md5_btn = new QPushButton("Load Selected .md5anim", md5_anim_group_);
+    md5_layout->addWidget(load_md5_btn);
+    md5_anim_group_->setVisible(false);
+    anim_layout->addWidget(md5_anim_group_);
+
+    auto* markers_group = new QGroupBox("Frame Event Markers (mframe_t)", anim_widget);
+    auto* markers_layout = new QVBoxLayout(markers_group);
+
+    auto* add_marker_row = new QHBoxLayout();
+    event_name_combo_ = new QComboBox(markers_group);
+    event_name_combo_->setEditable(true);
+    event_name_combo_->addItems({
+        "fire", "muzzleflash", "footstep", "melee_hit", "reload", "throw_grenade", "sound"
+    });
+    add_marker_row->addWidget(event_name_combo_, 1);
+    auto* mark_btn = new QPushButton("Mark Frame", markers_group);
+    add_marker_row->addWidget(mark_btn);
+    markers_layout->addLayout(add_marker_row);
+
+    markers_table_ = new QTableWidget(0, 3, markers_group);
+    markers_table_->setHorizontalHeaderLabels({ "Clip", "Frame", "Event" });
+    markers_table_->verticalHeader()->setVisible(false);
+    markers_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    markers_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    markers_table_->horizontalHeader()->setStretchLastSection(true);
+    markers_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    markers_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    markers_layout->addWidget(markers_table_, 1);
+
+    auto* marker_edit_row = new QHBoxLayout();
+    auto* remove_marker_btn = new QPushButton("Remove", markers_group);
+    auto* clear_markers_btn = new QPushButton("Clear All", markers_group);
+    marker_edit_row->addWidget(remove_marker_btn);
+    marker_edit_row->addWidget(clear_markers_btn);
+    markers_layout->addLayout(marker_edit_row);
+
+    auto* export_row = new QHBoxLayout();
+    auto* export_json_btn = new QPushButton("Export JSON...", markers_group);
+    auto* export_cpp_btn = new QPushButton("Export C++ Header...", markers_group);
+    export_row->addWidget(export_json_btn);
+    export_row->addWidget(export_cpp_btn);
+    markers_layout->addLayout(export_row);
+
+    anim_layout->addWidget(markers_group, 1);
+    right_tabs->addTab(anim_widget, "Animations");
+
+    main_splitter->setSizes({ 310, 850, 360 });
+    main_splitter->setStretchFactor(0, 0);
+    main_splitter->setStretchFactor(1, 1);
+    main_splitter->setStretchFactor(2, 0);
+
+    // --- Заполняем верхний тулбар ---
+    auto add_toggle = [&](const QString& label, bool checked, auto slot_fn) {
+        auto* act = toolbar->addAction(label);
+        act->setCheckable(true);
+        act->setChecked(checked);
+        connect(act, &QAction::toggled, this, slot_fn);
+        return act;
+    };
+
+    add_toggle("Textures", true, [this](bool c) { viewport_->SetUseTextures(c); });
+    add_toggle("HD", true, [this](bool c) {
+        prefer_hd_textures_ = c;
+        viewport_->ReloadAllTextures(prefer_hd_textures_);
+    });
+    add_toggle("Nearest", false, [this](bool c) { viewport_->SetNearestFiltering(c); });
+    add_toggle("Wireframe", false, [this](bool c) { viewport_->SetWireframe(c); });
+    add_toggle("Normals", false, [this](bool c) { viewport_->SetShowNormals(c); });
+    add_toggle("Backface Cull", true, [this](bool c) { viewport_->SetBackfaceCulling(c); });
+
+    toolbar->addSeparator();
+    add_toggle("Skeleton", true, [this](bool c) { viewport_->SetShowSkeleton(c); });
+    add_toggle("Tags", true, [this](bool c) { viewport_->SetShowTags(c); });
+    add_toggle("Grid", true, [this](bool c) { viewport_->SetShowGrid(c); });
+    add_toggle("Axes", true, [this](bool c) { viewport_->SetShowAxes(c); });
+    add_toggle("Q2 Box (32x32x56)", true, [this](bool c) { viewport_->SetShowQ2RefBox(c); });
+
+    toolbar->addSeparator();
+    auto* frame_act = toolbar->addAction("Frame (F)");
+    connect(frame_act, &QAction::triggered, viewport_, &ModelViewportWidget::FrameCameraToScene);
+
+    // --- Подключение сигналов ---
+    connect(viewport_, &ModelViewportWidget::renderError, this, &ModelStudioWidget::renderError);
+    connect(viewport_, &ModelViewportWidget::playbackUpdated, this, &ModelStudioWidget::OnPlaybackUpdated);
+    connect(viewport_, &ModelViewportWidget::statusUpdated, this, [this](float fps, float dist) {
+        emit studioStatusUpdated(
+            QString("Model Studio | Orbit: LMB | Pan: MMB/Shift+LMB | Dist: %1 | %2 FPS")
+                .arg(dist, 0, 'f', 1)
+                .arg(fps, 0, 'f', 0));
+    });
+
+    connect(format_filter_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        PopulateModelList();
+    });
+    connect(model_filter_edit_, &QLineEdit::textChanged, this, [this](const QString&) {
+        PopulateModelList();
+    });
+    connect(model_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (item) {
+            OpenModel(item->data(Qt::UserRole).toString().toStdString());
+        }
+    });
+
+    connect(open_primary_btn, &QPushButton::clicked, this, [this]() {
+        if (const auto path = SelectedBrowserModelPath(); !path.empty()) {
+            OpenModel(path);
+        }
+    });
+    connect(auto_assemble_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        // Если уже открыта модель, пересобираем её согласно новому состоянию флажка
+        if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
+            const std::string path = primary->source_virtual_path;
+            if (checked || viewport_->SlotAsset(ModelSlot::Upper) || viewport_->SlotAsset(ModelSlot::Head)) {
+                OpenModel(path);
+            }
+        }
+    });
+
+    connect(attach_upper_btn, &QPushButton::clicked, this, [this]() {
+        if (const auto path = SelectedBrowserModelPath(); !path.empty()) {
+            LoadModelIntoSlot(ModelSlot::Upper, path, false);
+        }
+    });
+    connect(attach_head_btn, &QPushButton::clicked, this, [this]() {
+        if (const auto path = SelectedBrowserModelPath(); !path.empty()) {
+            LoadModelIntoSlot(ModelSlot::Head, path, false);
+        }
+    });
+    connect(attach_weapon_btn, &QPushButton::clicked, this, [this]() {
+        if (const auto path = SelectedBrowserModelPath(); !path.empty()) {
+            LoadModelIntoSlot(ModelSlot::Weapon, path, false);
+        }
+    });
+
+    connect(q4_head_combo_, &QComboBox::currentIndexChanged, this, &ModelStudioWidget::OnQ4HeadVariantChanged);
+
+    // Таймлайн
+    connect(play_pause_btn_, &QPushButton::clicked, this, [this]() {
+        viewport_->SetPlaying(!viewport_->IsPlaying());
+    });
+    connect(prev_frame_btn, &QPushButton::clicked, this, [this]() { viewport_->StepFrame(-1); });
+    connect(next_frame_btn, &QPushButton::clicked, this, [this]() { viewport_->StepFrame(1); });
+    connect(loop_check_, &QCheckBox::toggled, viewport_, &ModelViewportWidget::SetLooping);
+    connect(speed_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        viewport_->SetPlaybackSpeed(static_cast<float>(v));
+    });
+    connect(timeline_slider_, &QSlider::sliderMoved, this, [this](int val) {
+        viewport_->SetPlaying(false);
+        viewport_->SeekAbsoluteFrame(val);
+    });
+
+    // Калибровка
+    connect(scale_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        viewport_->SetModelScale(static_cast<float>(v));
+    });
+    connect(z_offset_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        viewport_->SetModelZOffset(static_cast<float>(v));
+    });
+    connect(reset_xform_btn, &QPushButton::clicked, this, [this]() {
+        scale_spin_->setValue(1.0);
+        z_offset_spin_->setValue(0.0);
+    });
+
+    // Анимации и маркеры
+    connect(primary_clip_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx >= 0) {
+            viewport_->SetSlotClip(ModelSlot::Primary, primary_clip_combo_->itemData(idx).toInt());
+        }
+    });
+    connect(upper_clip_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx >= 0) {
+            viewport_->SetSlotClip(ModelSlot::Upper, upper_clip_combo_->itemData(idx).toInt());
+        }
+    });
+    connect(load_md5_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnLoadExternalMd5Anim);
+
+    connect(mark_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnAddFrameMarker);
+    connect(remove_marker_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnRemoveSelectedMarker);
+    connect(clear_markers_btn, &QPushButton::clicked, this, [this]() {
+        markers_.clear();
+        RebuildMarkersTable();
+    });
+    connect(markers_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (row >= 0 && static_cast<std::size_t>(row) < markers_.size()) {
+            const auto& m = markers_[static_cast<std::size_t>(row)];
+            if (auto asset = viewport_->SlotAsset(ModelSlot::Primary)) {
+                const int clip_idx = FindClipIndexByName(*asset, m.clip_name);
+                if (clip_idx >= 0) {
+                    const int combo_idx = primary_clip_combo_->findData(clip_idx);
+                    if (combo_idx >= 0) {
+                        primary_clip_combo_->setCurrentIndex(combo_idx);
+                    }
+                }
+            }
+            viewport_->SetPlaying(false);
+            viewport_->SeekAbsoluteFrame(m.frame);
+        }
+    });
+    connect(export_json_btn, &QPushButton::clicked, this, &ModelStudioWidget::ExportMarkersJson);
+    connect(export_cpp_btn, &QPushButton::clicked, this, &ModelStudioWidget::ExportMarkersCppHeader);
+}
+
+void ModelStudioWidget::SetVfs(
+    const vfs::VirtualFileSystem* vfs,
+    std::filesystem::path workspace_output_dir) {
+    vfs_ = vfs;
+    workspace_output_dir_ = std::move(workspace_output_dir);
+    tex_loader_cache_.clear();
+    q4_resolver_cache_.clear();
+    q4_head_options_.clear();
+    q4_head_row_widget_->setVisible(false);
+
+    viewport_->ClearAllSlots();
+    markers_.clear();
+    RebuildMarkersTable();
+
+    all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
+    PopulateModelList();
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    RefreshExternalMd5List();
+}
+
+std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(const std::string& prefix) {
+    if (!vfs_) {
+        return nullptr;
+    }
+    if (const auto it = tex_loader_cache_.find(prefix); it != tex_loader_cache_.end()) {
+        return it->second;
+    }
+    auto loader = std::make_shared<textures::TextureLoader>(*vfs_, prefix);
+    tex_loader_cache_.emplace(prefix, loader);
+    return loader;
+}
+
+std::shared_ptr<models::Q4AssemblyResolver> ModelStudioWidget::GetOrCreateQ4Resolver(const std::string& prefix) {
+    if (!vfs_) {
+        return nullptr;
+    }
+    if (const auto it = q4_resolver_cache_.find(prefix); it != q4_resolver_cache_.end()) {
+        return it->second;
+    }
+    auto resolver = std::make_shared<models::Q4AssemblyResolver>(*vfs_, prefix);
+    q4_resolver_cache_.emplace(prefix, resolver);
+    return resolver;
+}
+
+void ModelStudioWidget::PopulateModelList() {
+    model_list_->clear();
+    const QString fmt_filter = format_filter_combo_->currentData().toString();
+    const QString needle = model_filter_edit_->text().trimmed();
+
+    int shown = 0;
+    for (const auto& entry : all_models_) {
+        const std::string& p = entry.virtual_path;
+        if (fmt_filter == "gltf") {
+            if (!p.ends_with(".gltf") && !p.ends_with(".glb")) continue;
+        } else if (fmt_filter == "fbxobj") {
+            if (!p.ends_with(".fbx") && !p.ends_with(".obj")) continue;
+        } else if (!fmt_filter.isEmpty()) {
+            if (!p.ends_with(fmt_filter.toStdString())) continue;
+        }
+
+        const QString qpath = QString::fromStdString(p);
+        const QString qsrc = QString::fromStdString(entry.source_id);
+        if (!needle.isEmpty() &&
+            !qpath.contains(needle, Qt::CaseInsensitive) &&
+            !qsrc.contains(needle, Qt::CaseInsensitive)) {
+            continue;
+        }
+
+        auto* item = new QListWidgetItem(QString("%1  [%2]").arg(qpath, qsrc), model_list_);
+        item->setData(Qt::UserRole, qpath);
+        ++shown;
+    }
+
+    model_count_label_->setText(QString("Models: %1 / %2").arg(shown).arg(all_models_.size()));
+}
+
+std::string ModelStudioWidget::SelectedBrowserModelPath() const {
+    if (const auto* item = model_list_->currentItem()) {
+        return item->data(Qt::UserRole).toString().toStdString();
+    }
+    return {};
+}
+
+void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
+    if (!vfs_) {
+        return;
+    }
+
+    const std::string norm = vfs::VirtualFileSystem::NormalizePath(virtual_path);
+    const bool auto_asm = auto_assemble_check_ && auto_assemble_check_->isChecked();
+
+    if (auto_asm) {
+        if (norm.ends_with(".md3")) {
+            const auto part = models::Q3AnimConfig::DetectPartFromPath(norm);
+            if (part == models::Q3ModelPart::Lower ||
+                part == models::Q3ModelPart::Upper ||
+                part == models::Q3ModelPart::Head) {
+                AutoAssembleQ3From(norm);
+                return;
+            }
+        } else if (norm.ends_with(".md5mesh")) {
+            AutoAssembleQ4From(norm);
+            return;
+        }
+    }
+
+    // Обычное открытие одиночной модели без автосборки
+    q4_head_options_.clear();
+    q4_head_row_widget_->setVisible(false);
+    markers_.clear();
+    RebuildMarkersTable();
+
+    viewport_->BeginBatchUpdate();
+    viewport_->ClearAllSlots();
+    for (auto& ui : slot_ui_) {
+        ui.skin_options.clear();
+        QSignalBlocker b(ui.skin_combo);
+        ui.skin_combo->clear();
+        ui.skin_combo->setEnabled(false);
+    }
+    LoadModelIntoSlot(ModelSlot::Primary, norm, false, {}, true);
+    viewport_->EndBatchUpdate(true);
+
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    RefreshExternalMd5List();
+}
+
+bool ModelStudioWidget::LoadModelIntoSlot(
+    ModelSlot slot,
+    const std::string& virtual_path,
+    bool reset_camera,
+    const SlotAttachment& attachment,
+    bool defer_ui_refresh) {
+    if (!vfs_) {
+        return false;
+    }
+    try {
+        const std::string prefix = vfs_->FindMountPrefix(virtual_path);
+        models::ModelLoadOptions opts;
+        opts.base_prefix = prefix;
+
+        auto asset = std::make_shared<models::ModelAsset>(
+            models::ModelLoader::LoadFromVfs(*vfs_, virtual_path, opts));
+        auto tex_loader = GetOrCreateTextureLoader(prefix);
+
+        viewport_->SetSlotModel(slot, asset, std::move(tex_loader), prefer_hd_textures_, reset_camera, attachment);
+
+        auto& ui = slot_ui_[SlotIdx(slot)];
+        ui.skin_options.clear();
+        {
+            QSignalBlocker blocker(ui.skin_combo);
+            ui.skin_combo->clear();
+            if (asset->format == models::ModelFormat::Md3) {
+                ui.skin_options = models::Q3SkinParser::FindSkinsForModel(*vfs_, virtual_path);
+                for (const auto& opt : ui.skin_options) {
+                    ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
+                }
+            }
+            ui.skin_combo->setEnabled(!ui.skin_options.empty());
+        }
+
+        if (!defer_ui_refresh) {
+            RefreshSlotInfoUi();
+            RefreshAnimationControls();
+            if (slot == ModelSlot::Primary) {
+                RefreshExternalMd5List();
+            }
+            emit statusMessageRequested(
+                QString("Loaded %1 into %2 (%3 tris)")
+                    .arg(QString::fromStdString(FileNameOnly(virtual_path)))
+                    .arg(SlotDisplayName(slot))
+                    .arg(asset->TotalTriangleCount()));
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "Model Load Failed", QString::fromUtf8(ex.what()));
+        return false;
+    }
+}
+
+void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
+    if (!vfs_) {
+        return;
+    }
+
+    const std::string dir = ParentDir(virtual_path);
+    const std::string lower_path = dir + "lower.md3";
+    const std::string upper_path = dir + "upper.md3";
+    const std::string head_path  = dir + "head.md3";
+
+    const bool has_lower = vfs_->Exists(lower_path);
+    const bool has_upper = vfs_->Exists(upper_path);
+    const bool has_head  = vfs_->Exists(head_path);
+
+    q4_head_options_.clear();
+    q4_head_row_widget_->setVisible(false);
+    markers_.clear();
+    RebuildMarkersTable();
+
+    viewport_->BeginBatchUpdate();
+    viewport_->ClearAllSlots();
+    for (auto& ui : slot_ui_) {
+        ui.skin_options.clear();
+        QSignalBlocker b(ui.skin_combo);
+        ui.skin_combo->clear();
+        ui.skin_combo->setEnabled(false);
+    }
+
+    if (!has_lower && !has_upper && !has_head) {
+        LoadModelIntoSlot(ModelSlot::Primary, virtual_path, false, {}, true);
+    } else {
+        if (has_lower) {
+            LoadModelIntoSlot(ModelSlot::Primary, lower_path, false, {}, true);
+        }
+        if (has_upper) {
+            LoadModelIntoSlot(has_lower ? ModelSlot::Upper : ModelSlot::Primary, upper_path, false, {}, true);
+        }
+        if (has_head) {
+            LoadModelIntoSlot(ModelSlot::Head, head_path, false, {}, true);
+        }
+    }
+
+    // Ставим естественные стойки до финальной загрузки/кадра, чтобы боец не лежал в BOTH_DEATH1
+    if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
+        int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
+        if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
+        if (legs_clip >= 0) {
+            viewport_->SetSlotClip(ModelSlot::Primary, legs_clip);
+        }
+    }
+    if (auto upper = viewport_->SlotAsset(ModelSlot::Upper)) {
+        int torso_clip = FindClipIndexByName(*upper, "TORSO_STAND");
+        if (torso_clip < 0) torso_clip = FindClipIndexByName(*upper, "TORSO_STAND2");
+        if (torso_clip >= 0) {
+            viewport_->SetSlotClip(ModelSlot::Upper, torso_clip);
+        }
+    }
+
+    viewport_->EndBatchUpdate(true);
+
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    RefreshExternalMd5List();
+
+    // Синхронизируем выпадающие списки клипов с выбранными позами
+    if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
+        int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
+        if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
+        if (legs_clip >= 0) {
+            const int idx = primary_clip_combo_->findData(legs_clip);
+            if (idx >= 0) {
+                QSignalBlocker b(primary_clip_combo_);
+                primary_clip_combo_->setCurrentIndex(idx);
+            }
+        }
+    }
+    if (auto upper = viewport_->SlotAsset(ModelSlot::Upper)) {
+        int torso_clip = FindClipIndexByName(*upper, "TORSO_STAND");
+        if (torso_clip < 0) torso_clip = FindClipIndexByName(*upper, "TORSO_STAND2");
+        if (torso_clip >= 0) {
+            const int idx = upper_clip_combo_->findData(torso_clip);
+            if (idx >= 0) {
+                QSignalBlocker b(upper_clip_combo_);
+                upper_clip_combo_->setCurrentIndex(idx);
+            }
+        }
+    }
+
+    emit statusMessageRequested(QString("Auto-assembled Q3 model from %1").arg(QString::fromStdString(dir)));
+}
+
+void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
+    if (!vfs_) {
+        return;
+    }
+
+    const std::string prefix = vfs_->FindMountPrefix(virtual_path);
+    auto resolver = GetOrCreateQ4Resolver(prefix);
+
+    q4_head_options_.clear();
+    if (resolver) {
+        q4_head_options_ = resolver->FindHeadAttachments(virtual_path);
+        if (q4_head_options_.empty()) {
+            if (auto def_head = resolver->ResolveDefaultHead(virtual_path)) {
+                q4_head_options_.push_back(std::move(*def_head));
+            }
+        }
+    }
+
+    markers_.clear();
+    RebuildMarkersTable();
+
+    viewport_->BeginBatchUpdate();
+    viewport_->ClearAllSlots();
+    for (auto& ui : slot_ui_) {
+        ui.skin_options.clear();
+        QSignalBlocker b(ui.skin_combo);
+        ui.skin_combo->clear();
+        ui.skin_combo->setEnabled(false);
+    }
+
+    const bool body_ok = LoadModelIntoSlot(ModelSlot::Primary, virtual_path, false, {}, true);
+    if (body_ok && !q4_head_options_.empty()) {
+        const auto& h = q4_head_options_.front();
+        SlotAttachment attach{ h.head_joint, h.head_offset };
+        LoadModelIntoSlot(ModelSlot::Head, h.head_mesh_path, false, attach, true);
+    }
+
+    viewport_->EndBatchUpdate(true);
+
+    // Заполняем переключатель вариантов голов Q4
+    {
+        QSignalBlocker b(q4_head_combo_);
+        q4_head_combo_->clear();
+        for (const auto& h : q4_head_options_) {
+            const QString label = QString("%1  (%2)")
+            .arg(QString::fromStdString(FileNameOnly(h.head_mesh_path)))
+                .arg(QString::fromStdString(h.entity_def_name));
+            q4_head_combo_->addItem(label);
+        }
+        q4_head_row_widget_->setVisible(!q4_head_options_.empty());
+    }
+
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    RefreshExternalMd5List();
+
+    if (!q4_head_options_.empty()) {
+        emit statusMessageRequested(
+            QString("Auto-assembled Q4 model + head (%1 via %2)")
+                .arg(QString::fromStdString(FileNameOnly(q4_head_options_.front().head_mesh_path)))
+                .arg(QString::fromStdString(q4_head_options_.front().head_joint)));
+    } else {
+        emit statusMessageRequested(
+            QString("Loaded %1").arg(QString::fromStdString(FileNameOnly(virtual_path))));
+    }
+}
+
+void ModelStudioWidget::OnQ4HeadVariantChanged(int combo_index) {
+    if (combo_index < 0 || static_cast<std::size_t>(combo_index) >= q4_head_options_.size()) {
+        return;
+    }
+    const auto& h = q4_head_options_[static_cast<std::size_t>(combo_index)];
+    SlotAttachment attach{ h.head_joint, h.head_offset };
+    LoadModelIntoSlot(ModelSlot::Head, h.head_mesh_path, false, attach);
+}
+
+void ModelStudioWidget::OnSlotSkinChanged(ModelSlot slot, int combo_index) {
+    if (!vfs_ || combo_index < 0) {
+        return;
+    }
+    auto& ui = slot_ui_[SlotIdx(slot)];
+    if (static_cast<std::size_t>(combo_index) >= ui.skin_options.size()) {
+        return;
+    }
+
+    auto asset = viewport_->SlotAsset(slot);
+    if (!asset) {
+        return;
+    }
+
+    const auto& opt = ui.skin_options[static_cast<std::size_t>(combo_index)];
+    if (const auto skin_map = models::Q3SkinParser::LoadFromVfs(*vfs_, opt.virtual_path)) {
+        models::ModelLoader::ApplyQ3Skin(*asset, *skin_map);
+        viewport_->RefreshSlotMaterials(slot, prefer_hd_textures_);
+        emit statusMessageRequested(
+            QString("Applied skin '%1' to %2")
+                .arg(QString::fromStdString(opt.skin_name))
+                .arg(SlotDisplayName(slot)));
+    }
+}
+
+void ModelStudioWidget::OnClearSlot(ModelSlot slot) {
+    viewport_->ClearSlot(slot);
+    auto& ui = slot_ui_[SlotIdx(slot)];
+    ui.skin_options.clear();
+    {
+        QSignalBlocker blocker(ui.skin_combo);
+        ui.skin_combo->clear();
+        ui.skin_combo->setEnabled(false);
+    }
+    if (slot == ModelSlot::Primary) {
+        q4_head_options_.clear();
+        q4_head_row_widget_->setVisible(false);
+    }
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    if (slot == ModelSlot::Primary) {
+        RefreshExternalMd5List();
+    }
+}
+
+void ModelStudioWidget::RefreshSlotInfoUi() {
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        const auto slot = static_cast<ModelSlot>(i);
+        const auto asset = viewport_->SlotAsset(slot);
+        auto& ui = slot_ui_[i];
+        if (asset) {
+            ui.path_label->setText(QString::fromStdString(asset->source_virtual_path));
+            ui.clear_button->setEnabled(true);
+        } else {
+            ui.path_label->setText("<empty>");
+            ui.clear_button->setEnabled(false);
+        }
+    }
+
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        model_stats_label_->setText("No model loaded\nDouble-click any model on the left.");
+        return;
+    }
+
+    const glm::vec3 sz = primary->bounds_max - primary->bounds_min;
+    const std::size_t morph_frames = primary->HasMorphFrames() ? primary->meshes[0].morph_frames.size() : 0;
+
+    model_stats_label_->setText(
+        QString("<b>%1</b> (%2)<br>"
+                "Meshes: %3 | Verts: %4 | Tris: %5<br>"
+                "Bones: %6 | Tags: %7 | Morph frames: %8<br>"
+                "Bounds size: (%9, %10, %11)<br>"
+                "Z range: [%12 .. %13]")
+            .arg(QString::fromStdString(FileNameOnly(primary->source_virtual_path)))
+            .arg(FormatDisplayName(primary->format))
+            .arg(primary->meshes.size())
+            .arg(primary->TotalVertexCount())
+            .arg(primary->TotalTriangleCount())
+            .arg(primary->bones.size())
+            .arg(primary->tags.size())
+            .arg(morph_frames)
+            .arg(sz.x, 0, 'f', 1)
+            .arg(sz.y, 0, 'f', 1)
+            .arg(sz.z, 0, 'f', 1)
+            .arg(primary->bounds_min.z, 0, 'f', 1)
+            .arg(primary->bounds_max.z, 0, 'f', 1));
+}
+
+void ModelStudioWidget::RefreshAnimationControls() {
+    auto fill_combo = [](QComboBox* combo, const std::shared_ptr<models::ModelAsset>& asset) {
+        QSignalBlocker blocker(combo);
+        combo->clear();
+        if (!asset) {
+            combo->setEnabled(false);
+            return;
+        }
+        combo->addItem("<Bind Pose / Frame 0>", -1);
+        for (std::size_t i = 0; i < asset->animations.size(); ++i) {
+            const auto& c = asset->animations[i];
+            QString label = QString::fromStdString(c.name.empty() ? ("clip_" + std::to_string(i)) : c.name);
+            if (c.kind == models::AnimationKind::VertexMorph) {
+                label += QString("  [%1..%2, %3 fps]")
+                .arg(c.start_frame)
+                    .arg(c.start_frame + (c.frame_count > 0 ? c.frame_count - 1 : 0))
+                    .arg(c.ticks_per_second, 0, 'f', 0);
+            } else {
+                const double sec = (c.ticks_per_second > 1e-4) ? (c.duration_ticks / c.ticks_per_second) : 0.0;
+                label += QString("  (%1s)").arg(sec, 0, 'f', 2);
+            }
+            combo->addItem(label, static_cast<int>(i));
+        }
+        combo->setEnabled(true);
+        combo->setCurrentIndex(asset->animations.empty() ? 0 : 1);
+    };
+
+    fill_combo(primary_clip_combo_, viewport_->SlotAsset(ModelSlot::Primary));
+    fill_combo(upper_clip_combo_, viewport_->SlotAsset(ModelSlot::Upper));
+    OnPlaybackUpdated(viewport_->CurrentPlaybackInfo());
+}
+
+void ModelStudioWidget::RefreshExternalMd5List() {
+    md5_anim_combo_->clear();
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!vfs_ || !primary || primary->format != models::ModelFormat::Md5) {
+        md5_anim_group_->setVisible(false);
+        return;
+    }
+
+    const auto anims = models::ModelLoader::FindExternalMd5Animations(*vfs_, primary->source_virtual_path);
+    for (const auto& path : anims) {
+        md5_anim_combo_->addItem(QString::fromStdString(FileNameOnly(path)), QString::fromStdString(path));
+    }
+    md5_anim_group_->setVisible(!anims.empty());
+}
+
+void ModelStudioWidget::OnLoadExternalMd5Anim() {
+    if (!vfs_ || md5_anim_combo_->currentIndex() < 0) {
+        return;
+    }
+    auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary || primary->format != models::ModelFormat::Md5) {
+        return;
+    }
+
+    const std::string anim_path = md5_anim_combo_->currentData().toString().toStdString();
+    const std::string prefix = vfs_->FindMountPrefix(primary->source_virtual_path);
+
+    try {
+        auto clip = models::ModelLoader::LoadExternalMd5Animation(
+            *vfs_, primary->source_virtual_path, anim_path, prefix);
+        if (!clip) {
+            QMessageBox::information(this, "MD5 Animation", "No animation tracks found in selected .md5anim.");
+            return;
+        }
+
+        const int new_idx = static_cast<int>(primary->animations.size());
+        primary->animations.push_back(std::move(*clip));
+        RefreshAnimationControls();
+
+        const int combo_idx = primary_clip_combo_->findData(new_idx);
+        if (combo_idx >= 0) {
+            primary_clip_combo_->setCurrentIndex(combo_idx);
+        }
+        viewport_->SetSlotClip(ModelSlot::Primary, new_idx);
+        viewport_->SetPlaying(true);
+
+        emit statusMessageRequested(
+            QString("Loaded .md5anim: %1").arg(QString::fromStdString(FileNameOnly(anim_path))));
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "MD5 Animation Load Failed", QString::fromUtf8(ex.what()));
+    }
+}
+
+void ModelStudioWidget::OnPlaybackUpdated(const PlaybackInfo& info) {
+    play_pause_btn_->setText(info.playing ? "Pause" : "Play");
+
+    if (info.clip_frame_count <= 0) {
+        QSignalBlocker blocker(timeline_slider_);
+        timeline_slider_->setRange(0, 0);
+        timeline_slider_->setValue(0);
+        timeline_slider_->setEnabled(false);
+        frame_readout_label_->setText("Frame: -");
+        return;
+    }
+
+    const int min_f = info.clip_start_frame;
+    const int max_f = info.clip_start_frame + std::max(0, info.clip_frame_count - 1);
+
+    if (!timeline_slider_->isSliderDown()) {
+        QSignalBlocker blocker(timeline_slider_);
+        timeline_slider_->setEnabled(max_f > min_f);
+        timeline_slider_->setRange(min_f, max_f);
+        timeline_slider_->setValue(std::clamp(info.current_frame, min_f, max_f));
+    }
+
+    frame_readout_label_->setText(
+        QString("Frame %1 [%2..%3] | %4s")
+            .arg(info.current_frame)
+            .arg(min_f)
+            .arg(max_f)
+            .arg(info.time_sec, 0, 'f', 2));
+}
+
+void ModelStudioWidget::OnAddFrameMarker() {
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return;
+    }
+    const QString ev = event_name_combo_->currentText().trimmed();
+    if (ev.isEmpty()) {
+        return;
+    }
+
+    const auto info = viewport_->CurrentPlaybackInfo();
+    const int clip_idx = primary_clip_combo_->currentData().toInt();
+    std::string clip_name = "bind_pose";
+    if (clip_idx >= 0 && static_cast<std::size_t>(clip_idx) < primary->animations.size()) {
+        clip_name = primary->animations[static_cast<std::size_t>(clip_idx)].name;
+    }
+
+    markers_.push_back(FrameEventMarker{ clip_name, info.current_frame, ev.toStdString() });
+    std::sort(markers_.begin(), markers_.end(), [](const FrameEventMarker& a, const FrameEventMarker& b) {
+        if (a.clip_name != b.clip_name) return a.clip_name < b.clip_name;
+        if (a.frame != b.frame) return a.frame < b.frame;
+        return a.event_name < b.event_name;
+    });
+    RebuildMarkersTable();
+}
+
+void ModelStudioWidget::OnRemoveSelectedMarker() {
+    const int row = markers_table_->currentRow();
+    if (row < 0 || static_cast<std::size_t>(row) >= markers_.size()) {
+        return;
+    }
+    markers_.erase(markers_.begin() + row);
+    RebuildMarkersTable();
+}
+
+void ModelStudioWidget::RebuildMarkersTable() {
+    markers_table_->setRowCount(static_cast<int>(markers_.size()));
+    for (std::size_t i = 0; i < markers_.size(); ++i) {
+        const auto& m = markers_[i];
+        const int r = static_cast<int>(i);
+        markers_table_->setItem(r, 0, new QTableWidgetItem(QString::fromStdString(m.clip_name)));
+        markers_table_->setItem(r, 1, new QTableWidgetItem(QString::number(m.frame)));
+        markers_table_->setItem(r, 2, new QTableWidgetItem(QString::fromStdString(m.event_name)));
+    }
+}
+
+void ModelStudioWidget::ExportMarkersJson() {
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return;
+    }
+
+    const QString default_dir = workspace_output_dir_.empty()
+                                    ? QString{}
+                                    : QString::fromStdU16String(workspace_output_dir_.u16string());
+    const QString path = QFileDialog::getSaveFileName(
+        this, "Export Animation Table (JSON)", default_dir, "JSON Files (*.json)");
+    if (path.isEmpty()) {
+        return;
+    }
+
+    nlohmann::json root;
+    root["model"] = primary->source_virtual_path;
+    root["format"] = FormatDisplayName(primary->format);
+    root["calibration"] = {
+        { "scale", viewport_->ModelScale() },
+        { "z_offset", viewport_->ModelZOffset() }
+    };
+
+    nlohmann::json clips_arr = nlohmann::json::array();
+    for (const auto& c : primary->animations) {
+        clips_arr.push_back({
+            { "name", c.name },
+            { "kind", c.kind == models::AnimationKind::VertexMorph ? "morph" : "skeletal" },
+            { "start_frame", c.start_frame },
+            { "frame_count", c.frame_count },
+            { "looping_frames", c.looping_frames },
+            { "fps", c.ticks_per_second }
+        });
+    }
+    root["clips"] = std::move(clips_arr);
+
+    nlohmann::json events_arr = nlohmann::json::array();
+    for (const auto& m : markers_) {
+        events_arr.push_back({
+            { "clip", m.clip_name },
+            { "frame", m.frame },
+            { "event", m.event_name }
+        });
+    }
+    root["events"] = std::move(events_arr);
+
+    std::ofstream out(std::filesystem::path(path.toStdU16String()));
+    if (!out.is_open()) {
+        QMessageBox::warning(this, "Export Failed", "Could not write file: " + path);
+        return;
+    }
+    out << root.dump(2) << "\n";
+    emit statusMessageRequested("Exported animation JSON to " + path);
+}
+
+void ModelStudioWidget::ExportMarkersCppHeader() {
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return;
+    }
+
+    const QString default_dir = workspace_output_dir_.empty()
+                                    ? QString{}
+                                    : QString::fromStdU16String(workspace_output_dir_.u16string());
+    const QString path = QFileDialog::getSaveFileName(
+        this, "Export Quake II C++ Animation Header", default_dir, "C++ Headers (*.hpp *.h)");
+    if (path.isEmpty()) {
+        return;
+    }
+
+    const std::string prefix = SanitizeIdentifier(FileNameOnly(primary->source_virtual_path));
+
+    std::ostringstream ss;
+    ss << "// Generated by Dequake Studio\n"
+       << "// Source model: " << primary->source_virtual_path << "\n"
+       << "// Calibration: scale=" << viewport_->ModelScale()
+       << ", z_offset=" << viewport_->ModelZOffset() << "\n\n"
+       << "#pragma once\n\n";
+
+    for (const auto& c : primary->animations) {
+        if (c.kind != models::AnimationKind::VertexMorph || c.frame_count == 0) {
+            continue;
+        }
+        const std::string cname = SanitizeIdentifier(c.name);
+        const std::uint32_t last_frame = c.start_frame + c.frame_count - 1U;
+
+        ss << "// Clip: " << c.name << " (" << c.start_frame << ".." << last_frame
+           << ", " << c.ticks_per_second << " fps)\n"
+           << "inline constexpr int k_" << prefix << "_" << cname << "_first = " << c.start_frame << ";\n"
+           << "inline constexpr int k_" << prefix << "_" << cname << "_last  = " << last_frame << ";\n"
+           << "/*\n"
+           << "static mframe_t " << prefix << "_frames_" << cname << "[] = {\n";
+
+        for (std::uint32_t f = c.start_frame; f <= last_frame; ++f) {
+            std::string callback = "nullptr";
+            for (const auto& m : markers_) {
+                if (m.clip_name == c.name && m.frame == static_cast<int>(f)) {
+                    callback = prefix + "_on_" + SanitizeIdentifier(m.event_name);
+                    break;
+                }
+            }
+            ss << "    { ai_stand, 0.0f, " << callback << " }, // frame " << f << "\n";
+        }
+        ss << "};\n"
+           << "MMOVE_T(" << prefix << "_move_" << cname << ") = { "
+           << "k_" << prefix << "_" << cname << "_first, "
+           << "k_" << prefix << "_" << cname << "_last, "
+           << prefix << "_frames_" << cname << ", nullptr };\n"
+           << "*/\n\n";
+    }
+
+    std::ofstream out(std::filesystem::path(path.toStdU16String()));
+    if (!out.is_open()) {
+        QMessageBox::warning(this, "Export Failed", "Could not write file: " + path);
+        return;
+    }
+    out << ss.str();
+    emit statusMessageRequested("Exported C++ header to " + path);
+}
+
+std::string ModelStudioWidget::ParentDir(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string_view::npos) {
+        return {};
+    }
+    return std::string(path.substr(0, slash + 1));
+}
+
+std::string ModelStudioWidget::FileNameOnly(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    return std::string((slash == std::string_view::npos) ? path : path.substr(slash + 1));
+}
+
+int ModelStudioWidget::FindClipIndexByName(
+    const models::ModelAsset& asset,
+    std::string_view name) noexcept {
+    for (std::size_t i = 0; i < asset.animations.size(); ++i) {
+        if (asset.animations[i].name == name) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+} // namespace dequake::app

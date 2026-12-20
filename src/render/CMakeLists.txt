@@ -1,6 +1,8 @@
 add_library(dequake_render STATIC
     FlyCamera.hpp
     FlyCamera.cpp
+    OrbitCamera.hpp
+    OrbitCamera.cpp
     TextureCache.hpp
     TextureCache.cpp
     WorldRenderer.hpp
@@ -9,6 +11,10 @@ add_library(dequake_render STATIC
     AabbRenderer.cpp
     RayPicker.hpp
     RayPicker.cpp
+    ModelAnimator.hpp
+    ModelAnimator.cpp
+    ModelRenderer.hpp
+    ModelRenderer.cpp
 )
 
 add_library(dequake::render ALIAS dequake_render)

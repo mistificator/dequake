@@ -1,0 +1,135 @@
+#pragma once
+
+#include "ModelViewportWidget.hpp"
+#include "models/Q3SkinParser.hpp"
+#include "models/Q4AssemblyResolver.hpp"
+#include "models/Q3AnimConfig.hpp"
+#include "textures/TextureLoader.hpp"
+#include "vfs/VirtualFileSystem.hpp"
+
+#include <array>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
+#include <QSlider>
+#include <QTableWidget>
+#include <QWidget>
+
+namespace dequake::app {
+
+struct FrameEventMarker {
+    std::string clip_name;
+    int frame = 0;
+    std::string event_name;
+};
+
+class ModelStudioWidget final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit ModelStudioWidget(QWidget* parent = nullptr);
+
+    void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
+    void OpenModel(const std::string& virtual_path);
+
+signals:
+    void statusMessageRequested(const QString& message, int timeout_ms = 4000);
+    void studioStatusUpdated(const QString& text);
+    void renderError(const QString& message);
+
+private:
+    struct SlotUi {
+        QLabel* path_label = nullptr;
+        QComboBox* skin_combo = nullptr;
+        QPushButton* clear_button = nullptr;
+        std::vector<models::Q3SkinOption> skin_options;
+    };
+
+    void BuildUi();
+    void PopulateModelList();
+    std::string SelectedBrowserModelPath() const;
+
+    std::shared_ptr<textures::TextureLoader> GetOrCreateTextureLoader(const std::string& prefix);
+    std::shared_ptr<models::Q4AssemblyResolver> GetOrCreateQ4Resolver(const std::string& prefix);
+
+    bool LoadModelIntoSlot(ModelSlot slot,
+                           const std::string& virtual_path,
+                           bool reset_camera,
+                           const SlotAttachment& attachment = {},
+                           bool defer_ui_refresh = false);
+    void AutoAssembleQ3From(const std::string& virtual_path);
+    void AutoAssembleQ4From(const std::string& virtual_path);
+    void OnQ4HeadVariantChanged(int combo_index);
+    void OnSlotSkinChanged(ModelSlot slot, int combo_index);
+    void OnClearSlot(ModelSlot slot);
+
+    void RefreshSlotInfoUi();
+    void RefreshAnimationControls();
+    void RefreshExternalMd5List();
+    void OnLoadExternalMd5Anim();
+
+    void OnPlaybackUpdated(const PlaybackInfo& info);
+    void OnAddFrameMarker();
+    void OnRemoveSelectedMarker();
+    void RebuildMarkersTable();
+    void ExportMarkersJson();
+    void ExportMarkersCppHeader();
+
+    static std::string ParentDir(std::string_view path);
+    static std::string FileNameOnly(std::string_view path);
+    static int FindClipIndexByName(const models::ModelAsset& asset, std::string_view name) noexcept;
+
+    const vfs::VirtualFileSystem* vfs_ = nullptr;
+    std::filesystem::path workspace_output_dir_;
+    std::vector<vfs::FileEntry> all_models_;
+    bool prefer_hd_textures_ = true;
+
+    // Кэш загрузчиков на сессию VFS (чтобы не перепарсивать .mtr / .def / colormap.pcx)
+    std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> tex_loader_cache_;
+    std::unordered_map<std::string, std::shared_ptr<models::Q4AssemblyResolver>> q4_resolver_cache_;
+
+    // Браузер моделей (левая панель)
+    QComboBox* format_filter_combo_ = nullptr;
+    QLineEdit* model_filter_edit_ = nullptr;
+    QLabel* model_count_label_ = nullptr;
+    QListWidget* model_list_ = nullptr;
+    QCheckBox* auto_assemble_check_ = nullptr;
+
+    // 3D-вьюпорт и таймлайн (центр)
+    ModelViewportWidget* viewport_ = nullptr;
+    QPushButton* play_pause_btn_ = nullptr;
+    QCheckBox* loop_check_ = nullptr;
+    QSlider* timeline_slider_ = nullptr;
+    QLabel* frame_readout_label_ = nullptr;
+    QDoubleSpinBox* speed_spin_ = nullptr;
+
+    // Инспектор сборки и калибровки (правая панель, вкладка 1)
+    QLabel* model_stats_label_ = nullptr;
+    std::array<SlotUi, kModelSlotCount> slot_ui_{};
+    QComboBox* upper_clip_combo_ = nullptr;
+    QWidget* q4_head_row_widget_ = nullptr;
+    QComboBox* q4_head_combo_ = nullptr;
+    std::vector<models::Q4HeadAttachment> q4_head_options_;
+    QDoubleSpinBox* scale_spin_ = nullptr;
+    QDoubleSpinBox* z_offset_spin_ = nullptr;
+
+    // Анимации, .md5anim и маркеры кадров (правая панель, вкладка 2)
+    QComboBox* primary_clip_combo_ = nullptr;
+    QWidget* md5_anim_group_ = nullptr;
+    QComboBox* md5_anim_combo_ = nullptr;
+    QComboBox* event_name_combo_ = nullptr;
+    QTableWidget* markers_table_ = nullptr;
+    std::vector<FrameEventMarker> markers_;
+};
+
+} // namespace dequake::app

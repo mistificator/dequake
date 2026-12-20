@@ -1,8 +1,13 @@
 #include "textures/TextureLoader.hpp"
+#include "textures/DdsLoader.hpp"
+#include "textures/PcxLoader.hpp"
 #include "textures/WalLoader.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <unordered_set>
+#include <vector>
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -18,6 +23,49 @@
 
 namespace dequake::textures {
 
+namespace {
+
+struct SplitExt {
+    std::string stem;
+    std::string ext; // Включает точку, например ".pcx", или пусто
+};
+
+SplitExt SplitKnownImageExtension(std::string_view path) {
+    static constexpr std::array<std::string_view, 7> kKnownExts = {
+        ".png", ".tga", ".dds", ".jpg", ".jpeg", ".pcx", ".wal"
+    };
+    for (const auto ext : kKnownExts) {
+        if (path.size() > ext.size() && path.ends_with(ext)) {
+            return SplitExt{
+                std::string(path.substr(0, path.size() - ext.size())),
+                std::string(ext)
+            };
+        }
+    }
+    return SplitExt{ std::string(path), {} };
+}
+
+std::string EnsureTrailingSlash(std::string p) {
+    p = vfs::VirtualFileSystem::NormalizePath(p);
+    if (!p.empty()) {
+        p.push_back('/');
+    }
+    return p;
+}
+
+bool HasQ4MapSuffix(std::string_view stem) noexcept {
+    return stem.ends_with("_d") ||
+           stem.ends_with("_c") ||
+           stem.ends_with("_s") ||
+           stem.ends_with("_g") ||
+           stem.ends_with("_h") ||
+           stem.ends_with("_local") ||
+           stem.ends_with("_bmp") ||
+           stem.ends_with("_add");
+}
+
+} // namespace
+
 std::string TextureLoader::ExtractMapPrefix(std::string_view map_virtual_path) {
     const std::string norm = vfs::VirtualFileSystem::NormalizePath(map_virtual_path);
     const std::size_t pos = norm.find("/maps/");
@@ -27,17 +75,52 @@ std::string TextureLoader::ExtractMapPrefix(std::string_view map_virtual_path) {
     return {};
 }
 
-TextureLoader::TextureLoader(const vfs::VirtualFileSystem& vfs, std::string map_virtual_prefix)
+std::string TextureLoader::CollapseDotSegments(std::string_view normalized_path) {
+    std::vector<std::string_view> parts;
+    std::size_t start = 0;
+
+    while (start <= normalized_path.size()) {
+        const std::size_t slash = normalized_path.find('/', start);
+        const std::size_t len = (slash == std::string_view::npos)
+                                    ? (normalized_path.size() - start)
+                                    : (slash - start);
+        const std::string_view seg = normalized_path.substr(start, len);
+
+        if (seg == "..") {
+            if (!parts.empty()) {
+                parts.pop_back();
+            }
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(seg);
+        }
+
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) {
+            out.push_back('/');
+        }
+        out.append(parts[i]);
+    }
+    return out;
+}
+
+TextureLoader::TextureLoader(const vfs::VirtualFileSystem& vfs, std::string source_virtual_prefix)
     : vfs_(vfs)
-    , prefix_(std::move(map_virtual_prefix)) {
-    // 1. Пробуем палитру в текущем источнике карты или в корне VFS
+    , prefix_(EnsureTrailingSlash(std::move(source_virtual_prefix)))
+    , q3_shaders_(vfs, prefix_)
+    , q4_materials_(vfs, prefix_) {
     if (auto bytes = ReadWithPrefixFallback("pics/colormap.pcx")) {
         if (auto pal = Palette::LoadFromPcx(*bytes)) {
             palette_ = *pal;
             return;
         }
     }
-    // 2. Фоллбэк: ищем любой colormap.pcx среди всех смонтированных источников
     for (const auto& entry : vfs_.FindByExtension(".pcx")) {
         if (entry.virtual_path.ends_with("pics/colormap.pcx")) {
             if (auto bytes = vfs_.ReadBytes(entry.virtual_path)) {
@@ -73,8 +156,7 @@ glm::vec2 TextureLoader::ResolveBaseSize(std::string_view texture_name) const {
             result = *dims;
         }
     } else {
-        // Если .wal отсутствует (кастомные текстуры), пробуем прочитать габариты HD-файла
-        static constexpr std::array<std::string_view, 3> kExts = { ".png", ".tga", ".jpg" };
+        static constexpr std::array<std::string_view, 4> kExts = { ".png", ".tga", ".jpg", ".jpeg" };
         for (const auto ext : kExts) {
             if (auto data = ReadWithPrefixFallback(base + std::string(ext))) {
                 int w = 0, h = 0, comp = 0;
@@ -96,7 +178,6 @@ std::optional<RgbaImage> TextureLoader::DecodeWithStb(std::span<const std::byte>
     if (bytes.empty()) {
         return std::nullopt;
     }
-    // В Quake II ось V идёт сверху вниз, как и в .wal — не переворачиваем
     stbi_set_flip_vertically_on_load(0);
 
     int w = 0, h = 0, comp = 0;
@@ -113,11 +194,29 @@ std::optional<RgbaImage> TextureLoader::DecodeWithStb(std::span<const std::byte>
     RgbaImage img;
     img.width = static_cast<std::uint32_t>(w);
     img.height = static_cast<std::uint32_t>(h);
-    const std::size_t byte_size = static_cast<std::size_t>(w) * h * 4;
+    const std::size_t byte_size = static_cast<std::size_t>(w) * h * 4U;
     img.pixels.resize(byte_size);
     std::memcpy(img.pixels.data(), decoded, byte_size);
     stbi_image_free(decoded);
     return img;
+}
+
+std::optional<RgbaImage> TextureLoader::DecodeByExtension(
+    std::span<const std::byte> bytes,
+    std::string_view extension) const {
+    if (extension == ".dds") {
+        return DdsLoader::Decode(bytes);
+    }
+    if (extension == ".pcx") {
+        return PcxLoader::Decode(bytes, palette_);
+    }
+    if (extension == ".wal") {
+        return WalLoader::Decode(bytes, palette_);
+    }
+    if (extension == ".png" || extension == ".tga" || extension == ".jpg" || extension == ".jpeg") {
+        return DecodeWithStb(bytes);
+    }
+    return std::nullopt;
 }
 
 std::optional<RgbaImage> TextureLoader::LoadTexture(std::string_view texture_name, bool prefer_hd) const {
@@ -125,18 +224,17 @@ std::optional<RgbaImage> TextureLoader::LoadTexture(std::string_view texture_nam
     const std::string base = "textures/" + norm_name;
 
     if (prefer_hd) {
-        static constexpr std::array<std::string_view, 3> kHdExts = { ".png", ".tga", ".jpg" };
-        // Сначала глобальные HD-паки без префикса (если смонтированы в корень), затем HD из источника карты
+        static constexpr std::array<std::string_view, 5> kHdExts = { ".png", ".tga", ".dds", ".jpg", ".jpeg" };
         for (const auto ext : kHdExts) {
             const std::string rel = base + std::string(ext);
             if (auto global_bytes = vfs_.ReadBytes(rel)) {
-                if (auto img = DecodeWithStb(*global_bytes)) {
+                if (auto img = DecodeByExtension(*global_bytes, ext)) {
                     return img;
                 }
             }
             if (!prefix_.empty()) {
                 if (auto local_bytes = vfs_.ReadBytes(prefix_ + rel)) {
-                    if (auto img = DecodeWithStb(*local_bytes)) {
+                    if (auto img = DecodeByExtension(*local_bytes, ext)) {
                         return img;
                     }
                 }
@@ -151,6 +249,167 @@ std::optional<RgbaImage> TextureLoader::LoadTexture(std::string_view texture_nam
     }
 
     return std::nullopt;
+}
+
+std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
+    std::string_view raw_texture_path,
+    std::string_view asset_dir,
+    bool prefer_hd) const {
+    const std::string raw_norm = vfs::VirtualFileSystem::NormalizePath(raw_texture_path);
+    if (raw_norm.empty()) {
+        return std::nullopt;
+    }
+
+    const std::string dir_norm = EnsureTrailingSlash(std::string(asset_dir));
+
+    // 1. Резолв через таблицы материалов Quake 4 (.mtr) и шейдеров Quake III (.shader)
+    std::vector<std::string> candidate_paths;
+    if (auto mtr_diffuse = q4_materials_.ResolveDiffuseMap(raw_norm)) {
+        candidate_paths.push_back(std::move(*mtr_diffuse));
+    }
+    if (auto q3_map = q3_shaders_.ResolveMap(raw_norm)) {
+        candidate_paths.push_back(std::move(*q3_map));
+    }
+    candidate_paths.push_back(raw_norm);
+
+    // 2. Собираем упорядоченные основы путей (стандартные + зеркало dds/ для Quake 4)
+    std::vector<std::string> stems;
+    std::vector<std::string> dds_mirror_stems;
+    std::unordered_set<std::string> seen_stems;
+    std::unordered_set<std::string> seen_dds;
+    std::string preferred_orig_ext;
+
+    auto push_stem = [&](std::string candidate) {
+        candidate = CollapseDotSegments(candidate);
+        if (!candidate.empty() && seen_stems.insert(candidate).second) {
+            stems.push_back(std::move(candidate));
+        }
+    };
+
+    auto push_dds_mirror = [&](std::string local_stem) {
+        local_stem = CollapseDotSegments(local_stem);
+        if (local_stem.empty()) {
+            return;
+        }
+        if (!prefix_.empty() && local_stem.starts_with(prefix_)) {
+            local_stem = local_stem.substr(prefix_.size());
+        }
+        if (local_stem.starts_with("dds/")) {
+            local_stem = local_stem.substr(4U);
+        }
+        if (local_stem.empty()) {
+            return;
+        }
+        if (!prefix_.empty()) {
+            std::string p = prefix_ + "dds/" + local_stem;
+            if (seen_dds.insert(p).second) {
+                dds_mirror_stems.push_back(std::move(p));
+            }
+        }
+        std::string root_p = "dds/" + local_stem;
+        if (seen_dds.insert(root_p).second) {
+            dds_mirror_stems.push_back(std::move(root_p));
+        }
+    };
+
+    auto expand_one_stem = [&](const std::string& raw_stem) {
+        const std::string collapsed = CollapseDotSegments(raw_stem);
+        if (collapsed.empty()) {
+            return;
+        }
+
+        if (prefer_hd) {
+            push_stem(collapsed);
+            if (!dir_norm.empty()) {
+                push_stem(dir_norm + raw_stem);
+            }
+            if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
+                push_stem(prefix_ + collapsed);
+            }
+        } else {
+            if (!dir_norm.empty()) {
+                push_stem(dir_norm + raw_stem);
+            }
+            if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
+                push_stem(prefix_ + collapsed);
+            }
+            push_stem(collapsed);
+        }
+
+        push_dds_mirror(collapsed);
+
+        if (!collapsed.starts_with("textures/")) {
+            if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
+                push_stem(prefix_ + "textures/" + collapsed);
+            }
+            push_stem("textures/" + collapsed);
+            push_dds_mirror("textures/" + collapsed);
+        }
+    };
+
+    for (const auto& cand : candidate_paths) {
+        const auto [stem, ext] = SplitKnownImageExtension(cand);
+        if (preferred_orig_ext.empty() && !ext.empty()) {
+            preferred_orig_ext = ext;
+        }
+
+        expand_one_stem(stem);
+        if (!HasQ4MapSuffix(stem)) {
+            expand_one_stem(stem + "_d");
+            expand_one_stem(stem + "_c");
+        } else if (stem.size() > 2U && stem.ends_with("_d")) {
+            // Если Assimp дописал _d, а файл называется без суффикса
+            expand_one_stem(stem.substr(0, stem.size() - 2U));
+        }
+    }
+
+    auto try_open_list = [&](const std::vector<std::string>& list,
+                             std::span<const std::string_view> extensions) -> std::optional<RgbaImage> {
+        for (const auto& s : list) {
+            for (const auto ext : extensions) {
+                if (auto bytes = vfs_.ReadBytes(s + std::string(ext))) {
+                    if (auto img = DecodeByExtension(*bytes, ext); img && img->Valid()) {
+                        return img;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    static constexpr std::array<std::string_view, 1> kDdsOnly = { ".dds" };
+
+    if (prefer_hd) {
+        static constexpr std::array<std::string_view, 5> kHdExts = { ".png", ".tga", ".dds", ".jpg", ".jpeg" };
+        if (auto img = try_open_list(stems, kHdExts)) {
+            return img;
+        }
+        if (auto img = try_open_list(dds_mirror_stems, kDdsOnly)) {
+            return img;
+        }
+        static constexpr std::array<std::string_view, 2> kRetroExts = { ".pcx", ".wal" };
+        return try_open_list(stems, kRetroExts);
+    }
+
+    std::vector<std::string_view> ordered_exts;
+    auto push_ext = [&](std::string_view ext) {
+        if (!ext.empty() && std::find(ordered_exts.begin(), ordered_exts.end(), ext) == ordered_exts.end()) {
+            ordered_exts.push_back(ext);
+        }
+    };
+    push_ext(preferred_orig_ext);
+    push_ext(".pcx");
+    push_ext(".wal");
+    push_ext(".tga");
+    push_ext(".dds");
+    push_ext(".jpg");
+    push_ext(".jpeg");
+    push_ext(".png");
+
+    if (auto img = try_open_list(stems, ordered_exts)) {
+        return img;
+    }
+    return try_open_list(dds_mirror_stems, kDdsOnly);
 }
 
 } // namespace dequake::textures
