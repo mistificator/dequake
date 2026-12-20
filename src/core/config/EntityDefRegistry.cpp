@@ -191,7 +191,6 @@ EntityDef EntityDefRegistry::Resolve(std::string_view classname, bool is_brush_e
 }
 
 glm::vec3 EntityDefRegistry::ForwardFromQuakeAngles(const glm::vec3& angles_deg) noexcept {
-    // По конвенции Quake II (AngleVectors): pitch < 0 смотрит вверх, pitch > 0 — вниз
     const float pitch = glm::radians(angles_deg.x);
     const float yaw   = glm::radians(angles_deg.y);
     const float cp = std::cos(pitch);
@@ -203,10 +202,16 @@ glm::vec3 EntityDefRegistry::ForwardFromQuakeAngles(const glm::vec3& angles_deg)
 }
 
 std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(const bsp::BspMap& map) const {
-    std::vector<EntityBox> boxes;
-    boxes.reserve(map.entities.size());
+    return BuildEntityBoxes(map, map.entities);
+}
 
-    for (const auto& ent : map.entities) {
+std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(
+    const bsp::BspMap& map,
+    std::span<const bsp::Entity> entities) const {
+    std::vector<EntityBox> boxes;
+    boxes.reserve(entities.size());
+
+    for (const auto& ent : entities) {
         if (ent.classname.empty() || ent.classname == "worldspawn") {
             continue;
         }
@@ -243,7 +248,6 @@ std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(const bsp::BspMap& ma
             box.world_mins = *ent.origin + def.mins;
             box.world_maxs = *ent.origin + def.maxs;
 
-            // Явный путь модели в свойствах сущности (не браш "*N") имеет приоритет над q2_entities.json
             if (const auto prop_model = ent.FindProperty("model");
                 prop_model && !prop_model->empty() && !prop_model->starts_with('*')) {
                 box.model_path = vfs::VirtualFileSystem::NormalizePath(*prop_model);

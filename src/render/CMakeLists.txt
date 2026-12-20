@@ -9,6 +9,8 @@ add_library(dequake_render STATIC
     WorldRenderer.cpp
     AabbRenderer.hpp
     AabbRenderer.cpp
+    LogicGraphRenderer.hpp
+    LogicGraphRenderer.cpp
     RayPicker.hpp
     RayPicker.cpp
     ModelAnimator.hpp

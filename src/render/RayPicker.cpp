@@ -4,11 +4,186 @@
 #include <cmath>
 #include <limits>
 
+#include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/matrix.hpp>
 #include <glm/vec4.hpp>
 
 namespace dequake::render {
+
+namespace {
+
+bool IntersectTriangleMT(
+    const Ray& ray,
+    const glm::vec3& v0,
+    const glm::vec3& v1,
+    const glm::vec3& v2,
+    bool cull_backfaces,
+    float max_dist,
+    float& out_t,
+    glm::vec3& out_normal) noexcept {
+    constexpr float kEps = 1e-6f;
+    const glm::vec3 e1 = v1 - v0;
+    const glm::vec3 e2 = v2 - v0;
+    const glm::vec3 pvec = glm::cross(ray.direction, e2);
+    const float det = glm::dot(e1, pvec);
+
+    // В правой системе с CCW-треугольниками передняя грань (навстречу лучу) даёт det > 0
+    if (cull_backfaces) {
+        if (det <= kEps) {
+            return false;
+        }
+    } else if (std::abs(det) <= kEps) {
+        return false;
+    }
+
+    const float inv_det = 1.0f / det;
+    const glm::vec3 tvec = ray.origin - v0;
+    const float u = glm::dot(tvec, pvec) * inv_det;
+    if (u < 0.0f || u > 1.0f) {
+        return false;
+    }
+
+    const glm::vec3 qvec = glm::cross(tvec, e1);
+    const float v = glm::dot(ray.direction, qvec) * inv_det;
+    if (v < 0.0f || (u + v) > 1.0f) {
+        return false;
+    }
+
+    const float t = glm::dot(e2, qvec) * inv_det;
+    if (t <= 1e-3f || t >= max_dist) {
+        return false;
+    }
+
+    glm::vec3 n = glm::cross(e1, e2);
+    const float nlen = glm::length(n);
+    if (nlen <= kEps) {
+        return false;
+    }
+    n /= nlen;
+    if (!cull_backfaces && glm::dot(n, ray.direction) > 0.0f) {
+        n = -n;
+    }
+
+    out_t = t;
+    out_normal = n;
+    return true;
+}
+
+} // namespace
+
+void WorldRaycastMesh::BuildFromGeometry(const bsp::WorldGeometry& geom) {
+    Clear();
+    if (geom.vertices.empty() || geom.indices.empty()) {
+        return;
+    }
+
+    positions_.reserve(geom.vertices.size());
+    for (const auto& v : geom.vertices) {
+        positions_.push_back(v.position);
+    }
+
+    indices_.reserve(geom.indices.size());
+    for (const auto& batch : geom.batches) {
+        if ((batch.surface_flags & bsp::SurfaceFlags::Sky) != 0 || batch.index_count < 3) {
+            continue;
+        }
+        const std::size_t begin = batch.index_offset;
+        const std::size_t end = std::min<std::size_t>(begin + batch.index_count, geom.indices.size());
+        for (std::size_t i = begin; i + 2 < end; i += 3) {
+            const std::uint32_t i0 = geom.indices[i + 0];
+            const std::uint32_t i1 = geom.indices[i + 1];
+            const std::uint32_t i2 = geom.indices[i + 2];
+            if (i0 < positions_.size() && i1 < positions_.size() && i2 < positions_.size()) {
+                indices_.push_back(i0);
+                indices_.push_back(i1);
+                indices_.push_back(i2);
+            }
+        }
+    }
+
+    // Разбиваем на чанки по 128 треугольников (384 индекса) для быстрого отсечения по AABB
+    constexpr std::uint32_t kChunkIndices = 384;
+    chunks_.reserve((indices_.size() + kChunkIndices - 1) / kChunkIndices);
+
+    for (std::uint32_t start = 0; start < static_cast<std::uint32_t>(indices_.size()); start += kChunkIndices) {
+        const std::uint32_t count = std::min<std::uint32_t>(
+            kChunkIndices,
+            static_cast<std::uint32_t>(indices_.size()) - start);
+        if (count < 3) {
+            break;
+        }
+
+        glm::vec3 bmin(std::numeric_limits<float>::max());
+        glm::vec3 bmax(std::numeric_limits<float>::lowest());
+        for (std::uint32_t i = start; i < start + count; ++i) {
+            const glm::vec3& p = positions_[indices_[i]];
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+        }
+
+        chunks_.push_back(Chunk{ bmin, bmax, start, count });
+    }
+}
+
+void WorldRaycastMesh::Clear() {
+    positions_.clear();
+    indices_.clear();
+    chunks_.clear();
+}
+
+std::optional<WorldRayHit> WorldRaycastMesh::Raycast(
+    const Ray& ray,
+    float max_distance,
+    bool cull_backfaces) const noexcept {
+    if (chunks_.empty() || max_distance <= 0.0f) {
+        return std::nullopt;
+    }
+
+    float best_t = max_distance;
+    glm::vec3 best_normal(0.0f, 0.0f, 1.0f);
+    bool hit_any = false;
+
+    for (const auto& chunk : chunks_) {
+        float t_near = 0.0f;
+        float t_far = 0.0f;
+        if (!RayPicker::IntersectAabb(ray, chunk.mins, chunk.maxs, t_near, t_far)) {
+            continue;
+        }
+        if (t_near >= best_t) {
+            continue;
+        }
+
+        const std::uint32_t end = chunk.first_index + chunk.index_count;
+        for (std::uint32_t i = chunk.first_index; i + 2 < end; i += 3) {
+            float t = 0.0f;
+            glm::vec3 n(0.0f);
+            if (IntersectTriangleMT(
+                    ray,
+                    positions_[indices_[i + 0]],
+                    positions_[indices_[i + 1]],
+                    positions_[indices_[i + 2]],
+                    cull_backfaces,
+                    best_t,
+                    t,
+                    n)) {
+                best_t = t;
+                best_normal = n;
+                hit_any = true;
+            }
+        }
+    }
+
+    if (!hit_any) {
+        return std::nullopt;
+    }
+
+    return WorldRayHit{
+        best_t,
+        ray.origin + ray.direction * best_t,
+        best_normal
+    };
+}
 
 Ray RayPicker::BuildRayFromScreen(
     float mouse_x, float mouse_y,
@@ -99,13 +274,10 @@ std::optional<PickHit> RayPicker::PickEntity(
         }
 
         if (t_near >= 0.0f) {
-            // Приоритет у ближайшей передней грани перед камерой
             if (!best_front || t_near < best_front->distance) {
                 best_front = PickHit{ box.entity_index, t_near };
             }
         } else if (!box.is_brush && t_far > 0.0f) {
-            // Если камера оказалась внутри точечной сущности, берём её только как фоллбэк
-            // (крупные браши-триггеры не перехватывают клики изнутри)
             if (!best_inside_fallback || t_far < best_inside_fallback->distance) {
                 best_inside_fallback = PickHit{ box.entity_index, t_far };
             }

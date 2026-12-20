@@ -1,8 +1,12 @@
 #include "MainWindow.hpp"
 #include "bsp/BspMeshBuilder.hpp"
 #include "bsp/BspParser.hpp"
+#include "bsp/EntityLogicGraph.hpp"
 #include "config/ResourceConfig.hpp"
 #include "textures/TextureLoader.hpp"
+
+#include <cmath>
+#include <string>
 
 #include <QActionGroup>
 #include <QFileDialog>
@@ -41,14 +45,33 @@ std::filesystem::path FindEntityDefsPath(const std::filesystem::path& config_hin
     return {};
 }
 
+std::string FormatQuakeOrigin(const glm::vec3& p) {
+    return std::to_string(std::lround(p.x)) + " " +
+           std::to_string(std::lround(p.y)) + " " +
+           std::to_string(std::lround(p.z));
+}
+
+std::string FormatQuakeYaw(float yaw_deg) {
+    long yaw = std::lround(yaw_deg) % 360L;
+    if (yaw < 0) {
+        yaw += 360L;
+    }
+    return std::to_string(yaw);
+}
+
+QString PathToQString(const std::filesystem::path& p) {
+    return QString::fromStdU16String(p.u16string());
+}
+
 } // namespace
 
 MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* parent)
     : QMainWindow(parent) {
     setWindowTitle("Dequake Studio");
-    resize(1540, 920);
+    resize(1560, 920);
     BuildUi();
     LoadEntityDefinitions(initial_config);
+    UpdatePatchActionsState();
 
     if (!initial_config.empty() && std::filesystem::exists(initial_config)) {
         LoadConfig(initial_config);
@@ -62,6 +85,14 @@ MainWindow::~MainWindow() {
     if (model_studio_) {
         model_studio_->SetVfs(nullptr);
     }
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!MaybeSaveDirtyPatch()) {
+        event->ignore();
+        return;
+    }
+    event->accept();
 }
 
 void MainWindow::BuildUi() {
@@ -114,7 +145,7 @@ void MainWindow::BuildUi() {
         }
     });
 
-    // --- Правый док: инспектор сущностей ---
+    // --- Правый док: инспектор, граф связей и редактор дельта-патча ---
     entity_inspector_dock_ = new EntityInspectorDock(this);
     addDockWidget(Qt::RightDockWidgetArea, entity_inspector_dock_);
 
@@ -125,20 +156,41 @@ void MainWindow::BuildUi() {
     connect(entity_inspector_dock_, &EntityInspectorDock::focusEntityRequested,
             viewport_, &ViewportWidget::FocusOnEntity);
 
+    connect(entity_inspector_dock_, &EntityInspectorDock::propertySetRequested,
+            this, &MainWindow::OnPropertySetRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::propertyRemoveRequested,
+            this, &MainWindow::OnPropertyRemoveRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::moveToCameraRequested,
+            this, &MainWindow::OnMoveToCameraRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::snapToFloorRequested,
+            this, &MainWindow::OnSnapToFloorRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::duplicateEntityRequested,
+            this, &MainWindow::OnDuplicateEntityRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::deleteEntityRequested,
+            this, &MainWindow::OnDeleteEntityRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::revertEntityRequested,
+            this, &MainWindow::OnRevertEntityRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::restoreDeletedEntityRequested,
+            this, &MainWindow::OnRestoreDeletedEntityRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::addEntityAtCameraRequested,
+            this, &MainWindow::OnAddEntityAtCameraRequested);
+
     connect(viewport_, &ViewportWidget::entityModelsUpdated, this,
             [this](const std::vector<config::EntityBox>& boxes,
                    const render::MapEntityLoadSummary& summary) {
                 entity_inspector_dock_->UpdateEntityBoxes(boxes);
                 if (current_map_) {
+                    const QString mode_tag = preview_original_ ? "[ORIGINAL]" : "[PATCHED]";
                     last_map_stats_text_ =
-                        QString("%1 | %2 tris | %3 batches | Entities: %4 (%5 models, %6 box-only, %7 missing)")
+                        QString("%1 %2 | %3 tris | Entities: %4 (%5 models, %6 missing) | Links: %7 (%8 broken)")
+                            .arg(mode_tag)
                             .arg(QString::fromStdString(current_map_path_))
                             .arg(current_map_tris_)
-                            .arg(current_map_batches_)
-                            .arg(current_map_->entities.size())
+                            .arg(current_applied_.active_entities.size())
                             .arg(summary.loaded_entities)
-                            .arg(summary.no_model_entities)
-                            .arg(summary.missing_entities);
+                            .arg(summary.missing_entities)
+                            .arg(current_links_count_)
+                            .arg(current_broken_links_count_);
                     if (workspace_tabs_->currentIndex() == TabMapViewer) {
                         map_stats_label_->setText(last_map_stats_text_);
                     }
@@ -171,9 +223,10 @@ void MainWindow::BuildUi() {
     wireframe_act->setCheckable(true);
     connect(wireframe_act, &QAction::toggled, viewport_, &ViewportWidget::SetWireframe);
 
-    auto* cull_act = viewport_toolbar_->addAction("Backface Cull");
+    auto* cull_act = viewport_toolbar_->addAction("Cull");
     cull_act->setCheckable(true);
     cull_act->setChecked(true);
+    cull_act->setToolTip("Backface Culling");
     connect(cull_act, &QAction::toggled, viewport_, &ViewportWidget::SetBackfaceCulling);
 
     auto* grid_act = viewport_toolbar_->addAction("UV Grid");
@@ -189,7 +242,6 @@ void MainWindow::BuildUi() {
     connect(show_entities_act, &QAction::toggled, viewport_, &ViewportWidget::SetEntitiesVisible);
     viewport_toolbar_->addAction(show_entities_act);
 
-    // Переключатель режима отображения сущностей: Models (по умолчанию) / AABB Only / Models + AABB
     entity_display_combo_ = new QComboBox(viewport_toolbar_);
     entity_display_combo_->addItem("Models", static_cast<int>(render::EntityDisplayMode::Models));
     entity_display_combo_->addItem("AABB Only", static_cast<int>(render::EntityDisplayMode::AabbOnly));
@@ -203,13 +255,24 @@ void MainWindow::BuildUi() {
         }
     });
 
+    logic_links_combo_ = new QComboBox(viewport_toolbar_);
+    logic_links_combo_->addItem("Links: Selected", static_cast<int>(LogicLinksSelected));
+    logic_links_combo_->addItem("Links: All",      static_cast<int>(LogicLinksAll));
+    logic_links_combo_->addItem("Links: Off",      static_cast<int>(LogicLinksOff));
+    logic_links_combo_->setToolTip("3D logic graph (target, deathtarget, pathtarget, team)");
+    viewport_toolbar_->addWidget(logic_links_combo_);
+    connect(logic_links_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (idx >= 0) {
+            SetLogicLinksModeUi(logic_links_combo_->itemData(idx).toInt());
+        }
+    });
+
     auto* show_dirs_act = new QAction("Arrows", this);
     show_dirs_act->setCheckable(true);
     show_dirs_act->setChecked(viewport_->EntitySettings().show_directions);
     connect(show_dirs_act, &QAction::toggled, viewport_, &ViewportWidget::SetShowEntityDirections);
     viewport_toolbar_->addAction(show_dirs_act);
 
-    // Выпадающее меню фильтров категорий сущностей
     auto* categories_menu = new QMenu("Entity Categories", this);
     const auto& initial_mask = viewport_->EntitySettings().visible_categories;
     for (std::size_t i = 0; i < config::kEntityCategoryCount; ++i) {
@@ -245,9 +308,22 @@ void MainWindow::BuildUi() {
     viewport_toolbar_->addWidget(cat_button);
 
     viewport_toolbar_->addSeparator();
+
+    before_after_combo_ = new QComboBox(viewport_toolbar_);
+    before_after_combo_->addItem("Patched", false);
+    before_after_combo_->addItem("Original", true);
+    before_after_combo_->setToolTip("Compare Patched map vs Original BSP (Ctrl+B)");
+    viewport_toolbar_->addWidget(before_after_combo_);
+    connect(before_after_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (idx >= 0) {
+            SetPreviewOriginalMode(before_after_combo_->itemData(idx).toBool());
+        }
+    });
+
+    viewport_toolbar_->addSeparator();
     viewport_toolbar_->addWidget(new QLabel(" Spawn: ", this));
     spawn_combo_ = new QComboBox(this);
-    spawn_combo_->setMinimumWidth(170);
+    spawn_combo_->setMinimumWidth(155);
     viewport_toolbar_->addWidget(spawn_combo_);
     connect(spawn_combo_, QOverload<int>::of(&QComboBox::activated),
             this, &MainWindow::JumpToSpawnIndex);
@@ -255,7 +331,7 @@ void MainWindow::BuildUi() {
     auto* reset_cam_act = viewport_toolbar_->addAction("Go");
     connect(reset_cam_act, &QAction::triggered, this, &MainWindow::ResetCameraToStart);
 
-    // --- Главное меню: File / View / Entities ---
+    // --- Главное меню: File / View / Entities / Patch ---
     auto* file_menu = menuBar()->addMenu("&File");
     auto* open_cfg_action = file_menu->addAction("Open resources.json...");
     connect(open_cfg_action, &QAction::triggered, this, [this]() {
@@ -277,9 +353,7 @@ void MainWindow::BuildUi() {
                 entity_defs_ = config::EntityDefRegistry::LoadFromFile(
                     std::filesystem::path(chosen.toStdU16String()));
                 if (current_map_) {
-                    const std::string map_prefix = vfs_.FindMountPrefix(current_map_path_);
-                    entity_inspector_dock_->SetEntities(current_map_->entities, entity_defs_);
-                    viewport_->SetEntityScene(&vfs_, map_prefix, entity_defs_.BuildEntityBoxes(*current_map_));
+                    RebuildActiveEntities(true);
                 }
             } catch (const std::exception& ex) {
                 QMessageBox::warning(this, "Entity Definitions Error", QString::fromUtf8(ex.what()));
@@ -350,12 +424,77 @@ void MainWindow::BuildUi() {
     }
 
     entities_menu_->addSeparator();
+    auto* logic_menu = entities_menu_->addMenu("Logic Graph (3D Links)");
+    auto* logic_group = new QActionGroup(this);
+    logic_group->setExclusive(true);
+    const std::array<std::pair<const char*, int>, 3> logic_defs = {{
+        { "Selected Entity Links", LogicLinksSelected },
+        { "All Map Links",         LogicLinksAll },
+        { "Hide Logic Links",      LogicLinksOff }
+    }};
+    for (std::size_t i = 0; i < logic_defs.size(); ++i) {
+        auto* act = logic_menu->addAction(logic_defs[i].first);
+        act->setCheckable(true);
+        act->setChecked(i == 0);
+        logic_group->addAction(act);
+        logic_mode_actions_[i] = act;
+        const int mode = logic_defs[i].second;
+        connect(act, &QAction::triggered, this, [this, mode]() {
+            SetLogicLinksModeUi(mode);
+        });
+    }
+
+    logic_menu->addSeparator();
+    auto* xray_act = logic_menu->addAction("X-Ray Through Walls");
+    xray_act->setCheckable(true);
+    xray_act->setChecked(viewport_->LogicGraphSettings().xray_through_walls);
+    connect(xray_act, &QAction::toggled, viewport_, &ViewportWidget::SetLogicGraphXRay);
+
+    auto* team_act = logic_menu->addAction("Show Team Links");
+    team_act->setCheckable(true);
+    team_act->setChecked(viewport_->LogicGraphSettings().show_team_links);
+    connect(team_act, &QAction::toggled, viewport_, &ViewportWidget::SetLogicGraphShowTeam);
+
+    auto* broken_act = logic_menu->addAction("Show Broken Link Markers");
+    broken_act->setCheckable(true);
+    broken_act->setChecked(viewport_->LogicGraphSettings().show_broken_links);
+    connect(broken_act, &QAction::toggled, viewport_, &ViewportWidget::SetLogicGraphShowBroken);
+
+    entities_menu_->addSeparator();
     for (QAction* act : category_actions_) {
         entities_menu_->addAction(act);
     }
 
+    // Меню Patch
+    patch_menu_ = menuBar()->addMenu("&Patch");
+
+    save_patch_action_ = patch_menu_->addAction("&Save Override Patch");
+    save_patch_action_->setShortcut(QKeySequence::Save);
+    connect(save_patch_action_, &QAction::triggered, this, &MainWindow::SaveCurrentPatch);
+
+    save_patch_as_action_ = patch_menu_->addAction("Save Override Patch &As...");
+    connect(save_patch_as_action_, &QAction::triggered, this, &MainWindow::SaveCurrentPatchAs);
+
+    load_patch_action_ = patch_menu_->addAction("&Load Override Patch...");
+    connect(load_patch_action_, &QAction::triggered, this, &MainWindow::LoadPatchFromDialog);
+
+    export_ent_action_ = patch_menu_->addAction("&Export Active Entities (.ent)...");
+    connect(export_ent_action_, &QAction::triggered, this, &MainWindow::ExportCurrentEntFile);
+
+    patch_menu_->addSeparator();
+
+    toggle_original_action_ = patch_menu_->addAction("View &Original BSP (Before / After)");
+    toggle_original_action_->setCheckable(true);
+    toggle_original_action_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_B));
+    connect(toggle_original_action_, &QAction::toggled, this, &MainWindow::SetPreviewOriginalMode);
+
+    patch_menu_->addSeparator();
+
+    clear_patch_action_ = patch_menu_->addAction("&Clear All Patch Changes...");
+    connect(clear_patch_action_, &QAction::triggered, this, &MainWindow::ClearCurrentPatch);
+
     // --- Статус-бар ---
-    last_map_stats_text_ = "No map loaded | LMB: pick entity | RMB+WASD/QE: fly | F: focus";
+    last_map_stats_text_ = "No map loaded | LMB: pick entity | RMB+WASD/QE(C): fly | F: focus";
     last_studio_status_text_ = "Model Studio | Select any model on the left (Auto-Assemble is ON)";
 
     map_stats_label_ = new QLabel(last_map_stats_text_, this);
@@ -407,6 +546,60 @@ void MainWindow::SetEntityDisplayModeUi(render::EntityDisplayMode mode) {
     }
 }
 
+void MainWindow::SetLogicLinksModeUi(int ui_mode) {
+    if (ui_mode == LogicLinksOff) {
+        viewport_->SetLogicGraphEnabled(false);
+    } else if (ui_mode == LogicLinksAll) {
+        viewport_->SetLogicGraphEnabled(true);
+        viewport_->SetLogicGraphMode(render::LogicGraphMode::AllLinks);
+    } else {
+        viewport_->SetLogicGraphEnabled(true);
+        viewport_->SetLogicGraphMode(render::LogicGraphMode::SelectedOnly);
+    }
+
+    if (logic_links_combo_) {
+        QSignalBlocker blocker(logic_links_combo_);
+        const int idx = logic_links_combo_->findData(ui_mode);
+        if (idx >= 0) {
+            logic_links_combo_->setCurrentIndex(idx);
+        }
+    }
+    if (ui_mode >= 0 && static_cast<std::size_t>(ui_mode) < logic_mode_actions_.size()) {
+        if (QAction* act = logic_mode_actions_[static_cast<std::size_t>(ui_mode)]) {
+            QSignalBlocker blocker(act);
+            act->setChecked(true);
+        }
+    }
+}
+
+void MainWindow::SetPreviewOriginalMode(bool original) {
+    if (preview_original_ == original) {
+        return;
+    }
+    preview_original_ = original;
+
+    if (before_after_combo_) {
+        QSignalBlocker blocker(before_after_combo_);
+        const int idx = before_after_combo_->findData(preview_original_);
+        if (idx >= 0) {
+            before_after_combo_->setCurrentIndex(idx);
+        }
+    }
+    if (toggle_original_action_) {
+        QSignalBlocker blocker(toggle_original_action_);
+        toggle_original_action_->setChecked(preview_original_);
+    }
+
+    if (current_map_) {
+        RebuildActiveEntities(true);
+        statusBar()->showMessage(
+            preview_original_
+                ? "Viewing ORIGINAL BSP entities (read-only)"
+                : "Viewing PATCHED entities (editable)",
+            3500);
+    }
+}
+
 void MainWindow::OnWorkspaceTabChanged(int new_index) {
     if (last_tab_index_ == TabMapViewer && new_index != TabMapViewer) {
         saved_maps_dock_visible_ = maps_dock_->isVisible();
@@ -427,6 +620,7 @@ void MainWindow::OnWorkspaceTabChanged(int new_index) {
     entity_inspector_dock_->toggleViewAction()->setEnabled(in_map_mode);
     viewport_toolbar_->toggleViewAction()->setEnabled(in_map_mode);
     entities_menu_->setEnabled(in_map_mode);
+    patch_menu_->setEnabled(in_map_mode);
 
     if (in_map_mode) {
         map_stats_label_->setText(last_map_stats_text_);
@@ -456,6 +650,10 @@ void MainWindow::LoadEntityDefinitions(const std::filesystem::path& config_hint)
 }
 
 void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
+    if (!MaybeSaveDirtyPatch()) {
+        return;
+    }
+
     try {
         const auto cfg = config::ResourceConfig::LoadFromFile(config_path);
         workspace_output_dir_ = cfg.workspace_output_dir;
@@ -464,6 +662,13 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         const auto report = new_vfs.MountFromConfig(cfg);
 
         viewport_->ClearEntityScene();
+        entity_inspector_dock_->Clear();
+        current_map_.reset();
+        current_patch_.ClearChanges();
+        current_patch_path_.clear();
+        patch_dirty_ = false;
+        UpdatePatchActionsState();
+
         model_studio_->SetVfs(nullptr);
         vfs_ = std::move(new_vfs);
         model_studio_->SetVfs(&vfs_, workspace_output_dir_);
@@ -504,7 +709,183 @@ void MainWindow::PopulateMapList(const QString& filter) {
     }
 }
 
+std::filesystem::path MainWindow::DefaultPatchPathForMap(std::string_view virtual_path) const {
+    const std::string stem = patches::MapOverridePatch::ExtractMapStem(virtual_path);
+    const std::string filename = (stem.empty() ? std::string("map") : stem) + ".override.json";
+    if (!workspace_output_dir_.empty()) {
+        return workspace_output_dir_ / "maps" / filename;
+    }
+    return std::filesystem::current_path() / "overrides" / filename;
+}
+
+bool MainWindow::MaybeSaveDirtyPatch() {
+    if (!patch_dirty_ || !current_map_) {
+        return true;
+    }
+
+    const auto reply = QMessageBox::question(
+        this,
+        "Unsaved Override Patch",
+        QString("Save override patch changes for '%1' before continuing?")
+            .arg(QString::fromStdString(current_patch_.map_name)),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Save);
+
+    if (reply == QMessageBox::Cancel) {
+        return false;
+    }
+    if (reply == QMessageBox::Save) {
+        const auto target = current_patch_path_.empty()
+        ? DefaultPatchPathForMap(current_map_path_)
+        : current_patch_path_;
+        return SavePatchToPath(target);
+    }
+    return true;
+}
+
+bool MainWindow::SavePatchToPath(const std::filesystem::path& path) {
+    if (!current_map_ || path.empty()) {
+        return false;
+    }
+    try {
+        current_patch_.SaveToFile(path);
+        current_patch_path_ = path;
+        patch_dirty_ = false;
+        UpdateWindowTitle();
+        UpdatePatchActionsState();
+        statusBar()->showMessage("Saved override patch: " + PathToQString(path), 5000);
+        return true;
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "Save Patch Failed", QString::fromUtf8(ex.what()));
+        return false;
+    }
+}
+
+void MainWindow::SaveCurrentPatch() {
+    if (!current_map_) {
+        return;
+    }
+    const auto target = current_patch_path_.empty()
+                            ? DefaultPatchPathForMap(current_map_path_)
+                            : current_patch_path_;
+    SavePatchToPath(target);
+}
+
+void MainWindow::SaveCurrentPatchAs() {
+    if (!current_map_) {
+        return;
+    }
+    const auto suggested = current_patch_path_.empty()
+                               ? DefaultPatchPathForMap(current_map_path_)
+                               : current_patch_path_;
+    if (suggested.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(suggested.parent_path(), ec);
+    }
+
+    const QString chosen = QFileDialog::getSaveFileName(
+        this, "Save Override Patch", PathToQString(suggested), "Override Patch (*.override.json *.json)");
+    if (!chosen.isEmpty()) {
+        SavePatchToPath(std::filesystem::path(chosen.toStdU16String()));
+    }
+}
+
+void MainWindow::LoadPatchFromDialog() {
+    if (!current_map_ || !MaybeSaveDirtyPatch()) {
+        return;
+    }
+
+    const auto start_dir = DefaultPatchPathForMap(current_map_path_).parent_path();
+    const QString chosen = QFileDialog::getOpenFileName(
+        this, "Load Override Patch",
+        std::filesystem::exists(start_dir) ? PathToQString(start_dir) : QString{},
+        "Override Patch (*.override.json *.json);;All Files (*.*)");
+    if (chosen.isEmpty()) {
+        return;
+    }
+
+    try {
+        const std::filesystem::path p(chosen.toStdU16String());
+        auto loaded = patches::MapOverridePatch::LoadFromFile(p);
+        if (loaded.map_name.empty()) {
+            loaded.map_name = patches::MapOverridePatch::ExtractMapStem(current_map_path_);
+        }
+        if (loaded.source_virtual_path.empty()) {
+            loaded.source_virtual_path = current_map_path_;
+        }
+
+        current_patch_ = std::move(loaded);
+        current_patch_path_ = p;
+        patch_dirty_ = false;
+        preview_original_ = false;
+        {
+            QSignalBlocker b1(before_after_combo_);
+            before_after_combo_->setCurrentIndex(0);
+            QSignalBlocker b2(toggle_original_action_);
+            toggle_original_action_->setChecked(false);
+        }
+
+        RebuildActiveEntities(false);
+        statusBar()->showMessage("Loaded override patch: " + chosen, 5000);
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "Load Patch Failed", QString::fromUtf8(ex.what()));
+    }
+}
+
+void MainWindow::ExportCurrentEntFile() {
+    if (!current_map_) {
+        return;
+    }
+    const std::string stem = patches::MapOverridePatch::ExtractMapStem(current_map_path_);
+    const auto dir = DefaultPatchPathForMap(current_map_path_).parent_path();
+    const auto suggested = dir / ((stem.empty() ? std::string("map") : stem) + ".ent");
+    if (suggested.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(suggested.parent_path(), ec);
+    }
+
+    const QString chosen = QFileDialog::getSaveFileName(
+        this, "Export Quake II Entity Lump (.ent)", PathToQString(suggested), "Entity File (*.ent);;All Files (*.*)");
+    if (chosen.isEmpty()) {
+        return;
+    }
+
+    try {
+        const auto patched = current_patch_.ApplyTo(*current_map_);
+        patches::MapOverridePatch::SaveEntFile(
+            std::filesystem::path(chosen.toStdU16String()), patched.active_entities);
+        statusBar()->showMessage("Exported .ent file: " + chosen, 5000);
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "Export .ent Failed", QString::fromUtf8(ex.what()));
+    }
+}
+
+void MainWindow::ClearCurrentPatch() {
+    if (!current_map_ || !current_patch_.HasChanges()) {
+        return;
+    }
+
+    const auto reply = QMessageBox::question(
+        this,
+        "Clear Patch Changes",
+        "Discard all modified, added and deleted entity overrides for this map?",
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (reply != QMessageBox::Yes) {
+        return;
+    }
+
+    current_patch_.ClearChanges();
+    patch_dirty_ = true;
+    RebuildActiveEntities(false);
+    statusBar()->showMessage("Cleared all patch overrides (press Ctrl+S to save empty patch)", 4000);
+}
+
 void MainWindow::OpenMap(const std::string& virtual_path) {
+    if (!MaybeSaveDirtyPatch()) {
+        return;
+    }
+
     try {
         const auto bytes = vfs_.ReadBytes(virtual_path);
         if (!bytes) {
@@ -525,38 +906,331 @@ void MainWindow::OpenMap(const std::string& virtual_path) {
                 return tex_loader->ResolveBaseSize(tex_name);
             });
 
-        auto entity_boxes = entity_defs_.BuildEntityBoxes(parsed);
-
         current_map_path_ = virtual_path;
         current_bounds_min_ = geom.bounds_min;
         current_bounds_max_ = geom.bounds_max;
         current_map_tris_ = geom.indices.size() / 3;
         current_map_batches_ = geom.batches.size();
-
         current_map_ = std::move(parsed);
-        entity_inspector_dock_->SetEntities(current_map_->entities, entity_defs_);
 
-        // Сначала передаём геометрию и общий TextureLoader, затем грузим 3D-модели сущностей
+        current_patch_ = patches::MapOverridePatch{};
+        current_patch_.map_name = patches::MapOverridePatch::ExtractMapStem(virtual_path);
+        current_patch_.source_virtual_path = virtual_path;
+        current_patch_path_ = DefaultPatchPathForMap(virtual_path);
+        patch_dirty_ = false;
+        preview_original_ = false;
+        {
+            QSignalBlocker b1(before_after_combo_);
+            before_after_combo_->setCurrentIndex(0);
+            QSignalBlocker b2(toggle_original_action_);
+            toggle_original_action_->setChecked(false);
+        }
+
+        bool auto_loaded_patch = false;
+        if (std::filesystem::exists(current_patch_path_)) {
+            try {
+                auto loaded = patches::MapOverridePatch::LoadFromFile(current_patch_path_);
+                if (loaded.map_name.empty()) {
+                    loaded.map_name = current_patch_.map_name;
+                }
+                if (loaded.source_virtual_path.empty()) {
+                    loaded.source_virtual_path = virtual_path;
+                }
+                current_patch_ = std::move(loaded);
+                auto_loaded_patch = true;
+            } catch (const std::exception& ex) {
+                statusBar()->showMessage(
+                    QString("Failed to auto-load override patch: %1").arg(QString::fromUtf8(ex.what())), 5000);
+            }
+        }
+
         viewport_->SetWorldGeometry(std::move(geom), tex_loader, prefer_hd_textures_);
-        viewport_->SetEntityScene(&vfs_, map_prefix, std::move(entity_boxes));
-
-        RebuildSpawnPoints();
+        RebuildActiveEntities(false);
         ResetCameraToStart();
 
-        setWindowTitle(QString("Dequake Studio — %1").arg(QString::fromStdString(virtual_path)));
-        last_map_stats_text_ =
-            QString("%1 | %2 tris | %3 batches | Entities: %4 | LMB: pick | F: focus")
-                .arg(QString::fromStdString(virtual_path))
-                .arg(current_map_tris_)
-                .arg(current_map_batches_)
-                .arg(current_map_->entities.size());
-
-        if (workspace_tabs_->currentIndex() == TabMapViewer) {
-            map_stats_label_->setText(last_map_stats_text_);
+        if (auto_loaded_patch) {
+            statusBar()->showMessage(
+                "Auto-loaded override patch: " + PathToQString(current_patch_path_), 5000);
         }
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, "BSP Load Failed", QString::fromUtf8(ex.what()));
     }
+}
+
+void MainWindow::RebuildActiveEntities(bool preserve_selection, int force_select_entity) {
+    if (!current_map_) {
+        return;
+    }
+
+    if (preview_original_) {
+        patches::AppliedEntitySet orig;
+        orig.active_entities = current_map_->entities;
+        for (const auto& e : orig.active_entities) {
+            orig.status_by_index[e.index] = patches::EntityPatchStatus::Unchanged;
+        }
+        current_applied_ = std::move(orig);
+    } else {
+        current_applied_ = current_patch_.ApplyTo(*current_map_);
+    }
+
+    auto graph = bsp::EntityLogicGraph::Build(*current_map_, current_applied_.active_entities);
+    current_links_count_ = graph.links.size();
+    current_broken_links_count_ = graph.broken_links.size();
+
+    auto boxes = entity_defs_.BuildEntityBoxes(*current_map_, current_applied_.active_entities);
+    const std::string map_prefix = vfs_.FindMountPrefix(current_map_path_);
+
+    const bool keep_sel = preserve_selection || (force_select_entity >= 0);
+    entity_inspector_dock_->SetSceneState(
+        current_applied_, graph, entity_defs_, preview_original_, keep_sel);
+    viewport_->SetLogicGraph(std::move(graph));
+    viewport_->SetEntityScene(
+        &vfs_, map_prefix, std::move(boxes), current_applied_.status_by_index, keep_sel);
+
+    if (force_select_entity >= 0) {
+        viewport_->SetSelectedEntity(force_select_entity);
+        entity_inspector_dock_->SelectEntity(force_select_entity);
+    }
+
+    RebuildSpawnPoints();
+    UpdateWindowTitle();
+    UpdatePatchActionsState();
+}
+
+void MainWindow::UpdateWindowTitle() {
+    if (!current_map_) {
+        setWindowTitle("Dequake Studio");
+        return;
+    }
+    QString title = QString("Dequake Studio — %1").arg(QString::fromStdString(current_map_path_));
+    if (preview_original_) {
+        title += " [ORIGINAL]";
+    } else if (current_patch_.HasChanges()) {
+        title += QString(" [Patch: +%1 ~%2 -%3]")
+        .arg(current_patch_.AddedCount())
+            .arg(current_patch_.ModifiedCount())
+            .arg(current_patch_.DeletedCount());
+    }
+    if (patch_dirty_) {
+        title += " *";
+    }
+    setWindowTitle(title);
+}
+
+void MainWindow::UpdatePatchActionsState() {
+    const bool has_map = current_map_.has_value();
+    save_patch_action_->setEnabled(has_map);
+    save_patch_as_action_->setEnabled(has_map);
+    load_patch_action_->setEnabled(has_map);
+    export_ent_action_->setEnabled(has_map);
+    toggle_original_action_->setEnabled(has_map);
+    clear_patch_action_->setEnabled(has_map && current_patch_.HasChanges());
+}
+
+const bsp::Entity* MainWindow::FindBaseEntity(int entity_index) const noexcept {
+    if (!current_map_ || entity_index < 0 || patches::MapOverridePatch::IsAddedEntityIndex(entity_index)) {
+        return nullptr;
+    }
+    for (const auto& e : current_map_->entities) {
+        if (e.index == entity_index) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const bsp::Entity* MainWindow::FindActiveEntity(int entity_index) const noexcept {
+    if (entity_index < 0) {
+        return nullptr;
+    }
+    for (const auto& e : current_applied_.active_entities) {
+        if (e.index == entity_index) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+glm::vec3 MainWindow::ComputePlacementOriginForClass(
+    std::string_view classname,
+    bool& out_snapped_to_floor) const {
+    const auto def = entity_defs_.Resolve(classname, false);
+    return viewport_->ComputePlacementOrigin(def.mins, def.maxs, out_snapped_to_floor);
+}
+
+void MainWindow::OnPropertySetRequested(int entity_index, const QString& key, const QString& value) {
+    if (!current_map_ || preview_original_) {
+        return;
+    }
+    current_patch_.SetProperty(
+        entity_index, FindBaseEntity(entity_index), key.toStdString(), value.toStdString());
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+}
+
+void MainWindow::OnPropertyRemoveRequested(int entity_index, const QString& key) {
+    if (!current_map_ || preview_original_) {
+        return;
+    }
+    current_patch_.RemoveProperty(entity_index, FindBaseEntity(entity_index), key.toStdString());
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+}
+
+void MainWindow::OnMoveToCameraRequested(int entity_index) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+    const bsp::Entity* active = FindActiveEntity(entity_index);
+    const bsp::Entity* base = FindBaseEntity(entity_index);
+    const std::string cls = active ? active->classname : std::string{};
+
+    bool snapped = false;
+    const glm::vec3 pos = ComputePlacementOriginForClass(cls, snapped);
+    const std::string origin_str = FormatQuakeOrigin(pos);
+    const std::string yaw_str = FormatQuakeYaw(viewport_->CameraYawDeg());
+
+    current_patch_.SetProperty(entity_index, base, "origin", origin_str);
+    current_patch_.SetProperty(entity_index, base, "angle", yaw_str);
+    current_patch_.RemoveProperty(entity_index, base, "angles");
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+
+    statusBar()->showMessage(
+        QString(snapped ? "Moved entity onto floor (%1), yaw %2°"
+                        : "Moved entity in front of camera (%1, no floor hit), yaw %2°")
+            .arg(QString::fromStdString(origin_str))
+            .arg(QString::fromStdString(yaw_str)),
+        3500);
+}
+
+void MainWindow::OnSnapToFloorRequested(int entity_index) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+    const bsp::Entity* active = FindActiveEntity(entity_index);
+    if (!active || !active->origin) {
+        return;
+    }
+    if (active->brush_model_index.has_value() && *active->brush_model_index > 0) {
+        return;
+    }
+
+    const std::string cls = active->classname;
+    const auto def = entity_defs_.Resolve(cls, false);
+    const auto snapped = viewport_->SnapPositionToFloor(*active->origin, def.mins.z, def.maxs.z);
+    if (!snapped) {
+        statusBar()->showMessage("No BSP floor found directly below this entity", 3500);
+        return;
+    }
+
+    const bsp::Entity* base = FindBaseEntity(entity_index);
+    const std::string origin_str = FormatQuakeOrigin(*snapped);
+    current_patch_.SetProperty(entity_index, base, "origin", origin_str);
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+
+    statusBar()->showMessage(
+        QString("Snapped %1 to floor (%2)")
+            .arg(QString::fromStdString(cls))
+            .arg(QString::fromStdString(origin_str)),
+        3500);
+}
+
+void MainWindow::OnDuplicateEntityRequested(int entity_index) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+    const bsp::Entity* src = FindActiveEntity(entity_index);
+    if (!src) {
+        return;
+    }
+
+    const std::string cls = src->classname;
+    bool snapped = false;
+    const glm::vec3 pos = ComputePlacementOriginForClass(cls, snapped);
+    const std::string origin_str = FormatQuakeOrigin(pos);
+
+    auto props = src->properties;
+    bool has_origin = false;
+    for (auto& [k, v] : props) {
+        if (k == "origin") {
+            v = origin_str;
+            has_origin = true;
+        }
+    }
+    if (!has_origin) {
+        props.emplace_back("origin", origin_str);
+    }
+
+    const int new_idx = current_patch_.AddEntity(std::move(props));
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, new_idx);
+
+    statusBar()->showMessage(
+        QString(snapped ? "Duplicated %1 onto floor (%2)"
+                        : "Duplicated %1 in air (%2, no floor hit)")
+            .arg(QString::fromStdString(cls))
+            .arg(QString::fromStdString(origin_str)),
+        3500);
+}
+
+void MainWindow::OnDeleteEntityRequested(int entity_index) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+    std::string cls;
+    if (const auto* active = FindActiveEntity(entity_index)) {
+        cls = active->classname;
+    }
+    current_patch_.DeleteEntity(entity_index, cls);
+    patch_dirty_ = true;
+    RebuildActiveEntities(false);
+}
+
+void MainWindow::OnRevertEntityRequested(int entity_index) {
+    if (!current_map_ || preview_original_ || entity_index < 0) {
+        return;
+    }
+    const bool was_added = patches::MapOverridePatch::IsAddedEntityIndex(entity_index);
+    current_patch_.RevertEntity(entity_index);
+    patch_dirty_ = true;
+    RebuildActiveEntities(!was_added, was_added ? -1 : entity_index);
+}
+
+void MainWindow::OnRestoreDeletedEntityRequested(int entity_index) {
+    if (!current_map_ || preview_original_ || entity_index < 0) {
+        return;
+    }
+    current_patch_.RestoreDeletedEntity(entity_index);
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+}
+
+void MainWindow::OnAddEntityAtCameraRequested(const QString& classname) {
+    if (!current_map_ || preview_original_) {
+        return;
+    }
+    const std::string cls = classname.toStdString();
+    bool snapped = false;
+    const glm::vec3 pos = ComputePlacementOriginForClass(cls, snapped);
+    const std::string origin_str = FormatQuakeOrigin(pos);
+
+    std::vector<std::pair<std::string, std::string>> props = {
+        { "classname", cls },
+        { "origin",    origin_str },
+        { "angle",     FormatQuakeYaw(viewport_->CameraYawDeg()) }
+    };
+    const int new_idx = current_patch_.AddEntity(std::move(props));
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, new_idx);
+
+    statusBar()->showMessage(
+        QString(snapped ? "Added %1 onto floor (%2)"
+                        : "Added %1 in front of camera (%2, no floor hit)")
+            .arg(classname)
+            .arg(QString::fromStdString(origin_str)),
+        3500);
 }
 
 void MainWindow::RebuildSpawnPoints() {
@@ -575,13 +1249,18 @@ void MainWindow::RebuildSpawnPoints() {
         };
     };
 
-    for (const auto& ent : current_map_->entities) {
+    const auto& ents = current_applied_.active_entities;
+
+    for (const auto& ent : ents) {
         if (ent.classname == "info_player_start" && ent.origin && !ent.FindProperty("targetname")) {
-            spawn_points_.push_back(make_spawn(QString("Start (initial) #%1").arg(ent.index), ent));
+            const QString id = patches::MapOverridePatch::IsAddedEntityIndex(ent.index)
+            ? QString("+%1").arg(ent.index - patches::kAddedEntityIndexBase)
+            : QString("#%1").arg(ent.index);
+            spawn_points_.push_back(make_spawn(QString("Start (initial) %1").arg(id), ent));
         }
     }
 
-    for (const auto& ent : current_map_->entities) {
+    for (const auto& ent : ents) {
         if (ent.classname == "info_player_start" && ent.origin) {
             if (const auto tn = ent.FindProperty("targetname")) {
                 spawn_points_.push_back(make_spawn(
@@ -594,7 +1273,7 @@ void MainWindow::RebuildSpawnPoints() {
     }
 
     int dm_num = 1;
-    for (const auto& ent : current_map_->entities) {
+    for (const auto& ent : ents) {
         if ((ent.classname == "info_player_coop" || ent.classname == "info_player_deathmatch") && ent.origin) {
             spawn_points_.push_back(make_spawn(
                 QString("%1 #%2").arg(QString::fromStdString(ent.classname)).arg(dm_num++), ent));

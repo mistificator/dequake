@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -83,6 +84,9 @@ public:
 
     // Строит список AABB и привязок моделей для всех отображаемых сущностей карты
     std::vector<EntityBox> BuildEntityBoxes(const bsp::BspMap& map) const;
+    std::vector<EntityBox> BuildEntityBoxes(
+        const bsp::BspMap& map,
+        std::span<const bsp::Entity> entities) const;
 
 private:
     static EntityCategory GuessCategory(std::string_view classname, bool is_brush_entity) noexcept;

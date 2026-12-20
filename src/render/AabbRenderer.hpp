@@ -1,11 +1,13 @@
 #pragma once
 
 #include "config/EntityDefRegistry.hpp"
+#include "patches/MapOverridePatch.hpp"
 
 #include <array>
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <QOpenGLFunctions_4_5_Core>
@@ -55,6 +57,7 @@ public:
     void Destroy();
 
     void SetBoxes(std::vector<config::EntityBox> boxes);
+    void SetPatchStatuses(std::unordered_map<int, patches::EntityPatchStatus> statuses);
     const std::vector<config::EntityBox>& Boxes() const noexcept { return boxes_; }
 
     void Render(const glm::mat4& view_proj,
@@ -78,6 +81,7 @@ private:
     void RebuildGpuBuffers(const EntityCategoryMask& visible_categories,
                            EntityDisplayMode display_mode,
                            int selected_entity_index);
+    patches::EntityPatchStatus PatchStatusOf(int entity_index) const noexcept;
 
     bool initialized_ = false;
     std::unique_ptr<QOpenGLShaderProgram> box_shader_;
@@ -94,6 +98,7 @@ private:
     GLuint line_vbo_ = 0;
 
     std::vector<config::EntityBox> boxes_;
+    std::unordered_map<int, patches::EntityPatchStatus> patch_statuses_;
     std::size_t instance_count_ = 0;
     std::size_t mark_vertex_count_ = 0;
     std::size_t arrow_vertex_offset_ = 0;

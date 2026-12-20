@@ -5,15 +5,19 @@
 #include "config/EntityDefRegistry.hpp"
 #include "panels/EntityInspectorDock.hpp"
 #include "panels/ModelStudioWidget.hpp"
+#include "patches/MapOverridePatch.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
 #include <array>
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <QAction>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QDockWidget>
 #include <QLabel>
@@ -33,10 +37,19 @@ public:
     explicit MainWindow(const std::filesystem::path& initial_config = {}, QWidget* parent = nullptr);
     ~MainWindow() override;
 
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
 private:
     enum WorkspaceTab : int {
         TabMapViewer = 0,
         TabModelStudio = 1
+    };
+
+    enum LogicLinkUiMode : int {
+        LogicLinksSelected = 0,
+        LogicLinksAll = 1,
+        LogicLinksOff = 2
     };
 
     struct SpawnPoint {
@@ -50,12 +63,44 @@ private:
     void LoadConfig(const std::filesystem::path& config_path);
     void PopulateMapList(const QString& filter = {});
     void OpenMap(const std::string& virtual_path);
+
+    // Дельта-патчи и пересборка активных сущностей / графа логики
+    std::filesystem::path DefaultPatchPathForMap(std::string_view virtual_path) const;
+    bool MaybeSaveDirtyPatch();
+    bool SavePatchToPath(const std::filesystem::path& path);
+    void SaveCurrentPatch();
+    void SaveCurrentPatchAs();
+    void LoadPatchFromDialog();
+    void ExportCurrentEntFile();
+    void ClearCurrentPatch();
+    void SetPreviewOriginalMode(bool original);
+
+    void RebuildActiveEntities(bool preserve_selection, int force_select_entity = -1);
+    void UpdateWindowTitle();
+    void UpdatePatchActionsState();
+
+    // Обработчики правок из EntityInspectorDock
+    const bsp::Entity* FindBaseEntity(int entity_index) const noexcept;
+    const bsp::Entity* FindActiveEntity(int entity_index) const noexcept;
+    glm::vec3 ComputePlacementOriginForClass(std::string_view classname,
+                                             bool& out_snapped_to_floor) const;
+    void OnPropertySetRequested(int entity_index, const QString& key, const QString& value);
+    void OnPropertyRemoveRequested(int entity_index, const QString& key);
+    void OnMoveToCameraRequested(int entity_index);
+    void OnSnapToFloorRequested(int entity_index);
+    void OnDuplicateEntityRequested(int entity_index);
+    void OnDeleteEntityRequested(int entity_index);
+    void OnRevertEntityRequested(int entity_index);
+    void OnRestoreDeletedEntityRequested(int entity_index);
+    void OnAddEntityAtCameraRequested(const QString& classname);
+
     void RebuildSpawnPoints();
     void JumpToSpawnIndex(int index);
     void ResetCameraToStart();
     void ResetPanelsLayout();
     void ApplyCategoryPreset(const render::EntityCategoryMask& mask);
     void SetEntityDisplayModeUi(render::EntityDisplayMode mode);
+    void SetLogicLinksModeUi(int ui_mode);
     void OnWorkspaceTabChanged(int new_index);
 
     vfs::VirtualFileSystem vfs_;
@@ -68,8 +113,16 @@ private:
     std::string current_map_path_;
     std::size_t current_map_tris_ = 0;
     std::size_t current_map_batches_ = 0;
+    std::size_t current_links_count_ = 0;
+    std::size_t current_broken_links_count_ = 0;
     std::vector<SpawnPoint> spawn_points_;
     bool prefer_hd_textures_ = true;
+
+    patches::MapOverridePatch current_patch_;
+    patches::AppliedEntitySet current_applied_;
+    std::filesystem::path current_patch_path_;
+    bool patch_dirty_ = false;
+    bool preview_original_ = false;
 
     int last_tab_index_ = TabMapViewer;
     bool saved_maps_dock_visible_ = true;
@@ -87,11 +140,22 @@ private:
     QDockWidget* maps_dock_ = nullptr;
     EntityInspectorDock* entity_inspector_dock_ = nullptr;
     QMenu* entities_menu_ = nullptr;
+    QMenu* patch_menu_ = nullptr;
 
     QLineEdit* map_filter_edit_ = nullptr;
     QListWidget* map_list_ = nullptr;
     QComboBox* entity_display_combo_ = nullptr;
     std::array<QAction*, 3> display_mode_actions_{};
+    QComboBox* logic_links_combo_ = nullptr;
+    std::array<QAction*, 3> logic_mode_actions_{};
+    QComboBox* before_after_combo_ = nullptr;
+    QAction* toggle_original_action_ = nullptr;
+    QAction* save_patch_action_ = nullptr;
+    QAction* save_patch_as_action_ = nullptr;
+    QAction* load_patch_action_ = nullptr;
+    QAction* export_ent_action_ = nullptr;
+    QAction* clear_patch_action_ = nullptr;
+
     QComboBox* spawn_combo_ = nullptr;
     QLabel* map_stats_label_ = nullptr;
     QLabel* camera_status_label_ = nullptr;

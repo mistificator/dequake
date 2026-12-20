@@ -20,6 +20,10 @@ add_library(dequake_core STATIC
     bsp/EntityParser.cpp
     bsp/BspMeshBuilder.hpp
     bsp/BspMeshBuilder.cpp
+    bsp/EntityLogicGraph.hpp
+    bsp/EntityLogicGraph.cpp
+    patches/MapOverridePatch.hpp
+    patches/MapOverridePatch.cpp
     textures/ImageData.hpp
     textures/Palette.hpp
     textures/Palette.cpp

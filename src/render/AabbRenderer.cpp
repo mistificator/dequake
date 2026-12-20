@@ -58,6 +58,18 @@ void AppendDiamond(LineVec& out, const glm::vec3& center, float radius, const gl
     }
 }
 
+template <typename LineVec>
+void AppendHorizontalRing(LineVec& out, const glm::vec3& bmin, const glm::vec3& bmax, float z, const glm::vec4& col) {
+    const glm::vec3 c0(bmin.x, bmin.y, z);
+    const glm::vec3 c1(bmax.x, bmin.y, z);
+    const glm::vec3 c2(bmax.x, bmax.y, z);
+    const glm::vec3 c3(bmin.x, bmax.y, z);
+    out.push_back({ c0, col }); out.push_back({ c1, col });
+    out.push_back({ c1, col }); out.push_back({ c2, col });
+    out.push_back({ c2, col }); out.push_back({ c3, col });
+    out.push_back({ c3, col }); out.push_back({ c0, col });
+}
+
 } // namespace
 
 bool AabbRenderer::Initialize() {
@@ -176,6 +188,7 @@ void AabbRenderer::Destroy() {
     box_shader_.reset();
     line_shader_.reset();
     boxes_.clear();
+    patch_statuses_.clear();
     instance_count_ = 0;
     mark_vertex_count_ = 0;
     arrow_vertex_offset_ = 0;
@@ -188,6 +201,18 @@ void AabbRenderer::SetBoxes(std::vector<config::EntityBox> boxes) {
     buffers_dirty_ = true;
 }
 
+void AabbRenderer::SetPatchStatuses(std::unordered_map<int, patches::EntityPatchStatus> statuses) {
+    patch_statuses_ = std::move(statuses);
+    buffers_dirty_ = true;
+}
+
+patches::EntityPatchStatus AabbRenderer::PatchStatusOf(int entity_index) const noexcept {
+    if (const auto it = patch_statuses_.find(entity_index); it != patch_statuses_.end()) {
+        return it->second;
+    }
+    return patches::EntityPatchStatus::Unchanged;
+}
+
 void AabbRenderer::RebuildGpuBuffers(
     const EntityCategoryMask& visible_categories,
     EntityDisplayMode display_mode,
@@ -196,7 +221,7 @@ void AabbRenderer::RebuildGpuBuffers(
     instances.reserve(boxes_.size());
 
     std::vector<LineVertex> mark_lines;
-    mark_lines.reserve(boxes_.size() * 16);
+    mark_lines.reserve(boxes_.size() * 20);
 
     std::vector<LineVertex> arrow_lines;
     arrow_lines.reserve(boxes_.size() * 6);
@@ -204,6 +229,10 @@ void AabbRenderer::RebuildGpuBuffers(
     for (const auto& box : boxes_) {
         const auto cat_idx = static_cast<std::size_t>(box.category);
         const bool is_selected = (box.entity_index == selected_entity_index);
+        const auto patch_status = PatchStatusOf(box.entity_index);
+        const bool is_patched = (patch_status == patches::EntityPatchStatus::Modified ||
+                                 patch_status == patches::EntityPatchStatus::Added);
+
         if (!is_selected && (cat_idx >= visible_categories.size() || !visible_categories[cat_idx])) {
             continue;
         }
@@ -217,6 +246,9 @@ void AabbRenderer::RebuildGpuBuffers(
 
         const glm::vec3 center = box.Center();
         glm::vec3 size = glm::max(box.Size(), glm::vec3(2.0f));
+        const glm::vec3 half = size * 0.5f;
+        const glm::vec3 bmin = center - half;
+        const glm::vec3 bmax = center + half;
 
         if (draw_box) {
             glm::vec4 color(box.color, 1.0f);
@@ -224,7 +256,6 @@ void AabbRenderer::RebuildGpuBuffers(
                 color = glm::vec4(1.0f, 0.96f, 0.25f, 1.0f);
                 size += glm::vec3(1.0f);
             } else if (is_missing_model) {
-                // Контрастный предупреждающий цвет для сущностей с не найденной моделью
                 color = glm::vec4(1.0f, 0.22f, 0.78f, 1.0f);
             }
 
@@ -232,16 +263,11 @@ void AabbRenderer::RebuildGpuBuffers(
 
             // 3D-пометка на коробках без загруженной модели
             if (!has_loaded_model) {
-                const glm::vec3 half = size * 0.5f;
-                const glm::vec3 bmin = center - half;
-                const glm::vec3 bmax = center + half;
-
                 if (is_missing_model) {
                     const glm::vec4 warn_col = is_selected
                                                    ? glm::vec4(1.0f, 0.96f, 0.25f, 1.0f)
                                                    : glm::vec4(1.0f, 0.28f, 0.85f, 1.0f);
 
-                    // Пространственный X-крест через все 4 диагонали AABB
                     mark_lines.push_back({ { bmin.x, bmin.y, bmin.z }, warn_col });
                     mark_lines.push_back({ { bmax.x, bmax.y, bmax.z }, warn_col });
                     mark_lines.push_back({ { bmax.x, bmin.y, bmin.z }, warn_col });
@@ -251,11 +277,9 @@ void AabbRenderer::RebuildGpuBuffers(
                     mark_lines.push_back({ { bmax.x, bmax.y, bmin.z }, warn_col });
                     mark_lines.push_back({ { bmin.x, bmin.y, bmax.z }, warn_col });
 
-                    // Ромб-индикатор поверх коробки
                     const float badge_r = std::clamp(std::min(half.x, half.y) * 0.45f, 4.0f, 10.0f);
                     AppendDiamond(mark_lines, { center.x, center.y, bmax.z + badge_r + 3.0f }, badge_r, warn_col);
                 } else if (!box.is_brush) {
-                    // Точечная сущность без 3D-модели: диагональный крест на верхней/нижней гранях + маркер сверху
                     const glm::vec4 mark_col = is_selected
                                                    ? glm::vec4(1.0f, 0.98f, 0.45f, 1.0f)
                                                    : glm::vec4(glm::min(box.color * 1.25f + glm::vec3(0.12f), glm::vec3(1.0f)), 0.95f);
@@ -273,7 +297,6 @@ void AabbRenderer::RebuildGpuBuffers(
                     const float badge_r = std::clamp(std::min(half.x, half.y) * 0.35f, 3.0f, 7.0f);
                     AppendDiamond(mark_lines, { center.x, center.y, bmax.z + badge_r + 2.0f }, badge_r, mark_col);
                 } else {
-                    // Крупные браши-триггеры: аккуратный 3D-крест в центре без захламления диагоналями
                     const glm::vec4 mark_col = is_selected
                                                    ? glm::vec4(1.0f, 0.98f, 0.45f, 1.0f)
                                                    : glm::vec4(glm::min(box.color * 1.25f, glm::vec3(1.0f)), 0.95f);
@@ -286,6 +309,19 @@ void AabbRenderer::RebuildGpuBuffers(
                     mark_lines.push_back({ center + glm::vec3(0, 0, r), mark_col });
                 }
             }
+        }
+
+        // Бейдж дельта-патча (Modified = янтарный, Added = изумрудный), виден даже в режиме Models
+        if (is_patched) {
+            const glm::vec4 badge_col = (patch_status == patches::EntityPatchStatus::Added)
+            ? glm::vec4(0.22f, 1.00f, 0.48f, 0.98f)
+            : glm::vec4(1.00f, 0.72f, 0.16f, 0.98f);
+
+            const glm::vec3 pad(1.5f, 1.5f, 0.0f);
+            AppendHorizontalRing(mark_lines, bmin - pad, bmax + pad, bmin.z + 0.5f, badge_col);
+            const float badge_r = std::clamp(std::min(half.x, half.y) * 0.38f, 4.0f, 9.0f);
+            const float z_top = bmax.z + badge_r + (has_loaded_model ? 4.0f : 12.0f);
+            AppendDiamond(mark_lines, { center.x, center.y, z_top }, badge_r, badge_col);
         }
 
         if (box.has_direction) {
@@ -314,7 +350,6 @@ void AabbRenderer::RebuildGpuBuffers(
         }
     }
 
-    // Упаковываем сначала 3D-пометки коробок, затем стрелки направлений в один VBO
     mark_vertex_count_ = mark_lines.size();
     arrow_vertex_offset_ = mark_lines.size();
     arrow_vertex_count_ = arrow_lines.size();
@@ -373,7 +408,6 @@ void AabbRenderer::Render(
         const int alpha_loc = box_shader_->uniformLocation("uAlphaScale");
         const int bright_loc = box_shader_->uniformLocation("uBrightness");
 
-        // В режиме Models + AABB делаем заливку прозрачнее, чтобы не перекрывать детали моделей
         const float effective_alpha = (settings.display_mode == EntityDisplayMode::ModelsAndAabb)
                                           ? (settings.fill_alpha * 0.45f)
                                           : settings.fill_alpha;
@@ -415,7 +449,7 @@ void AabbRenderer::Render(
         box_shader_->release();
     }
 
-    // 3. 3D-пометки на коробках без модели и стрелки направления взгляда
+    // 3. 3D-пометки на коробках, бейджи патча и стрелки направления взгляда
     const bool draw_marks = mark_vertex_count_ > 0;
     const bool draw_arrows = settings.show_directions && arrow_vertex_count_ > 0;
     if (draw_marks || draw_arrows) {
