@@ -311,7 +311,7 @@ void AabbRenderer::RebuildGpuBuffers(
             }
         }
 
-        // Бейдж дельта-патча (Modified = янтарный, Added = изумрудный), виден даже в режиме Models
+        // Бейдж дельта-патча (Modified = янтарный, Added = изумрудный) или глобальной замены (Remapped = голубое кольцо)
         if (is_patched) {
             const glm::vec4 badge_col = (patch_status == patches::EntityPatchStatus::Added)
             ? glm::vec4(0.22f, 1.00f, 0.48f, 0.98f)
@@ -322,6 +322,10 @@ void AabbRenderer::RebuildGpuBuffers(
             const float badge_r = std::clamp(std::min(half.x, half.y) * 0.38f, 4.0f, 9.0f);
             const float z_top = bmax.z + badge_r + (has_loaded_model ? 4.0f : 12.0f);
             AppendDiamond(mark_lines, { center.x, center.y, z_top }, badge_r, badge_col);
+        } else if (patch_status == patches::EntityPatchStatus::Remapped) {
+            const glm::vec4 remap_col(0.26f, 0.80f, 1.00f, 0.85f);
+            const glm::vec3 pad(1.2f, 1.2f, 0.0f);
+            AppendHorizontalRing(mark_lines, bmin - pad, bmax + pad, bmin.z + 0.5f, remap_col);
         }
 
         if (box.has_direction) {

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "bsp/BspTypes.hpp"
+#include "patches/GlobalRemapRules.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -14,12 +16,11 @@
 
 namespace dequake::patches {
 
-// Диапазон синтетических индексов для добавленных патчем сущностей
-// (всегда >= 0, чтобы не конфликтовать с -1 "не выбрано" и индексами оригинального BSP)
 inline constexpr int kAddedEntityIndexBase = 100000;
 
 enum class EntityPatchStatus : std::uint8_t {
     Unchanged = 0,
+    Remapped,
     Modified,
     Added,
     Deleted
@@ -46,6 +47,7 @@ struct AppliedEntitySet {
     std::vector<bsp::Entity> active_entities;   // Активные сущности для рендера, графа и .ent
     std::vector<bsp::Entity> deleted_entities;  // Удалённые сущности оригинала (для восстановления в UI)
     std::unordered_map<int, EntityPatchStatus> status_by_index;
+    std::size_t remapped_count = 0;
 
     EntityPatchStatus StatusOf(int entity_index) const noexcept;
 };
@@ -63,27 +65,29 @@ public:
 
     static std::string ExtractMapStem(std::string_view virtual_path);
 
-    // Загрузка/сохранение JSON дельта-патча (override.json)
     static MapOverridePatch LoadFromFile(const std::filesystem::path& file_path);
     void SaveToFile(const std::filesystem::path& file_path) const;
 
-    // Экспорт итогового списка активных сущностей в стандартный текстовый формат Quake II (.ent)
     static std::string ExportEntText(const std::vector<bsp::Entity>& active_entities);
     static void SaveEntFile(const std::filesystem::path& file_path,
                             const std::vector<bsp::Entity>& active_entities);
 
-    // Применяет дельту поверх неизменяемого списка сущностей (используется и в Студии, и в игровой DLL)
+    // Применяет Слой 1 (GlobalRemapRules) + Слой 2 (MapOverridePatch) поверх исходного списка сущностей
     AppliedEntitySet ApplyToEntities(
         std::span<const bsp::Entity> base_entities,
-        std::vector<std::string>* out_warnings = nullptr) const;
+        std::vector<std::string>* out_warnings = nullptr,
+        const GlobalRemapRules* global_rules = nullptr,
+        std::string_view map_stem_override = {}) const;
 
-    AppliedEntitySet ApplyTo(const bsp::BspMap& base_map) const;
+    AppliedEntitySet ApplyTo(
+        const bsp::BspMap& base_map,
+        const GlobalRemapRules* global_rules = nullptr) const;
 
-    // Операции редактирования патча
     void SetProperty(int entity_index,
                      const bsp::Entity* base_entity,
                      std::string_view key,
-                     std::string_view value);
+                     std::string_view value,
+                     bool keep_identical_to_base = false);
     void RemoveProperty(int entity_index,
                         const bsp::Entity* base_entity,
                         std::string_view key);
@@ -91,7 +95,6 @@ public:
     void RestoreDeletedEntity(int entity_index);
     void RevertEntity(int entity_index);
 
-    // Добавляет новую сущность и возвращает её синтетический entity_index
     int AddEntity(std::vector<std::pair<std::string, std::string>> properties);
 
     void ClearChanges();
@@ -101,7 +104,6 @@ public:
     std::size_t DeletedCount() const noexcept { return deleted_.size(); }
     std::size_t AddedCount() const noexcept { return added_.size(); }
 
-    // Синхронизирует распарсенные поля (classname, origin, angles, brush_model_index) из properties
     static void RefreshParsedFields(bsp::Entity& ent);
 
 private:

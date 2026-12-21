@@ -28,6 +28,14 @@ std::string ToLowerAscii(std::string_view sv) {
     return out;
 }
 
+std::string ParentDir(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string_view::npos) {
+        return {};
+    }
+    return std::string(path.substr(0, slash + 1));
+}
+
 } // namespace
 
 bool MapEntityScene::Initialize() {
@@ -68,7 +76,6 @@ std::string MapEntityScene::ResolveModelInVfs(
     }
 
     const std::string pref = EnsureTrailingSlash(map_prefix);
-    // 1. Сначала пробуем в том же источнике, откуда открыта карта (напр. q2_remaster/)
     if (!pref.empty() && !norm.starts_with(pref)) {
         const std::string local = pref + norm;
         if (vfs.Exists(local)) {
@@ -76,7 +83,6 @@ std::string MapEntityScene::ResolveModelInVfs(
         }
     }
 
-    // 2. Затем точный путь в VFS (корень или явный префикс вроде q3/..., q4/...)
     if (vfs.Exists(norm)) {
         return norm;
     }
@@ -87,7 +93,6 @@ std::string MapEntityScene::ResolveModelInVfs(
 glm::mat4 MapEntityScene::BuildEntityTransform(const config::EntityBox& box) noexcept {
     glm::mat4 m(1.0f);
     m = glm::translate(m, box.origin + glm::vec3(0.0f, 0.0f, box.model_z_offset));
-    // Конвенция Quake II (Z-up, right-handed): yaw вокруг +Z, pitch вокруг +Y, roll вокруг +X
     if (std::abs(box.angles.y) > 1e-4f) {
         m = glm::rotate(m, glm::radians(box.angles.y), glm::vec3(0.0f, 0.0f, 1.0f));
     }
@@ -104,7 +109,6 @@ glm::mat4 MapEntityScene::BuildEntityTransform(const config::EntityBox& box) noe
 }
 
 EvaluatedPose MapEntityScene::BuildInitialPose(const models::ModelAsset& asset) {
-    // Предпочитаем спокойную стойку (stand / idle), если у модели есть именные клипы
     for (std::size_t i = 0; i < asset.animations.size(); ++i) {
         const std::string lower = ToLowerAscii(asset.animations[i].name);
         if (lower == "stand" || lower == "idle" || lower == "legs_idle" || lower == "torso_stand") {
@@ -143,9 +147,66 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
         return loader;
     };
 
-    // Кэш (resolved_path#skin_index) -> индекс в cached_models_ (или -1 при ошибке загрузки)
     std::unordered_map<std::string, int> cache_lookup;
     std::unordered_map<std::string, std::string> error_by_key;
+
+    auto load_cached_model = [&](const std::string& resolved_path, int skin_index) -> int {
+        const std::string cache_key = resolved_path + "#" + std::to_string(skin_index);
+        if (const auto it = cache_lookup.find(cache_key); it != cache_lookup.end()) {
+            return it->second;
+        }
+
+        try {
+            const std::string model_prefix = vfs.FindMountPrefix(resolved_path);
+            models::ModelLoadOptions opts;
+            opts.base_prefix = model_prefix;
+            opts.calc_tangents = false;
+
+            auto asset = std::make_shared<models::ModelAsset>(
+                models::ModelLoader::LoadFromVfs(vfs, resolved_path, opts));
+
+            if (skin_index > 0 &&
+                asset->format == models::ModelFormat::Md2 &&
+                static_cast<std::size_t>(skin_index) < asset->materials.size()) {
+                for (auto& mesh : asset->meshes) {
+                    mesh.material_index = static_cast<std::uint32_t>(skin_index);
+                }
+            }
+
+            auto tex_loader = get_loader(model_prefix);
+            const ModelId gpu_id = model_renderer_.UploadModel(asset, tex_loader.get(), prefer_hd);
+            if (gpu_id == kInvalidModelId) {
+                throw std::runtime_error("GPU upload failed");
+            }
+
+            std::size_t unresolved = 0;
+            for (const auto& diag : model_renderer_.GetModelDiagnostics(gpu_id)) {
+                if (!diag.resolved && !diag.is_non_visual) {
+                    ++unresolved;
+                }
+            }
+
+            CachedModel entry;
+            entry.pose = BuildInitialPose(*asset);
+            entry.asset = std::move(asset);
+            entry.tex_loader = std::move(tex_loader);
+            entry.gpu_id = gpu_id;
+            entry.resolved_path = resolved_path;
+            entry.unresolved_material_count = unresolved;
+
+            const int idx = static_cast<int>(cached_models_.size());
+            cached_models_.push_back(std::move(entry));
+            cache_lookup.emplace(cache_key, idx);
+
+            ++summary.unique_models_loaded;
+            summary.unresolved_materials += unresolved;
+            return idx;
+        } catch (const std::exception& ex) {
+            cache_lookup.emplace(cache_key, -1);
+            error_by_key.emplace(cache_key, ex.what());
+            return -1;
+        }
+    };
 
     for (auto& box : boxes) {
         if (box.is_brush || box.model_path.empty()) {
@@ -163,65 +224,9 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
             continue;
         }
 
-        const std::string cache_key = resolved_path + "#" + std::to_string(box.skin_index);
-        int cache_idx = -1;
-
-        if (const auto it = cache_lookup.find(cache_key); it != cache_lookup.end()) {
-            cache_idx = it->second;
-        } else {
-            try {
-                const std::string model_prefix = vfs.FindMountPrefix(resolved_path);
-                models::ModelLoadOptions opts;
-                opts.base_prefix = model_prefix;
-                opts.calc_tangents = false;
-
-                auto asset = std::make_shared<models::ModelAsset>(
-                    models::ModelLoader::LoadFromVfs(vfs, resolved_path, opts));
-
-                // Применяем skin_index для многоскиновых MD2 (например, варианты monster_soldier)
-                if (box.skin_index > 0 &&
-                    asset->format == models::ModelFormat::Md2 &&
-                    static_cast<std::size_t>(box.skin_index) < asset->materials.size()) {
-                    for (auto& mesh : asset->meshes) {
-                        mesh.material_index = static_cast<std::uint32_t>(box.skin_index);
-                    }
-                }
-
-                auto tex_loader = get_loader(model_prefix);
-                const ModelId gpu_id = model_renderer_.UploadModel(asset, tex_loader.get(), prefer_hd);
-                if (gpu_id == kInvalidModelId) {
-                    throw std::runtime_error("GPU upload failed");
-                }
-
-                std::size_t unresolved = 0;
-                for (const auto& diag : model_renderer_.GetModelDiagnostics(gpu_id)) {
-                    if (!diag.resolved) {
-                        ++unresolved;
-                    }
-                }
-
-                CachedModel entry;
-                entry.pose = BuildInitialPose(*asset);
-                entry.asset = std::move(asset);
-                entry.tex_loader = std::move(tex_loader);
-                entry.gpu_id = gpu_id;
-                entry.resolved_path = resolved_path;
-                entry.unresolved_material_count = unresolved;
-
-                cache_idx = static_cast<int>(cached_models_.size());
-                cached_models_.push_back(std::move(entry));
-                cache_lookup.emplace(cache_key, cache_idx);
-
-                ++summary.unique_models_loaded;
-                summary.unresolved_materials += unresolved;
-            } catch (const std::exception& ex) {
-                cache_idx = -1;
-                cache_lookup.emplace(cache_key, -1);
-                error_by_key.emplace(cache_key, ex.what());
-            }
-        }
-
+        const int cache_idx = load_cached_model(resolved_path, box.skin_index);
         if (cache_idx < 0) {
+            const std::string cache_key = resolved_path + "#" + std::to_string(box.skin_index);
             box.model_state = config::EntityModelState::Missing;
             const auto err_it = error_by_key.find(cache_key);
             box.model_status_note = "Load error: " + (err_it != error_by_key.end() ? err_it->second : resolved_path);
@@ -229,9 +234,29 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
             continue;
         }
 
+        // Привязанное оружие в руках (VWeap для players/male/tris.md2 и т.д.)
+        std::optional<std::size_t> weapon_idx;
+        if (!box.weapon_model_path.empty()) {
+            std::string resolved_wep = ResolveModelInVfs(vfs, norm_map_prefix, box.weapon_model_path);
+            if (resolved_wep.empty()) {
+                // Фоллбэк на базовый weapon.md2 в папке модели (если в старом pak0 нет w_*.md2)
+                const std::string fallback = ParentDir(box.model_path) + "weapon.md2";
+                resolved_wep = ResolveModelInVfs(vfs, norm_map_prefix, fallback);
+            }
+            if (!resolved_wep.empty()) {
+                const int w_idx = load_cached_model(resolved_wep, 0);
+                if (w_idx >= 0) {
+                    weapon_idx = static_cast<std::size_t>(w_idx);
+                }
+            }
+        }
+
         const auto& cached = cached_models_[static_cast<std::size_t>(cache_idx)];
         box.model_state = config::EntityModelState::Loaded;
         box.model_status_note = "Loaded: " + cached.resolved_path;
+        if (weapon_idx) {
+            box.model_status_note += " + " + cached_models_[*weapon_idx].resolved_path;
+        }
         if (cached.unresolved_material_count > 0) {
             box.model_status_note += " (missing shaders: " + std::to_string(cached.unresolved_material_count) + ")";
         }
@@ -240,6 +265,7 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
             box.entity_index,
             box.category,
             static_cast<std::size_t>(cache_idx),
+            weapon_idx,
             BuildEntityTransform(box)
         });
         ++summary.loaded_entities;
@@ -293,6 +319,17 @@ void MapEntityScene::Render(
             view_proj,
             camera_pos,
             model_settings);
+
+        if (inst.weapon_cache_index) {
+            const auto& wep = cached_models_[*inst.weapon_cache_index];
+            model_renderer_.DrawModel(
+                wep.gpu_id,
+                inst.world_transform,
+                wep.pose,
+                view_proj,
+                camera_pos,
+                model_settings);
+        }
     }
 }
 

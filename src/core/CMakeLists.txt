@@ -3,6 +3,8 @@ add_library(dequake_patch_runtime STATIC
     bsp/BspTypes.hpp
     bsp/EntityParser.hpp
     bsp/EntityParser.cpp
+    patches/GlobalRemapRules.hpp
+    patches/GlobalRemapRules.cpp
     patches/MapOverridePatch.hpp
     patches/MapOverridePatch.cpp
     patches/EntityPatchRuntime.hpp

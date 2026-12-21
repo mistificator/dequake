@@ -1,6 +1,7 @@
 #include "patches/dequake_patch_bridge.h"
 #include "patches/EntityPatchRuntime.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +26,28 @@ char* DuplicateCString(std::string_view sv) noexcept {
     }
     buf[sv.size()] = '\0';
     return buf;
+}
+
+void CopyTruncated(char* dst, std::size_t dst_size, std::string_view src) noexcept {
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    const std::size_t n = std::min(src.size(), dst_size - 1U);
+    if (n > 0) {
+        std::memcpy(dst, src.data(), n);
+    }
+    dst[n] = '\0';
+}
+
+int MapDispositionToC(dequake::patches::NpcDisposition d) noexcept {
+    switch (d) {
+    case dequake::patches::NpcDisposition::Hostile:  return DEQUAKE_DISP_HOSTILE;
+    case dequake::patches::NpcDisposition::Passive:  return DEQUAKE_DISP_PASSIVE;
+    case dequake::patches::NpcDisposition::Neutral:  return DEQUAKE_DISP_NEUTRAL;
+    case dequake::patches::NpcDisposition::Friendly: return DEQUAKE_DISP_FRIENDLY;
+    case dequake::patches::NpcDisposition::Default:
+    default:                                         return DEQUAKE_DISP_DEFAULT;
+    }
 }
 
 std::string PathToUtf8(const std::filesystem::path& p) {
@@ -65,37 +88,80 @@ int dequake_patch_entities(
         const auto report = dequake::patches::EntityPatchRuntime::ApplyToEntityLump(
             mapname, entities_in, dirs);
 
-        out_result->patch_found = report.patch_found ? 1 : 0;
+        out_result->patch_found = (report.patch_found || report.remap_found) ? 1 : 0;
         out_result->patch_applied = report.patch_applied ? 1 : 0;
         out_result->original_count = report.original_entity_count;
         out_result->final_count = report.final_entity_count;
+        out_result->remapped_count = report.remapped_count;
         out_result->modified_count = report.modified_count;
         out_result->added_count = report.added_count;
         out_result->deleted_count = report.deleted_count;
 
-        if (!report.resolved_patch_path.empty()) {
-            out_result->resolved_patch_path = DuplicateCString(PathToUtf8(report.resolved_patch_path));
+        const auto& primary_path = !report.resolved_patch_path.empty()
+                                       ? report.resolved_patch_path
+                                       : report.resolved_remap_path;
+        if (!primary_path.empty()) {
+            out_result->resolved_patch_path = DuplicateCString(PathToUtf8(primary_path));
+        }
+
+        if (!report.directives.empty()) {
+            const std::size_t count = report.directives.size();
+            auto* arr = static_cast<DequakeEntityDirective*>(
+                std::calloc(count, sizeof(DequakeEntityDirective)));
+            if (arr) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto& src = report.directives[i];
+                    auto& dst = arr[i];
+                    CopyTruncated(dst.classname, sizeof(dst.classname), src.classname);
+                    dst.origin[0] = src.origin.x;
+                    dst.origin[1] = src.origin.y;
+                    dst.origin[2] = src.origin.z;
+                    dst.has_origin = src.has_origin ? 1 : 0;
+                    dst.disposition = MapDispositionToC(src.disposition);
+                    dst.has_disposition = src.has_disposition ? 1 : 0;
+                    dst.immortal = src.immortal ? 1 : 0;
+                    dst.has_immortal = src.has_immortal ? 1 : 0;
+                    CopyTruncated(dst.model2, sizeof(dst.model2), src.model2);
+                    dst.has_model2 = src.has_model2 ? 1 : 0;
+
+                    CopyTruncated(dst.player_skin, sizeof(dst.player_skin), src.player_skin);
+                    dst.has_player_skin = src.has_player_skin ? 1 : 0;
+                }
+                out_result->directives = arr;
+                out_result->directive_count = count;
+            }
         }
 
         std::ostringstream log;
         if (!report.error_message.empty()) {
-            log << "[Dequake] ERROR applying " << PathToUtf8(report.resolved_patch_path)
-            << ": " << report.error_message << "\n";
+            log << "[Dequake] ERROR applying overrides: " << report.error_message << "\n";
         } else if (report.patch_applied) {
             out_result->patched_entities = DuplicateCString(report.patched_entities_text);
             out_result->patched_length = report.patched_entities_text.size();
 
-            log << "[Dequake] Applied " << PathToUtf8(report.resolved_patch_path)
-                << " (entities: " << report.original_entity_count << " -> " << report.final_entity_count
-                << ", +" << report.added_count
+            log << "[Dequake] Applied ";
+            if (report.remap_found && report.patch_found) {
+                log << PathToUtf8(report.resolved_remap_path) << " + " << PathToUtf8(report.resolved_patch_path);
+            } else if (report.remap_found) {
+                log << PathToUtf8(report.resolved_remap_path);
+            } else {
+                log << PathToUtf8(report.resolved_patch_path);
+            }
+            log << " (entities: " << report.original_entity_count << " -> " << report.final_entity_count
+                << ", remap:" << report.remapped_count
+                << " +" << report.added_count
                 << " ~" << report.modified_count
-                << " -" << report.deleted_count << ")\n";
+                << " -" << report.deleted_count;
+            if (out_result->directive_count > 0) {
+                log << ", npc/wep:" << out_result->directive_count;
+            }
+            log << ")\n";
             for (const auto& w : report.warnings) {
                 log << "[Dequake] WARN: " << w << "\n";
             }
-        } else if (report.patch_found) {
-            log << "[Dequake] Override patch is empty, using original BSP entities: "
-                << PathToUtf8(report.resolved_patch_path) << "\n";
+        } else if (report.patch_found || report.remap_found) {
+            log << "[Dequake] No matching remap/override changes for map '" << mapname
+                << "', using original BSP entities\n";
         }
 
         const std::string log_str = log.str();
@@ -121,6 +187,7 @@ void dequake_free_patch_result(DequakePatchResult* result) {
     std::free(result->patched_entities);
     std::free(result->resolved_patch_path);
     std::free(result->log_message);
+    std::free(result->directives);
     std::memset(result, 0, sizeof(*result));
 }
 

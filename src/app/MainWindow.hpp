@@ -5,6 +5,7 @@
 #include "config/EntityDefRegistry.hpp"
 #include "panels/EntityInspectorDock.hpp"
 #include "panels/ModelStudioWidget.hpp"
+#include "patches/GlobalRemapRules.hpp"
 #include "patches/MapOverridePatch.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
@@ -64,7 +65,13 @@ private:
     void PopulateMapList(const QString& filter = {});
     void OpenMap(const std::string& virtual_path);
 
-    // Дельта-патчи и пересборка активных сущностей / графа логики
+    // Глобальная таблица замен (Слой 1: remap_rules.json)
+    std::filesystem::path DefaultRemapRulesPath() const;
+    void LoadGlobalRemapRules();
+    void OpenGlobalRemapDialog();
+    const patches::GlobalRemapRules* ActiveGlobalRemapRules() const noexcept;
+
+    // Карточные дельта-патчи (Слой 2: maps/<map>.override.json)
     std::filesystem::path DefaultPatchPathForMap(std::string_view virtual_path) const;
     bool MaybeSaveDirtyPatch();
     bool SavePatchToPath(const std::filesystem::path& path);
@@ -86,6 +93,8 @@ private:
                                              bool& out_snapped_to_floor) const;
     void OnPropertySetRequested(int entity_index, const QString& key, const QString& value);
     void OnPropertyRemoveRequested(int entity_index, const QString& key);
+    void OnNpcDispositionChanged(int entity_index, const QString& disposition);
+    void OnNpcImmortalChanged(int entity_index, bool immortal);
     void OnMoveToCameraRequested(int entity_index);
     void OnSnapToFloorRequested(int entity_index);
     void OnDuplicateEntityRequested(int entity_index);
@@ -118,6 +127,11 @@ private:
     std::vector<SpawnPoint> spawn_points_;
     bool prefer_hd_textures_ = true;
 
+    // Слой 1: Глобальные правила замен
+    patches::GlobalRemapRules global_remap_rules_;
+    bool global_remap_enabled_ = true;
+
+    // Слой 2: Дельта-патч текущей карты
     patches::MapOverridePatch current_patch_;
     patches::AppliedEntitySet current_applied_;
     std::filesystem::path current_patch_path_;
@@ -150,6 +164,8 @@ private:
     std::array<QAction*, 3> logic_mode_actions_{};
     QComboBox* before_after_combo_ = nullptr;
     QAction* toggle_original_action_ = nullptr;
+    QAction* global_remap_action_ = nullptr;
+    QAction* toggle_global_remap_action_ = nullptr;
     QAction* save_patch_action_ = nullptr;
     QAction* save_patch_as_action_ = nullptr;
     QAction* load_patch_action_ = nullptr;

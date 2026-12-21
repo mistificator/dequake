@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDockWidget>
 #include <QLabel>
@@ -46,6 +47,8 @@ signals:
 
     void propertySetRequested(int entity_index, const QString& key, const QString& value);
     void propertyRemoveRequested(int entity_index, const QString& key);
+    void npcDispositionChanged(int entity_index, const QString& disposition);
+    void npcImmortalChanged(int entity_index, bool immortal);
     void moveToCameraRequested(int entity_index);
     void snapToFloorRequested(int entity_index);
     void duplicateEntityRequested(int entity_index);
@@ -56,9 +59,11 @@ signals:
 
 private:
     void BuildUi();
+    void PopulateClassChoices();
     void RebuildEntityList();
     void PopulateSelectedPanels(const bsp::Entity* entity);
     void PopulatePropertiesTable(const bsp::Entity* entity);
+    void PopulateNpcControls(const bsp::Entity* entity);
     void PopulateLinksList(const bsp::Entity* entity);
     void PopulateLinkHelper(const bsp::Entity* entity);
     void PopulatePatchSummaryList();
@@ -98,8 +103,11 @@ private:
     int links_tab_index_ = -1;
     int patch_tab_index_ = -1;
 
-    // Вкладка 1: Properties + редактирование
+    // Вкладка 1: Properties + выбор класса + поштучное поведение NPC
     QTableWidget* properties_table_ = nullptr;
+    QComboBox* class_combo_ = nullptr;
+    QComboBox* npc_disposition_combo_ = nullptr;
+    QCheckBox* npc_immortal_check_ = nullptr;
     QComboBox* add_key_combo_ = nullptr;
     QLineEdit* add_value_edit_ = nullptr;
     QPushButton* set_prop_btn_ = nullptr;

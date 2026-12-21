@@ -345,11 +345,19 @@ void MapOverridePatch::SaveEntFile(
 
 AppliedEntitySet MapOverridePatch::ApplyToEntities(
     std::span<const bsp::Entity> base_entities,
-    std::vector<std::string>* out_warnings) const {
+    std::vector<std::string>* out_warnings,
+    const GlobalRemapRules* global_rules,
+    std::string_view map_stem_override) const {
     AppliedEntitySet out;
     out.active_entities.reserve(base_entities.size() + added_.size());
 
+    const std::string effective_map = !map_stem_override.empty()
+                                          ? ExtractMapStem(map_stem_override)
+                                          : ExtractMapStem(!map_name.empty() ? std::string_view(map_name)
+                                                                             : std::string_view(source_virtual_path));
+
     for (const auto& orig : base_entities) {
+        // 1. Проверяем удаление в карточном патче (по оригинальному индексу и classname)
         if (const auto dit = deleted_.find(orig.index); dit != deleted_.end()) {
             const auto& del = dit->second;
             if (!del.match_classname.empty() && !EqualsIgnoreCase(orig.classname, del.match_classname)) {
@@ -365,7 +373,8 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
             }
         }
 
-        bsp::Entity ent = orig;
+        // 2. Проверяем наличие карточной правки для этой сущности
+        const EntityModification* map_mod = nullptr;
         if (const auto mit = modified_.find(orig.index); mit != modified_.end()) {
             const auto& mod = mit->second;
             if (!mod.match_classname.empty() && !EqualsIgnoreCase(orig.classname, mod.match_classname)) {
@@ -374,17 +383,76 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
                         "Skipped modify #" + std::to_string(orig.index) + ": expected '" +
                         mod.match_classname + "', found '" + orig.classname + "'");
                 }
-                out.status_by_index[orig.index] = EntityPatchStatus::Unchanged;
             } else {
-                for (const auto& rk : mod.remove_properties) {
-                    EraseProperty(ent.properties, rk);
-                }
-                for (const auto& [k, v] : mod.set_properties) {
-                    UpsertProperty(ent.properties, k, v);
-                }
-                RefreshParsedFields(ent);
-                out.status_by_index[orig.index] = EntityPatchStatus::Modified;
+                map_mod = &mod;
             }
+        }
+
+        const bool map_overrides_classname =
+            map_mod && map_mod->set_properties.contains("classname");
+
+        bsp::Entity ent = orig;
+        bool was_remapped = false;
+        bool was_modified = false;
+
+        // 3. Слой 1: Глобальная таблица замен (не перебивает явную замену classname в карточном патче)
+        if (global_rules && !map_overrides_classname && !orig.classname.empty() &&
+            !EqualsIgnoreCase(orig.classname, "worldspawn")) {
+            if (const RemapRule* rule = global_rules->FindRule(orig.classname, effective_map)) {
+                if (rule->action == RemapAction::Delete) {
+                    if (!map_mod) {
+                        out.deleted_entities.push_back(orig);
+                        out.status_by_index[orig.index] = EntityPatchStatus::Deleted;
+                        ++out.remapped_count;
+                        continue;
+                    }
+                } else {
+                    if (!rule->to_classname.empty() && !EqualsIgnoreCase(rule->to_classname, ent.classname)) {
+                        UpsertProperty(ent.properties, "classname", rule->to_classname);
+                        was_remapped = true;
+                    }
+                    for (const auto& rk : rule->remove_properties) {
+                        if (!EqualsIgnoreCase(rk, "classname")) {
+                            EraseProperty(ent.properties, rk);
+                            was_remapped = true;
+                        }
+                    }
+                    for (const auto& [k, v] : rule->set_properties) {
+                        UpsertProperty(ent.properties, k, v);
+                        was_remapped = true;
+                    }
+                    if (rule->disposition != NpcDisposition::Default) {
+                        UpsertProperty(ent.properties,
+                                       "dequake_disposition",
+                                       std::string(NpcDispositionName(rule->disposition)));
+                        was_remapped = true;
+                    }
+                    if (was_remapped) {
+                        ++out.remapped_count;
+                    }
+                }
+            }
+        }
+
+        // 4. Слой 2: Карточный дельта-патч поверх результата глобальной замены
+        if (map_mod) {
+            for (const auto& rk : map_mod->remove_properties) {
+                EraseProperty(ent.properties, rk);
+            }
+            for (const auto& [k, v] : map_mod->set_properties) {
+                UpsertProperty(ent.properties, k, v);
+            }
+            was_modified = true;
+        }
+
+        if (was_remapped || was_modified) {
+            RefreshParsedFields(ent);
+        }
+
+        if (was_modified) {
+            out.status_by_index[orig.index] = EntityPatchStatus::Modified;
+        } else if (was_remapped) {
+            out.status_by_index[orig.index] = EntityPatchStatus::Remapped;
         } else {
             out.status_by_index[orig.index] = EntityPatchStatus::Unchanged;
         }
@@ -404,15 +472,18 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
     return out;
 }
 
-AppliedEntitySet MapOverridePatch::ApplyTo(const bsp::BspMap& base_map) const {
-    return ApplyToEntities(base_map.entities, nullptr);
+AppliedEntitySet MapOverridePatch::ApplyTo(
+    const bsp::BspMap& base_map,
+    const GlobalRemapRules* global_rules) const {
+    return ApplyToEntities(base_map.entities, nullptr, global_rules, {});
 }
 
 void MapOverridePatch::SetProperty(
     int entity_index,
     const bsp::Entity* base_entity,
     std::string_view key,
-    std::string_view value) {
+    std::string_view value,
+    bool keep_identical_to_base) {
     const std::string nk = NormalizeKey(key);
     if (nk.empty()) {
         return;
@@ -441,7 +512,7 @@ void MapOverridePatch::SetProperty(
         std::remove(mod.remove_properties.begin(), mod.remove_properties.end(), nk),
         mod.remove_properties.end());
 
-    if (base_entity) {
+    if (base_entity && !keep_identical_to_base) {
         if (const auto orig_val = base_entity->FindProperty(nk); orig_val && *orig_val == value) {
             mod.set_properties.erase(nk);
             if (mod.set_properties.empty() && mod.remove_properties.empty()) {

@@ -36,7 +36,7 @@ void TryAssignFallbackMd2Skin(const vfs::VirtualFileSystem& vfs, ModelAsset& ass
     }
     for (const auto& mat : asset.materials) {
         if (!mat.diffuse_texture_path.empty()) {
-            return; // Скин уже задан внутри MD2
+            return;
         }
     }
 
@@ -46,19 +46,33 @@ void TryAssignFallbackMd2Skin(const vfs::VirtualFileSystem& vfs, ModelAsset& ass
     }
 
     static constexpr std::array<std::string_view, 4> kSkinExts = { ".pcx", ".png", ".tga", ".jpg" };
+    static constexpr std::array<std::string_view, 3> kPreferredStems = { "grunt", "athena", "oni911" };
+
+    std::string first_candidate;
     for (const auto ext : kSkinExts) {
-        for (const auto& entry : vfs.FindInDirectory(dir, ext, false)) {
+        for (const auto& entry : vfs.FindByExtension(ext)) {
             const std::string& p = entry.virtual_path;
             if (!p.starts_with(dir) || p.find('/', dir.size()) != std::string::npos) {
                 continue;
             }
             const std::string stem = FileStem(p);
-            if (stem.ends_with("_i")) {
-                continue; // Иконка портрета для HUD
+            if (stem.ends_with("_i") || stem == "weapon" || stem.starts_with("w_")) {
+                continue;
             }
-            asset.materials[0].diffuse_texture_path = p;
-            return;
+            for (const auto pref : kPreferredStems) {
+                if (stem == pref) {
+                    asset.materials[0].diffuse_texture_path = p;
+                    return;
+                }
+            }
+            if (first_candidate.empty() && !stem.starts_with("ctf_")) {
+                first_candidate = p;
+            }
         }
+    }
+
+    if (!first_candidate.empty()) {
+        asset.materials[0].diffuse_texture_path = first_candidate;
     }
 }
 

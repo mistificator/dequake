@@ -1,6 +1,7 @@
 #include "EntityInspectorDock.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <unordered_set>
@@ -25,6 +26,7 @@ namespace {
 
 constexpr int kRoleEntityIndex = Qt::UserRole;
 constexpr int kRoleIsDeleted = Qt::UserRole + 1;
+constexpr int kRoleIsRemapped = Qt::UserRole + 2;
 
 QIcon MakeColorSwatchIcon(const glm::vec3& rgb) {
     QPixmap pm(10, 10);
@@ -47,7 +49,11 @@ std::string ToLowerAscii(std::string_view sv) {
     return out;
 }
 
-// Естественная сортировка без учёта регистра: t2 идёт перед t10
+bool IsTrueFlag(std::string_view sv) noexcept {
+    const std::string lower = ToLowerAscii(sv);
+    return lower == "1" || lower == "true" || lower == "yes";
+}
+
 bool NaturalLessIgnoreCase(std::string_view a, std::string_view b) noexcept {
     std::size_t ia = 0;
     std::size_t ib = 0;
@@ -128,7 +134,6 @@ QString LinkKeyDescription(const QString& key) {
 }
 
 QString CleanChannelInput(QString raw) {
-    // Если в поле попала отформатированная строка "t6  —  #42 func_door", берём только имя канала
     const qsizetype sep = raw.indexOf(QString::fromUtf8("—"));
     if (sep >= 0) {
         raw = raw.left(sep);
@@ -147,6 +152,70 @@ bool IsLinkPropertyKey(std::string_view key) noexcept {
            key == "combattarget" ||
            key == "killtarget" ||
            key == "team";
+}
+
+QString DispositionBadgeTag(patches::NpcDisposition disp) {
+    switch (disp) {
+    case patches::NpcDisposition::Hostile:  return " [HOSTILE]";
+    case patches::NpcDisposition::Passive:  return " [PASSIVE]";
+    case patches::NpcDisposition::Neutral:  return " [NEUTRAL]";
+    case patches::NpcDisposition::Friendly: return " [FRIENDLY]";
+    case patches::NpcDisposition::Default:
+    default:                                return {};
+    }
+}
+
+const std::vector<const char*>& FallbackQ2Classnames() {
+    static const std::vector<const char*> kClasses = {
+        "info_player_start",
+        "monster_soldier_light",
+        "monster_soldier",
+        "monster_soldier_ss",
+        "monster_infantry",
+        "monster_gunner",
+        "monster_berserk",
+        "monster_parasite",
+        "monster_flyer",
+        "monster_hover",
+        "monster_chick",
+        "monster_brain",
+        "monster_medic",
+        "monster_flipper",
+        "monster_floater",
+        "monster_mutant",
+        "monster_gladiator",
+        "monster_tank",
+        "monster_tank_commander",
+        "monster_supertank",
+        "monster_jorg",
+        "monster_makron",
+        "monster_boss2",
+        "misc_actor",
+        "misc_actor_male",
+        "misc_actor_female",
+        "misc_actor_cyborg",
+        "misc_insane",
+        "misc_explobox",
+        "misc_deadsoldier",
+        "weapon_shotgun",
+        "weapon_supershotgun",
+        "weapon_machinegun",
+        "weapon_chaingun",
+        "weapon_grenadelauncher",
+        "weapon_rocketlauncher",
+        "weapon_hyperblaster",
+        "weapon_railgun",
+        "weapon_bfg",
+        "item_health_small",
+        "item_health",
+        "item_health_large",
+        "item_health_mega",
+        "item_armor_jacket",
+        "item_armor_combat",
+        "item_armor_body",
+        "target_speaker"
+    };
+    return kClasses;
 }
 
 } // namespace
@@ -180,7 +249,7 @@ void EntityInspectorDock::BuildUi() {
     list_layout->setSpacing(4);
 
     filter_edit_ = new QLineEdit(list_panel);
-    filter_edit_->setPlaceholderText("Filter classname, target, MOD, ADD, BROKEN, MISSING...");
+    filter_edit_->setPlaceholderText("Filter classname, target, REMAP, MOD, PASSIVE, BROKEN...");
     filter_edit_->setClearButtonEnabled(true);
     list_layout->addWidget(filter_edit_);
 
@@ -232,12 +301,45 @@ void EntityInspectorDock::BuildUi() {
     properties_table_->setAlternatingRowColors(true);
     props_layout->addWidget(properties_table_, 1);
 
+    // Быстрый выбор класса сущности из выпадающего списка
+    auto* class_row = new QHBoxLayout();
+    class_row->addWidget(new QLabel("Class:", props_tab));
+
+    class_combo_ = new QComboBox(props_tab);
+    class_combo_->setEditable(true);
+    class_combo_->setInsertPolicy(QComboBox::NoInsert);
+    class_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    class_combo_->setMinimumContentsLength(14);
+    class_combo_->setToolTip("Pick entity classname from list or type custom class and press Enter");
+    class_row->addWidget(class_combo_, 1);
+    props_layout->addLayout(class_row);
+
+    // Поштучная настройка поведения NPC (перекрывает глобальные правила для выбранной сущности)
+    auto* npc_row = new QHBoxLayout();
+    npc_row->addWidget(new QLabel("NPC:", props_tab));
+
+    npc_disposition_combo_ = new QComboBox(props_tab);
+    npc_disposition_combo_->addItem("Default (vanilla)", "default");
+    npc_disposition_combo_->addItem("Hostile (enemy)",   "hostile");
+    npc_disposition_combo_->addItem("Passive (NPC)",     "passive");
+    npc_disposition_combo_->addItem("Neutral",           "neutral");
+    npc_disposition_combo_->addItem("Friendly (ally)",   "friendly");
+    npc_disposition_combo_->setToolTip(
+        "Per-entity NPC disposition (sets dequake_disposition; overrides Global Remap for this entity)");
+    npc_row->addWidget(npc_disposition_combo_, 1);
+
+    npc_immortal_check_ = new QCheckBox("Immortal", props_tab);
+    npc_immortal_check_->setToolTip("Prevent damage to this NPC (dequake_immortal=1)");
+    npc_row->addWidget(npc_immortal_check_);
+    props_layout->addLayout(npc_row);
+
     auto* prop_edit_row = new QHBoxLayout();
     add_key_combo_ = new QComboBox(props_tab);
     add_key_combo_->setEditable(true);
     add_key_combo_->setMinimumWidth(96);
     add_key_combo_->addItems({
         "classname", "origin", "angle", "angles",
+        "dequake_disposition", "dequake_immortal",
         "target", "targetname", "deathtarget", "pathtarget", "combattarget", "killtarget",
         "team", "spawnflags", "model", "skin", "message", "delay", "wait"
     });
@@ -292,7 +394,6 @@ void EntityInspectorDock::BuildUi() {
     links_list_->setUniformItemSizes(true);
     links_layout->addWidget(links_list_, 1);
 
-    // Помощник настройки каналов target / targetname
     auto* helper_group = new QGroupBox("Link Helper (assign or reuse channel)", links_tab);
     auto* helper_layout = new QVBoxLayout(helper_group);
     helper_layout->setContentsMargins(6, 6, 6, 6);
@@ -348,21 +449,7 @@ void EntityInspectorDock::BuildUi() {
     auto* spawn_row = new QHBoxLayout();
     spawn_class_combo_ = new QComboBox(patch_tab);
     spawn_class_combo_->setEditable(true);
-    spawn_class_combo_->addItems({
-        "info_player_start",
-        "monster_soldier_light",
-        "monster_soldier",
-        "monster_soldier_ss",
-        "monster_infantry",
-        "monster_gunner",
-        "monster_berserk",
-        "weapon_shotgun",
-        "weapon_machinegun",
-        "item_health",
-        "item_armor_jacket",
-        "misc_explobox",
-        "target_speaker"
-    });
+    spawn_class_combo_->setInsertPolicy(QComboBox::NoInsert);
     spawn_row->addWidget(spawn_class_combo_, 1);
 
     spawn_here_btn_ = new QPushButton("+ Add Here", patch_tab);
@@ -396,6 +483,8 @@ void EntityInspectorDock::BuildUi() {
 
     root_layout->addWidget(splitter);
     setWidget(root);
+
+    PopulateClassChoices();
 
     // --- Подключение сигналов ---
     connect(filter_edit_, &QLineEdit::textChanged, this, &EntityInspectorDock::RebuildEntityList);
@@ -448,6 +537,41 @@ void EntityInspectorDock::BuildUi() {
         QTimer::singleShot(0, this, [this, ent_idx, key, val]() {
             emit propertySetRequested(ent_idx, key, val);
         });
+    });
+
+    auto apply_class_change = [this]() {
+        if (read_only_ || selected_entity_index_ <= 0) {
+            return;
+        }
+        const QString new_cls = class_combo_->currentText().trimmed();
+        if (new_cls.isEmpty()) {
+            return;
+        }
+        if (const auto* ent = FindEntityByIndex(selected_entity_index_);
+            ent && ent->classname == new_cls.toStdString()) {
+            return;
+        }
+        emit propertySetRequested(selected_entity_index_, "classname", new_cls);
+    };
+    connect(class_combo_, QOverload<int>::of(&QComboBox::activated), this,
+            [apply_class_change](int) { apply_class_change(); });
+    if (auto* le = class_combo_->lineEdit()) {
+        connect(le, &QLineEdit::returnPressed, this, apply_class_change);
+    }
+
+    connect(npc_disposition_combo_, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
+        if (read_only_ || selected_entity_index_ <= 0 || idx < 0) {
+            return;
+        }
+        const QString disp = npc_disposition_combo_->itemData(idx).toString();
+        emit npcDispositionChanged(selected_entity_index_, disp);
+    });
+
+    connect(npc_immortal_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (read_only_ || selected_entity_index_ <= 0) {
+            return;
+        }
+        emit npcImmortalChanged(selected_entity_index_, checked);
     });
 
     auto apply_quick_prop = [this]() {
@@ -507,7 +631,6 @@ void EntityInspectorDock::BuildUi() {
         }
     });
 
-    // Переход к связанной сущности по двойному клику в списке связей
     connect(links_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (!item) {
             return;
@@ -520,7 +643,6 @@ void EntityInspectorDock::BuildUi() {
         }
     });
 
-    // Помощник связей target / targetname
     connect(link_key_combo_, &QComboBox::currentTextChanged, this, [this](const QString& key) {
         link_role_hint_label_->setText(LinkKeyDescription(key));
         PopulateLinkHelper(FindEntityByIndex(selected_entity_index_));
@@ -551,7 +673,6 @@ void EntityInspectorDock::BuildUi() {
         }
     });
 
-    // Вкладка Patch
     connect(spawn_here_btn_, &QPushButton::clicked, this, [this]() {
         if (read_only_) {
             return;
@@ -582,7 +703,7 @@ void EntityInspectorDock::BuildUi() {
             return;
         }
         const auto* item = patch_list_->currentItem();
-        if (!item) {
+        if (!item || item->data(kRoleIsRemapped).toBool()) {
             return;
         }
         const int idx = item->data(kRoleEntityIndex).toInt();
@@ -594,6 +715,47 @@ void EntityInspectorDock::BuildUi() {
     });
 
     UpdateEditButtonsState(nullptr);
+}
+
+void EntityInspectorDock::PopulateClassChoices() {
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> classes;
+
+    auto add_class = [&](std::string_view raw) {
+        const std::string lower = ToLowerAscii(raw);
+        if (!lower.empty() && lower != "worldspawn" && seen.insert(lower).second) {
+            classes.push_back(lower);
+        }
+    };
+
+    for (const auto& cls : registry_.KnownClassnames()) {
+        add_class(cls);
+    }
+    for (const auto& ent : entities_) {
+        add_class(ent.classname);
+    }
+    for (const char* fb : FallbackQ2Classnames()) {
+        add_class(fb);
+    }
+
+    std::sort(classes.begin(), classes.end());
+
+    const QString prev_class = class_combo_->currentText();
+    const QString prev_spawn = spawn_class_combo_->currentText();
+
+    QSignalBlocker b1(class_combo_);
+    QSignalBlocker b2(spawn_class_combo_);
+    class_combo_->clear();
+    spawn_class_combo_->clear();
+
+    for (const auto& cls : classes) {
+        const QString q = QString::fromStdString(cls);
+        class_combo_->addItem(q);
+        spawn_class_combo_->addItem(q);
+    }
+
+    class_combo_->setEditText(prev_class);
+    spawn_class_combo_->setEditText(prev_spawn.isEmpty() ? QString("monster_soldier_light") : prev_spawn);
 }
 
 void EntityInspectorDock::SetSceneState(
@@ -614,6 +776,7 @@ void EntityInspectorDock::SetSceneState(
         selected_entity_index_ = -1;
     }
 
+    PopulateClassChoices();
     RebuildEntityList();
     PopulatePatchSummaryList();
     PopulateSelectedPanels(FindEntityByIndex(selected_entity_index_));
@@ -701,11 +864,20 @@ void EntityInspectorDock::RebuildEntityList() {
             label += QString("  -> %1").arg(ToQString(*tg));
         }
 
+        if (const auto disp_prop = ent.FindProperty("dequake_disposition")) {
+            label += DispositionBadgeTag(patches::ParseNpcDisposition(*disp_prop));
+        }
+        if (const auto imm_prop = ent.FindProperty("dequake_immortal"); imm_prop && IsTrueFlag(*imm_prop)) {
+            label += " [IMM]";
+        }
+
         const auto pstatus = PatchStatusOf(ent.index);
         if (pstatus == patches::EntityPatchStatus::Modified) {
             label += "  [MOD]";
         } else if (pstatus == patches::EntityPatchStatus::Added) {
             label += "  [ADD]";
+        } else if (pstatus == patches::EntityPatchStatus::Remapped) {
+            label += "  [REMAP]";
         }
 
         const bool has_broken = graph_.broken_by_entity.contains(ent.index);
@@ -756,6 +928,8 @@ void EntityInspectorDock::RebuildEntityList() {
             item->setForeground(QBrush(QColor(80, 230, 130)));
         } else if (pstatus == patches::EntityPatchStatus::Modified) {
             item->setForeground(QBrush(QColor(255, 195, 75)));
+        } else if (pstatus == patches::EntityPatchStatus::Remapped) {
+            item->setForeground(QBrush(QColor(95, 205, 245)));
         }
 
         ++shown;
@@ -777,9 +951,39 @@ void EntityInspectorDock::RebuildEntityList() {
 
 void EntityInspectorDock::PopulateSelectedPanels(const bsp::Entity* entity) {
     PopulatePropertiesTable(entity);
+    PopulateNpcControls(entity);
     PopulateLinksList(entity);
     PopulateLinkHelper(entity);
     UpdateEditButtonsState(entity);
+}
+
+void EntityInspectorDock::PopulateNpcControls(const bsp::Entity* entity) {
+    QSignalBlocker b0(class_combo_);
+    QSignalBlocker b1(npc_disposition_combo_);
+    QSignalBlocker b2(npc_immortal_check_);
+
+    if (!entity) {
+        class_combo_->setEditText("");
+        npc_disposition_combo_->setCurrentIndex(0);
+        npc_immortal_check_->setChecked(false);
+        return;
+    }
+
+    class_combo_->setEditText(QString::fromStdString(entity->classname));
+
+    patches::NpcDisposition disp = patches::NpcDisposition::Default;
+    if (const auto v = entity->FindProperty("dequake_disposition")) {
+        disp = patches::ParseNpcDisposition(*v);
+    }
+    const auto dname = patches::NpcDispositionName(disp);
+    const int idx = npc_disposition_combo_->findData(ToQString(dname));
+    npc_disposition_combo_->setCurrentIndex(idx >= 0 ? idx : 0);
+
+    bool immortal = false;
+    if (const auto imm = entity->FindProperty("dequake_immortal")) {
+        immortal = IsTrueFlag(*imm);
+    }
+    npc_immortal_check_->setChecked(immortal);
 }
 
 QString EntityInspectorDock::BuildChannelTooltip(
@@ -804,7 +1008,6 @@ QString EntityInspectorDock::BuildChannelTooltip(
     }
 
     if (prop_key == "targetname") {
-        // Показываем всех отправителей, которые ссылаются на этот targetname
         for (const auto& link : graph_.links) {
             if (link.kind != bsp::LogicLinkKind::Team && ToLowerAscii(link.target_name) == target_lower) {
                 const QString entry = QString("%1 (%2)")
@@ -820,7 +1023,6 @@ QString EntityInspectorDock::BuildChannelTooltip(
                    : QString("Receiver \"%1\" is triggered by:\n%2").arg(ToQString(channel_name), matched.join('\n'));
     }
 
-    // Для target / deathtarget / pathtarget / combattarget / killtarget показываем получателей
     for (const auto& ent : entities_) {
         if (const auto tn = ent.FindProperty("targetname"); tn && ToLowerAscii(*tn) == target_lower) {
             matched.push_back(DescribeEntityBrief(ent.index));
@@ -852,6 +1054,8 @@ void EntityInspectorDock::PopulatePropertiesTable(const bsp::Entity* entity) {
         badge = " <span style='color:#ffc34b;'>[MODIFIED]</span>";
     } else if (pstatus == patches::EntityPatchStatus::Added) {
         badge = " <span style='color:#50e682;'>[ADDED]</span>";
+    } else if (pstatus == patches::EntityPatchStatus::Remapped) {
+        badge = " <span style='color:#5fcdf5;'>[REMAPPED]</span>";
     }
 
     const QString idx_txt = patches::MapOverridePatch::IsAddedEntityIndex(entity->index)
@@ -907,6 +1111,14 @@ void EntityInspectorDock::PopulatePropertiesTable(const bsp::Entity* entity) {
 
         if (IsLinkPropertyKey(key)) {
             const QString tip = BuildChannelTooltip(key, val);
+            key_item->setToolTip(tip);
+            val_item->setToolTip(tip);
+        } else if (key == "dequake_disposition") {
+            const QString tip = "NPC AI behavior: default | hostile | passive | neutral | friendly";
+            key_item->setToolTip(tip);
+            val_item->setToolTip(tip);
+        } else if (key == "dequake_immortal") {
+            const QString tip = "Set to 1 to make this NPC immune to damage";
             key_item->setToolTip(tip);
             val_item->setToolTip(tip);
         }
@@ -1035,7 +1247,6 @@ void EntityInspectorDock::PopulateLinkHelper(const bsp::Entity* entity) {
         info.members.push_back(DescribeEntityBrief(ent.index));
     }
 
-    // При настройке targetname добавляем имена из битых ссылок, чтобы на них можно было повесить получателя
     if (is_receiver) {
         for (const auto& b : graph_.broken_links) {
             if (b.missing_target_name.empty()) {
@@ -1058,7 +1269,7 @@ void EntityInspectorDock::PopulateLinkHelper(const bsp::Entity* entity) {
     }
     std::sort(sorted.begin(), sorted.end(), [](const ChannelInfo& a, const ChannelInfo& b) {
         if (a.is_broken_request != b.is_broken_request) {
-            return a.is_broken_request; // Битые запросы показываем сверху
+            return a.is_broken_request;
         }
         return NaturalLessIgnoreCase(a.canonical_name, b.canonical_name);
     });
@@ -1083,7 +1294,6 @@ void EntityInspectorDock::PopulateLinkHelper(const bsp::Entity* entity) {
         link_channel_combo_->addItem(display, pure);
     }
 
-    // Подставляем текущее значение выбранного поля сущности (если задано)
     QString current_val;
     if (entity) {
         if (const auto v = entity->FindProperty(active_key.toStdString())) {
@@ -1133,6 +1343,7 @@ void EntityInspectorDock::GenerateUniqueLinkName() {
 void EntityInspectorDock::PopulatePatchSummaryList() {
     patch_list_->clear();
 
+    std::size_t remap_cnt = 0;
     std::size_t mod_cnt = 0;
     std::size_t add_cnt = 0;
     const std::size_t del_cnt = deleted_entities_.size();
@@ -1145,6 +1356,7 @@ void EntityInspectorDock::PopulatePatchSummaryList() {
                 QString("[MOD] %1").arg(DescribeEntityBrief(ent.index)), patch_list_);
             item->setData(kRoleEntityIndex, ent.index);
             item->setData(kRoleIsDeleted, false);
+            item->setData(kRoleIsRemapped, false);
             item->setForeground(QBrush(QColor(255, 195, 75)));
         } else if (st == patches::EntityPatchStatus::Added) {
             ++add_cnt;
@@ -1152,7 +1364,16 @@ void EntityInspectorDock::PopulatePatchSummaryList() {
                 QString("[ADD] %1").arg(DescribeEntityBrief(ent.index)), patch_list_);
             item->setData(kRoleEntityIndex, ent.index);
             item->setData(kRoleIsDeleted, false);
+            item->setData(kRoleIsRemapped, false);
             item->setForeground(QBrush(QColor(80, 230, 130)));
+        } else if (st == patches::EntityPatchStatus::Remapped) {
+            ++remap_cnt;
+            auto* item = new QListWidgetItem(
+                QString("[REMAP] %1").arg(DescribeEntityBrief(ent.index)), patch_list_);
+            item->setData(kRoleEntityIndex, ent.index);
+            item->setData(kRoleIsDeleted, false);
+            item->setData(kRoleIsRemapped, true);
+            item->setForeground(QBrush(QColor(95, 205, 245)));
         }
     }
 
@@ -1164,15 +1385,17 @@ void EntityInspectorDock::PopulatePatchSummaryList() {
             patch_list_);
         item->setData(kRoleEntityIndex, del.index);
         item->setData(kRoleIsDeleted, true);
+        item->setData(kRoleIsRemapped, false);
         item->setForeground(QBrush(QColor(235, 100, 100)));
     }
 
-    const std::size_t total = mod_cnt + add_cnt + del_cnt;
+    const std::size_t total = remap_cnt + mod_cnt + add_cnt + del_cnt;
     if (total == 0) {
-        patch_summary_label_->setText("No override changes (map matches original BSP)");
+        patch_summary_label_->setText("No remap or override changes (matches original BSP)");
     } else {
         patch_summary_label_->setText(
-            QString("Changes: %1 modified, %2 added, %3 deleted")
+            QString("Changes: %1 remapped, %2 modified, %3 added, %4 deleted")
+                .arg(remap_cnt)
                 .arg(mod_cnt)
                 .arg(add_cnt)
                 .arg(del_cnt));
@@ -1192,10 +1415,14 @@ void EntityInspectorDock::UpdateEditButtonsState(const bsp::Entity* entity) {
     const bool is_brush = has_ent && entity->brush_model_index.has_value() && *entity->brush_model_index > 0;
     const auto pstatus = has_ent ? PatchStatusOf(entity->index) : patches::EntityPatchStatus::Unchanged;
 
+    class_combo_->setEnabled(can_edit && non_world);
     add_key_combo_->setEnabled(can_edit);
     add_value_edit_->setEnabled(can_edit);
     set_prop_btn_->setEnabled(can_edit);
     del_prop_btn_->setEnabled(can_edit);
+
+    npc_disposition_combo_->setEnabled(can_edit && non_world && !is_brush);
+    npc_immortal_check_->setEnabled(can_edit && non_world && !is_brush);
 
     move_here_btn_->setEnabled(can_edit && non_world && !is_brush);
     snap_floor_btn_->setEnabled(can_edit && non_world && !is_brush && entity->origin.has_value());

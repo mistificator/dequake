@@ -45,6 +45,7 @@ struct EntityDef {
     glm::vec3 mins{ -8.0f, -8.0f, -8.0f };
     glm::vec3 maxs{  8.0f,  8.0f,  8.0f };
     std::string model_path;
+    std::string weapon_model_path;
     int skin_index = 0;
     float model_scale = 1.0f;
     float model_z_offset = 0.0f;
@@ -64,6 +65,7 @@ struct EntityBox {
     bool is_brush = false;
 
     std::string model_path;
+    std::string weapon_model_path;
     int skin_index = 0;
     float model_scale = 1.0f;
     float model_z_offset = 0.0f;
@@ -87,6 +89,8 @@ public:
     std::vector<EntityBox> BuildEntityBoxes(
         const bsp::BspMap& map,
         std::span<const bsp::Entity> entities) const;
+
+    std::vector<std::string> KnownClassnames() const;
 
 private:
     static EntityCategory GuessCategory(std::string_view classname, bool is_brush_entity) noexcept;

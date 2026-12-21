@@ -11,6 +11,8 @@ add_executable(dequake_studio
     ModelViewportWidget.cpp
     panels/EntityInspectorDock.hpp
     panels/EntityInspectorDock.cpp
+    panels/GlobalRemapDialog.hpp
+    panels/GlobalRemapDialog.cpp
     panels/ModelStudioWidget.hpp
     panels/ModelStudioWidget.cpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc

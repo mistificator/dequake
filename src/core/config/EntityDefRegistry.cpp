@@ -134,6 +134,9 @@ EntityDefRegistry EntityDefRegistry::LoadFromFile(const std::filesystem::path& f
             if (val.contains("model") && val["model"].is_string()) {
                 def.model_path = vfs::VirtualFileSystem::NormalizePath(val["model"].get<std::string>());
             }
+            if (val.contains("weapon_model") && val["weapon_model"].is_string()) {
+                def.weapon_model_path = vfs::VirtualFileSystem::NormalizePath(val["weapon_model"].get<std::string>());
+            }
             if (val.contains("skin_index") && val["skin_index"].is_number_integer()) {
                 def.skin_index = std::max(0, val["skin_index"].get<int>());
             }
@@ -151,11 +154,23 @@ EntityDefRegistry EntityDefRegistry::LoadFromFile(const std::filesystem::path& f
     return reg;
 }
 
+std::vector<std::string> EntityDefRegistry::KnownClassnames() const {
+    std::vector<std::string> out;
+    out.reserve(class_defs_.size());
+    for (const auto& [cls, _] : class_defs_) {
+        out.push_back(cls);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 EntityCategory EntityDefRegistry::GuessCategory(std::string_view classname, bool is_brush_entity) noexcept {
     if (classname.starts_with("info_player_")) {
         return EntityCategory::Player;
     }
-    if (classname.starts_with("monster_")) {
+    if (classname.starts_with("monster_") ||
+        classname == "misc_insane" ||
+        classname.starts_with("misc_actor")) {
         return EntityCategory::Monster;
     }
     if (classname.starts_with("weapon_")) {
@@ -253,6 +268,20 @@ std::vector<EntityBox> EntityDefRegistry::BuildEntityBoxes(
                 box.model_path = vfs::VirtualFileSystem::NormalizePath(*prop_model);
             } else {
                 box.model_path = def.model_path;
+            }
+
+            if (const auto prop_wep = ent.FindProperty("model2")
+                                          ? ent.FindProperty("model2")
+                                          : ent.FindProperty("weapon_model");
+                prop_wep && !prop_wep->empty()) {
+                const std::string lower_wep = ToLowerAscii(*prop_wep);
+                if (lower_wep == "none" || lower_wep == "-") {
+                    box.weapon_model_path.clear();
+                } else {
+                    box.weapon_model_path = vfs::VirtualFileSystem::NormalizePath(*prop_wep);
+                }
+            } else {
+                box.weapon_model_path = def.weapon_model_path;
             }
 
             if (const auto prop_skin = ent.FindProperty("skin")) {

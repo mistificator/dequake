@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,14 +21,13 @@
 namespace dequake::render {
 
 struct MapEntityLoadSummary {
+    std::size_t unique_models_loaded = 0;
     std::size_t loaded_entities = 0;
     std::size_t missing_entities = 0;
     std::size_t no_model_entities = 0;
-    std::size_t unique_models_loaded = 0;
     std::size_t unresolved_materials = 0;
 };
 
-// Менеджер 3D-моделей сущностей на BSP-карте (кэширует уникальные модели на GPU)
 class MapEntityScene {
 public:
     MapEntityScene() = default;
@@ -40,7 +40,6 @@ public:
     void Destroy();
     void Clear();
 
-    // Загружает уникальные модели и обновляет поля model_state / model_status_note у boxes
     MapEntityLoadSummary LoadForEntities(
         const vfs::VirtualFileSystem& vfs,
         std::string_view map_prefix,
@@ -72,12 +71,15 @@ private:
         int entity_index = -1;
         config::EntityCategory category = config::EntityCategory::Other;
         std::size_t cache_index = 0;
+        std::optional<std::size_t> weapon_cache_index;
         glm::mat4 world_transform{ 1.0f };
     };
 
-    static std::string ResolveModelInVfs(const vfs::VirtualFileSystem& vfs,
-                                         std::string_view map_prefix,
-                                         std::string_view raw_model_path);
+    static std::string ResolveModelInVfs(
+        const vfs::VirtualFileSystem& vfs,
+        std::string_view map_prefix,
+        std::string_view raw_model_path);
+
     static glm::mat4 BuildEntityTransform(const config::EntityBox& box) noexcept;
     static EvaluatedPose BuildInitialPose(const models::ModelAsset& asset);
 

@@ -3,8 +3,11 @@
 #include "bsp/BspParser.hpp"
 #include "bsp/EntityLogicGraph.hpp"
 #include "config/ResourceConfig.hpp"
+#include "panels/GlobalRemapDialog.hpp"
 #include "textures/TextureLoader.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <string>
 
@@ -63,6 +66,14 @@ QString PathToQString(const std::filesystem::path& p) {
     return QString::fromStdU16String(p.u16string());
 }
 
+bool IsTrueString(std::string_view sv) noexcept {
+    std::string lower(sv.size(), '\0');
+    std::transform(sv.begin(), sv.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return lower == "1" || lower == "true" || lower == "yes";
+}
+
 } // namespace
 
 MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* parent)
@@ -71,6 +82,7 @@ MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* par
     resize(1560, 920);
     BuildUi();
     LoadEntityDefinitions(initial_config);
+    LoadGlobalRemapRules();
     UpdatePatchActionsState();
 
     if (!initial_config.empty() && std::filesystem::exists(initial_config)) {
@@ -160,6 +172,10 @@ void MainWindow::BuildUi() {
             this, &MainWindow::OnPropertySetRequested);
     connect(entity_inspector_dock_, &EntityInspectorDock::propertyRemoveRequested,
             this, &MainWindow::OnPropertyRemoveRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::npcDispositionChanged,
+            this, &MainWindow::OnNpcDispositionChanged);
+    connect(entity_inspector_dock_, &EntityInspectorDock::npcImmortalChanged,
+            this, &MainWindow::OnNpcImmortalChanged);
     connect(entity_inspector_dock_, &EntityInspectorDock::moveToCameraRequested,
             this, &MainWindow::OnMoveToCameraRequested);
     connect(entity_inspector_dock_, &EntityInspectorDock::snapToFloorRequested,
@@ -181,7 +197,7 @@ void MainWindow::BuildUi() {
                 entity_inspector_dock_->UpdateEntityBoxes(boxes);
                 if (current_map_) {
                     const QString mode_tag = preview_original_ ? "[ORIGINAL]" : "[PATCHED]";
-                    last_map_stats_text_ =
+                    QString stats =
                         QString("%1 %2 | %3 tris | Entities: %4 (%5 models, %6 missing) | Links: %7 (%8 broken)")
                             .arg(mode_tag)
                             .arg(QString::fromStdString(current_map_path_))
@@ -191,6 +207,10 @@ void MainWindow::BuildUi() {
                             .arg(summary.missing_entities)
                             .arg(current_links_count_)
                             .arg(current_broken_links_count_);
+                    if (!preview_original_ && current_applied_.remapped_count > 0) {
+                        stats += QString(" | Remapped: %1").arg(current_applied_.remapped_count);
+                    }
+                    last_map_stats_text_ = stats;
                     if (workspace_tabs_->currentIndex() == TabMapViewer) {
                         map_stats_label_->setText(last_map_stats_text_);
                     }
@@ -308,6 +328,12 @@ void MainWindow::BuildUi() {
     viewport_toolbar_->addWidget(cat_button);
 
     viewport_toolbar_->addSeparator();
+
+    global_remap_action_ = new QAction("Remap...", this);
+    global_remap_action_->setToolTip("Edit global entity replacement rules & NPC behavior (remap_rules.json, Ctrl+R)");
+    global_remap_action_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_R));
+    connect(global_remap_action_, &QAction::triggered, this, &MainWindow::OpenGlobalRemapDialog);
+    viewport_toolbar_->addAction(global_remap_action_);
 
     before_after_combo_ = new QComboBox(viewport_toolbar_);
     before_after_combo_->addItem("Patched", false);
@@ -468,14 +494,28 @@ void MainWindow::BuildUi() {
     // Меню Patch
     patch_menu_ = menuBar()->addMenu("&Patch");
 
-    save_patch_action_ = patch_menu_->addAction("&Save Override Patch");
+    patch_menu_->addAction(global_remap_action_);
+
+    toggle_global_remap_action_ = patch_menu_->addAction("Enable &Global Remap Rules (Layer 1)");
+    toggle_global_remap_action_->setCheckable(true);
+    toggle_global_remap_action_->setChecked(global_remap_enabled_);
+    connect(toggle_global_remap_action_, &QAction::toggled, this, [this](bool checked) {
+        global_remap_enabled_ = checked;
+        if (current_map_ && !preview_original_) {
+            RebuildActiveEntities(true);
+        }
+    });
+
+    patch_menu_->addSeparator();
+
+    save_patch_action_ = patch_menu_->addAction("&Save Map Override Patch");
     save_patch_action_->setShortcut(QKeySequence::Save);
     connect(save_patch_action_, &QAction::triggered, this, &MainWindow::SaveCurrentPatch);
 
-    save_patch_as_action_ = patch_menu_->addAction("Save Override Patch &As...");
+    save_patch_as_action_ = patch_menu_->addAction("Save Map Override Patch &As...");
     connect(save_patch_as_action_, &QAction::triggered, this, &MainWindow::SaveCurrentPatchAs);
 
-    load_patch_action_ = patch_menu_->addAction("&Load Override Patch...");
+    load_patch_action_ = patch_menu_->addAction("&Load Map Override Patch...");
     connect(load_patch_action_, &QAction::triggered, this, &MainWindow::LoadPatchFromDialog);
 
     export_ent_action_ = patch_menu_->addAction("&Export Active Entities (.ent)...");
@@ -490,7 +530,7 @@ void MainWindow::BuildUi() {
 
     patch_menu_->addSeparator();
 
-    clear_patch_action_ = patch_menu_->addAction("&Clear All Patch Changes...");
+    clear_patch_action_ = patch_menu_->addAction("&Clear Map Patch Changes...");
     connect(clear_patch_action_, &QAction::triggered, this, &MainWindow::ClearCurrentPatch);
 
     // --- Статус-бар ---
@@ -649,6 +689,87 @@ void MainWindow::LoadEntityDefinitions(const std::filesystem::path& config_hint)
     }
 }
 
+std::filesystem::path MainWindow::DefaultRemapRulesPath() const {
+    if (!workspace_output_dir_.empty()) {
+        return workspace_output_dir_ / "remap_rules.json";
+    }
+    return std::filesystem::current_path() / "overrides" / "remap_rules.json";
+}
+
+void MainWindow::LoadGlobalRemapRules() {
+    global_remap_rules_.Clear();
+    const auto path = DefaultRemapRulesPath();
+    if (!std::filesystem::exists(path)) {
+        return;
+    }
+    try {
+        global_remap_rules_ = patches::GlobalRemapRules::LoadFromFile(path);
+        statusBar()->showMessage(
+            QString("Loaded %1 global remap rule(s) from %2")
+                .arg(global_remap_rules_.Rules().size())
+                .arg(PathToQString(path)),
+            5000);
+    } catch (const std::exception& ex) {
+        statusBar()->showMessage(
+            QString("Failed to load remap_rules.json: %1").arg(QString::fromUtf8(ex.what())), 5000);
+    }
+}
+
+const patches::GlobalRemapRules* MainWindow::ActiveGlobalRemapRules() const noexcept {
+    if (!global_remap_enabled_ || !global_remap_rules_.HasActiveRules()) {
+        return nullptr;
+    }
+    return &global_remap_rules_;
+}
+
+void MainWindow::OpenGlobalRemapDialog() {
+    const auto saved_backup = global_remap_rules_;
+    const auto save_path = DefaultRemapRulesPath();
+    const std::vector<bsp::Entity> empty_ents;
+    const auto& base_ents = current_map_ ? current_map_->entities : empty_ents;
+    const std::string stem = current_map_ ? current_patch_.map_name : std::string{};
+
+    GlobalRemapDialog dlg(global_remap_rules_, base_ents, stem, save_path, this);
+
+    bool preview_applied = false;
+    connect(&dlg, &GlobalRemapDialog::applyPreviewRequested, this,
+            [this, &preview_applied](const patches::GlobalRemapRules& preview_rules) {
+                global_remap_rules_ = preview_rules;
+                preview_applied = true;
+                if (preview_original_) {
+                    SetPreviewOriginalMode(false);
+                } else if (current_map_) {
+                    RebuildActiveEntities(true);
+                }
+            });
+
+    if (dlg.exec() == QDialog::Accepted) {
+        global_remap_rules_ = dlg.Rules();
+        try {
+            global_remap_rules_.SaveToFile(save_path);
+            if (!global_remap_enabled_) {
+                global_remap_enabled_ = true;
+                QSignalBlocker b(toggle_global_remap_action_);
+                toggle_global_remap_action_->setChecked(true);
+            }
+            if (preview_original_) {
+                SetPreviewOriginalMode(false);
+            } else if (current_map_) {
+                RebuildActiveEntities(true);
+            }
+            statusBar()->showMessage("Saved global remap rules: " + PathToQString(save_path), 5000);
+        } catch (const std::exception& ex) {
+            QMessageBox::warning(this, "Save Remap Rules Failed", QString::fromUtf8(ex.what()));
+        }
+    } else if (preview_applied) {
+        // Пользователь нажал Cancel после Apply Preview — возвращаем сохранённое состояние
+        global_remap_rules_ = saved_backup;
+        if (current_map_) {
+            RebuildActiveEntities(true);
+        }
+    }
+}
+
 void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
     if (!MaybeSaveDirtyPatch()) {
         return;
@@ -657,6 +778,7 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
     try {
         const auto cfg = config::ResourceConfig::LoadFromFile(config_path);
         workspace_output_dir_ = cfg.workspace_output_dir;
+        LoadGlobalRemapRules();
 
         vfs::VirtualFileSystem new_vfs;
         const auto report = new_vfs.MountFromConfig(cfg);
@@ -715,7 +837,7 @@ std::filesystem::path MainWindow::DefaultPatchPathForMap(std::string_view virtua
     if (!workspace_output_dir_.empty()) {
         return workspace_output_dir_ / "maps" / filename;
     }
-    return std::filesystem::current_path() / "overrides" / filename;
+    return std::filesystem::current_path() / "overrides" / "maps" / filename;
 }
 
 bool MainWindow::MaybeSaveDirtyPatch() {
@@ -851,7 +973,7 @@ void MainWindow::ExportCurrentEntFile() {
     }
 
     try {
-        const auto patched = current_patch_.ApplyTo(*current_map_);
+        const auto patched = current_patch_.ApplyTo(*current_map_, ActiveGlobalRemapRules());
         patches::MapOverridePatch::SaveEntFile(
             std::filesystem::path(chosen.toStdU16String()), patched.active_entities);
         statusBar()->showMessage("Exported .ent file: " + chosen, 5000);
@@ -970,7 +1092,7 @@ void MainWindow::RebuildActiveEntities(bool preserve_selection, int force_select
         }
         current_applied_ = std::move(orig);
     } else {
-        current_applied_ = current_patch_.ApplyTo(*current_map_);
+        current_applied_ = current_patch_.ApplyTo(*current_map_, ActiveGlobalRemapRules());
     }
 
     auto graph = bsp::EntityLogicGraph::Build(*current_map_, current_applied_.active_entities);
@@ -1005,11 +1127,16 @@ void MainWindow::UpdateWindowTitle() {
     QString title = QString("Dequake Studio — %1").arg(QString::fromStdString(current_map_path_));
     if (preview_original_) {
         title += " [ORIGINAL]";
-    } else if (current_patch_.HasChanges()) {
-        title += QString(" [Patch: +%1 ~%2 -%3]")
-        .arg(current_patch_.AddedCount())
-            .arg(current_patch_.ModifiedCount())
-            .arg(current_patch_.DeletedCount());
+    } else {
+        if (current_applied_.remapped_count > 0) {
+            title += QString(" [Remap: %1]").arg(current_applied_.remapped_count);
+        }
+        if (current_patch_.HasChanges()) {
+            title += QString(" [Patch: +%1 ~%2 -%3]")
+            .arg(current_patch_.AddedCount())
+                .arg(current_patch_.ModifiedCount())
+                .arg(current_patch_.DeletedCount());
+        }
     }
     if (patch_dirty_) {
         title += " *";
@@ -1062,8 +1189,17 @@ void MainWindow::OnPropertySetRequested(int entity_index, const QString& key, co
     if (!current_map_ || preview_original_) {
         return;
     }
+
+    const bsp::Entity* base = FindBaseEntity(entity_index);
+    bool keep_identical = false;
+    if (base && key.compare("classname", Qt::CaseInsensitive) == 0 && ActiveGlobalRemapRules()) {
+        if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
+            keep_identical = (rule->action == patches::RemapAction::Replace && !rule->to_classname.empty());
+        }
+    }
+
     current_patch_.SetProperty(
-        entity_index, FindBaseEntity(entity_index), key.toStdString(), value.toStdString());
+        entity_index, base, key.toStdString(), value.toStdString(), keep_identical);
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 }
@@ -1073,6 +1209,70 @@ void MainWindow::OnPropertyRemoveRequested(int entity_index, const QString& key)
         return;
     }
     current_patch_.RemoveProperty(entity_index, FindBaseEntity(entity_index), key.toStdString());
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+}
+
+void MainWindow::OnNpcDispositionChanged(int entity_index, const QString& disposition) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+
+    const bsp::Entity* base = FindBaseEntity(entity_index);
+    const std::string disp_str = disposition.trimmed().toLower().toStdString();
+
+    bool global_sets_disposition = false;
+    if (base && ActiveGlobalRemapRules()) {
+        if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
+            global_sets_disposition =
+                (rule->action == patches::RemapAction::Replace) &&
+                (rule->disposition != patches::NpcDisposition::Default);
+        }
+    }
+
+    if (disp_str.empty() || disp_str == "default") {
+        if (global_sets_disposition) {
+            // Явно перекрываем глобальное правило возвратом к ванильному поведению для этой сущности
+            current_patch_.SetProperty(entity_index, base, "dequake_disposition", "default");
+        } else {
+            current_patch_.RemoveProperty(entity_index, base, "dequake_disposition");
+        }
+    } else {
+        current_patch_.SetProperty(entity_index, base, "dequake_disposition", disp_str);
+    }
+
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+}
+
+void MainWindow::OnNpcImmortalChanged(int entity_index, bool immortal) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+
+    const bsp::Entity* base = FindBaseEntity(entity_index);
+
+    bool global_sets_immortal = false;
+    if (base && ActiveGlobalRemapRules()) {
+        if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
+            if (rule->action == patches::RemapAction::Replace) {
+                if (const auto it = rule->set_properties.find("dequake_immortal");
+                    it != rule->set_properties.end()) {
+                    global_sets_immortal = IsTrueString(it->second);
+                }
+            }
+        }
+    }
+
+    if (immortal) {
+        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "1");
+    } else if (global_sets_immortal) {
+        // Явно отключаем неуязвимость, заданную глобальным правилом, только для этой сущности
+        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "0");
+    } else {
+        current_patch_.RemoveProperty(entity_index, base, "dequake_immortal");
+    }
+
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 }

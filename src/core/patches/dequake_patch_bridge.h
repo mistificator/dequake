@@ -6,25 +6,45 @@
 extern "C" {
 #endif
 
+typedef enum DequakeDisposition {
+    DEQUAKE_DISP_DEFAULT  = 0,
+    DEQUAKE_DISP_HOSTILE  = 1,
+    DEQUAKE_DISP_PASSIVE  = 2,
+    DEQUAKE_DISP_NEUTRAL  = 3,
+    DEQUAKE_DISP_FRIENDLY = 4
+} DequakeDisposition;
+
+typedef struct DequakeEntityDirective {
+    char classname[64];
+    float origin[3];
+    int has_origin;
+    int disposition;     /* DequakeDisposition */
+    int has_disposition;
+    int immortal;
+    int has_immortal;
+    char model2[128];    /* Пустая строка при has_model2 != 0 -> явно без оружия */
+    int has_model2;
+    char player_skin[96]; /* Формат "female/athena", "cyborg/oni911", "male/grunt" */
+    int has_player_skin;
+} DequakeEntityDirective;
+
 typedef struct DequakePatchResult {
     int patch_found;
     int patch_applied;
     char* patched_entities;    /* NULL, если патч не применён; освобождать через dequake_free_patch_result */
     size_t patched_length;
-    char* resolved_patch_path; /* UTF-8 путь к найденному .override.json или NULL */
+    char* resolved_patch_path; /* UTF-8 путь к найденному .override.json (или remap_rules.json) или NULL */
     char* log_message;         /* Готовое сообщение для консоли Quake II (gi.dprintf / gi.Com_Print) */
     size_t original_count;
     size_t final_count;
+    size_t remapped_count;
     size_t modified_count;
     size_t added_count;
     size_t deleted_count;
+    DequakeEntityDirective* directives;
+    size_t directive_count;
 } DequakePatchResult;
 
-/*
- * Ищет <mapname>.override.json в массиве каталогов search_dirs (по порядку приоритета)
- * и применяет дельта-патч к сырой строке LUMP_ENTITIES из SpawnEntities().
- * Возвращает 1, если патч успешно применён (out_result->patched_entities != NULL), иначе 0.
- */
 int dequake_patch_entities(
     const char* mapname,
     const char* entities_in,
@@ -34,10 +54,6 @@ int dequake_patch_entities(
 
 void dequake_free_patch_result(DequakePatchResult* result);
 
-/*
- * Возвращает UTF-8 каталог, в котором лежит DLL, содержащая адрес symbol_in_dll.
- * Возвращает 1 при успехе, 0 при ошибке.
- */
 int dequake_get_module_dir(
     const void* symbol_in_dll,
     char* out_utf8,
