@@ -13,14 +13,16 @@ namespace {
 
 using SpawnEntitiesFn = void (*)(const char* mapname, const char* entstring, const char* spawnpoint);
 
-game_import_t* s_import = nullptr;
+game_import_t s_import{};
+bool s_has_import = false;
 SpawnEntitiesFn s_orig_spawn_entities = nullptr;
 cvar_t* s_overrides_cvar = nullptr;
+cvar_t* s_game_cvar = nullptr;
 char s_dll_dir[1024]{};
 
 void DequakePrint(const char* msg) {
-    if (s_import && s_import->Com_Print && msg && msg[0] != '\0') {
-        s_import->Com_Print(msg);
+    if (s_has_import && s_import.Com_Print && msg && msg[0] != '\0') {
+        s_import.Com_Print(msg);
     }
 }
 
@@ -38,11 +40,8 @@ void Dequake_SpawnEntities(const char* mapname, const char* entstring, const cha
     if (s_dll_dir[0] != '\0') {
         search_dirs[dir_count++] = s_dll_dir;
     }
-    if (s_import && s_import->cvar) {
-        if (cvar_t* game_cv = s_import->cvar("game", "", static_cast<cvar_flags_t>(0));
-            game_cv && game_cv->string && game_cv->string[0] != '\0') {
-            search_dirs[dir_count++] = game_cv->string;
-        }
+    if (s_game_cvar && s_game_cvar->string && s_game_cvar->string[0] != '\0') {
+        search_dirs[dir_count++] = s_game_cvar->string;
     }
 
     DequakePatchResult res{};
@@ -60,7 +59,15 @@ void Dequake_SpawnEntities(const char* mapname, const char* entstring, const cha
 } // namespace
 
 extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) {
-    s_import = import;
+    s_has_import = false;
+    s_overrides_cvar = nullptr;
+    s_game_cvar = nullptr;
+
+    if (import) {
+        s_import = *import;
+        s_has_import = true;
+    }
+
     dequake_get_module_dir(reinterpret_cast<const void*>(&GetGameAPI), s_dll_dir, sizeof(s_dll_dir));
 
     game_export_t* ge = DequakeUpstream_GetGameAPI(import);
@@ -68,8 +75,9 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
         return nullptr;
     }
 
-    if (import && import->cvar) {
-        s_overrides_cvar = import->cvar("dequake_overrides", "", static_cast<cvar_flags_t>(0));
+    if (s_has_import && s_import.cvar) {
+        s_overrides_cvar = s_import.cvar("dequake_overrides", "", static_cast<cvar_flags_t>(0));
+        s_game_cvar = s_import.cvar("game", "", static_cast<cvar_flags_t>(0));
     }
 
     if (ge->SpawnEntities && ge->SpawnEntities != &Dequake_SpawnEntities) {

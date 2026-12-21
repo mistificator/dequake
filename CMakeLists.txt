@@ -68,6 +68,7 @@ add_subdirectory(src/core)
 add_subdirectory(src/render)
 add_subdirectory(src/app)
 add_subdirectory(src/game_rerelease)
+add_subdirectory(src/game_classic)
 
 add_subdirectory(tests/vfs_cli)
 add_subdirectory(tests/bsp_cli)
