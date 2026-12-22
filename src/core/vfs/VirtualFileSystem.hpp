@@ -21,8 +21,14 @@ struct MountReport {
 class VirtualFileSystem {
 public:
     // Последний смонтированный источник имеет наивысший приоритет
-    void Mount(std::unique_ptr<IArchive> archive, std::string virtual_prefix = {});
+    void Mount(std::unique_ptr<IArchive> archive, std::string virtual_prefix = {}, std::string layer_tag = {});
     MountReport MountFromConfig(const config::ResourceConfig& cfg);
+
+    // Монтирует (или обновляет на месте без пересборки архивов) динамическую папку поверх всех слоёв
+    bool MountOrRefreshDirectory(
+        std::string layer_tag,
+        const std::filesystem::path& dir_path,
+        std::string virtual_prefix = {});
 
     bool Exists(std::string_view path) const;
     std::string FindMountPrefix(std::string_view path) const;
@@ -45,6 +51,7 @@ public:
 
 private:
     struct MountedLayer {
+        std::string tag; // Опциональный тег для точечного обновления слоя (напр. "workspace")
         std::unique_ptr<IArchive> archive;
         std::string prefix; // Пусто или оканчивается на '/'
     };
@@ -58,7 +65,7 @@ private:
 
     std::vector<MountedLayer> layers_;
 
-    // Кэш индекса (сбрасывается только при вызове Mount)
+    // Кэш индекса (сбрасывается при Mount / MountOrRefreshDirectory)
     mutable bool index_dirty_ = true;
     mutable std::vector<FileEntry> cached_files_;
     mutable std::unordered_map<std::string, std::vector<std::size_t>> ext_index_;

@@ -12,7 +12,6 @@ namespace dequake::models {
 
 namespace {
 
-// Удаляет блочные комментарии /* ... */ и строчные // ...
 std::string StripComments(std::string_view text) {
     std::string out;
     out.reserve(text.size());
@@ -115,7 +114,6 @@ RtcwAnimConfig RtcwAnimConfig::Parse(std::string_view text, std::string source_v
                                 }
                             }
 
-                            // Защита от дублей имён клипов в одном wolfanim.cfg
                             if (!seen_names.insert(key).second) {
                                 int suffix = 2;
                                 std::string unique_key;
@@ -158,13 +156,28 @@ std::optional<RtcwAnimConfig> RtcwAnimConfig::LoadForModel(
         return cfg;
     }
 
-    // Некоторые варианты персонажей RTCW используют wolfanim.cfg из родительской папки
     if (dir.size() >= 2U) {
         const std::string_view trimmed(dir.data(), dir.size() - 1U);
         const std::string parent_dir = util::ParentDir(trimmed);
         if (!parent_dir.empty() && parent_dir != dir) {
             if (auto cfg = try_read(parent_dir + "wolfanim.cfg")) {
                 return cfg;
+            }
+        }
+    }
+
+    // Фоллбэк для сюжетных персонажей RTCW (deathshead1, blackguard, helga и др.),
+    // которые делят скелет и таблицу анимаций с infantryss
+    if (const std::size_t players_pos = dir.find("models/players/"); players_pos != std::string::npos) {
+        const std::string players_root = dir.substr(0, players_pos + 15U);
+        if (auto cfg = try_read(players_root + "infantryss/wolfanim.cfg")) {
+            return cfg;
+        }
+        for (const auto& entry : vfs.FindInDirectory(players_root, ".cfg", true)) {
+            if (util::FileName(entry.virtual_path) == "wolfanim.cfg") {
+                if (auto cfg = try_read(entry.virtual_path)) {
+                    return cfg;
+                }
             }
         }
     }

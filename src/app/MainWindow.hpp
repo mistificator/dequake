@@ -63,6 +63,9 @@ private:
     void BuildUi();
     void LoadEntityDefinitions(const std::filesystem::path& config_hint = {});
     std::size_t RefreshVfsCatalogs();
+    void OnActorBaked(const QString& output_root_dir,
+                      const QString& actor_id,
+                      const QString& baked_model_vpath);
     void LoadConfig(const std::filesystem::path& config_path);
     void PopulateMapList(const QString& filter = {});
     void OpenMap(const std::string& virtual_path);

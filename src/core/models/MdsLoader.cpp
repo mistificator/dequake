@@ -130,10 +130,14 @@ struct ParsedSurface {
     std::vector<std::uint32_t> indices;
 };
 
-// В RTCW (tr_animation.c) AnglesToAxis кладёт forward/left/up в СТРОКИ mat[0..2],
-// а LocalMatrixTransformVector вычисляет out[r] = dot(mat[r], in) (row-major mat * in).
-// В column-major GLM (индексация m[col][row]) это соответствует записи forward/left/up по строкам.
-glm::mat3 QuakeAnglesToMat3(float pitch_deg, float yaw_deg, float roll_deg) noexcept {
+struct ResolvedMdsTag {
+    std::string name_lower;
+    std::size_t bone_index = 0;
+};
+
+// В RTCW (tr_animation.c) AnglesToAxis кладёт forward/left/up в СТРОКИ bone->matrix[0..2],
+// а для вершин LocalMatrixTransformVector вычисляет out[r] = dot(mat[r], offset) (M_bone = R^T).
+glm::mat3 QuakeAnglesToBoneMat3(float pitch_deg, float yaw_deg, float roll_deg) noexcept {
     const float p = glm::radians(pitch_deg);
     const float y = glm::radians(yaw_deg);
     const float r = glm::radians(roll_deg);
@@ -151,6 +155,14 @@ glm::mat3 QuakeAnglesToMat3(float pitch_deg, float yaw_deg, float roll_deg) noex
     m[1] = glm::vec3(forward.y, left.y, up.y);
     m[2] = glm::vec3(forward.z, left.z, up.z);
     return m;
+}
+
+// В R_GetBoneTag строки bone->matrix[0..2] копируются в tag->axis[0..2], где при стыковке
+// head.mdc / weapon.mdc они действуют как СТОЛБЦЫ базиса (M_tag = R = transpose(M_bone)).
+glm::mat4 BoneMatrixToTagMatrix(const glm::mat4& bone_model_mat) noexcept {
+    glm::mat4 tag(glm::transpose(glm::mat3(bone_model_mat)));
+    tag[3] = bone_model_mat[3];
+    return tag;
 }
 
 glm::vec3 QuakeAnglesToForward(float pitch_deg, float yaw_deg) noexcept {
@@ -210,7 +222,6 @@ void NormalizeBoneWeights(ModelVertex& v) noexcept {
     }
 }
 
-// Распаковывает модельные матрицы всех костей для одного кадра MDS (с защитой от произвольного порядка parent)
 void ComputeFrameBoneMatrices(
     const RawMdsFrameHeader& fhdr,
     const std::vector<RawMdsBoneFrameCompressed>& raw_bf,
@@ -218,7 +229,7 @@ void ComputeFrameBoneMatrices(
     std::vector<glm::mat4>& out_model_mats) {
     const std::size_t nb = bone_infos.size();
     out_model_mats.assign(nb, glm::mat4(1.0f));
-    std::vector<std::uint8_t> state(nb, 0); // 0 = не вычислен, 1 = в процессе, 2 = готов
+    std::vector<std::uint8_t> state(nb, 0);
 
     auto resolve_bone = [&](auto&& self, std::size_t b) -> const glm::mat4& {
         if (state[b] == 2) {
@@ -229,7 +240,7 @@ void ComputeFrameBoneMatrices(
         const auto& bi = bone_infos[b];
         const auto& bf = raw_bf[b];
 
-        const glm::mat3 rot = QuakeAnglesToMat3(
+        const glm::mat3 rot = QuakeAnglesToBoneMat3(
             static_cast<float>(bf.angles[0]) * kShortToDeg,
             static_cast<float>(bf.angles[1]) * kShortToDeg,
             static_cast<float>(bf.angles[2]) * kShortToDeg);
@@ -256,7 +267,6 @@ void ComputeFrameBoneMatrices(
     }
 }
 
-// Подбирает кадр, ближайший к исходной bind-позе (минимальная невязка между весами вершин)
 std::size_t ChooseBestReferenceFrame(
     const std::vector<std::vector<glm::mat4>>& all_frame_mats,
     const std::vector<ParsedSurface>& surfaces,
@@ -266,7 +276,6 @@ std::size_t ChooseBestReferenceFrame(
         return 0;
     }
 
-    // Собираем небольшое множество кандидатов: кадр 0, начала idle/stand клипов и равномерную выборку
     std::vector<std::size_t> candidates;
     candidates.push_back(0);
 
@@ -289,7 +298,6 @@ std::size_t ChooseBestReferenceFrame(
     std::sort(candidates.begin(), candidates.end());
     candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 
-    // Проверяем невязку на многовесовых вершинах (до 256 вершин достаточно для точной оценки)
     std::vector<const ParsedVertex*> sample_verts;
     for (const auto& s : surfaces) {
         for (const auto& v : s.vertices) {
@@ -359,8 +367,11 @@ AnimationClip BuildSkeletalClip(
     bool reversed,
     const std::vector<std::string>& bone_node_names,
     const std::vector<RawMdsBoneInfo>& bone_infos,
+    const std::vector<ResolvedMdsTag>& resolved_tags,
     const std::vector<std::vector<glm::mat4>>& all_frame_mats) {
     const std::size_t nb = bone_infos.size();
+    const std::size_t nt = resolved_tags.size();
+    const std::size_t total_channels = nb + nt;
 
     AnimationClip clip;
     clip.name = std::move(name);
@@ -375,7 +386,7 @@ AnimationClip BuildSkeletalClip(
     const std::uint32_t key_count = add_loop_wrap ? (frame_count + 1U) : frame_count;
     clip.duration_ticks = (key_count > 1U) ? static_cast<double>(key_count - 1U) : 0.0;
 
-    clip.channels.resize(nb);
+    clip.channels.resize(total_channels);
     for (std::size_t b = 0; b < nb; ++b) {
         auto& ch = clip.channels[b];
         ch.node_name = bone_node_names[b];
@@ -383,27 +394,54 @@ AnimationClip BuildSkeletalClip(
         ch.rotation_keys.reserve(key_count);
         ch.scale_keys.push_back(VecKey{ 0.0, glm::vec3(1.0f) });
     }
+    for (std::size_t t = 0; t < nt; ++t) {
+        auto& ch = clip.channels[nb + t];
+        ch.node_name = resolved_tags[t].name_lower;
+        ch.position_keys.reserve(key_count);
+        ch.rotation_keys.reserve(key_count);
+        ch.scale_keys.push_back(VecKey{ 0.0, glm::vec3(1.0f) });
+    }
 
-    std::vector<glm::quat> prev_rot(nb, glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
-    std::vector<bool> has_prev(nb, false);
+    std::vector<glm::quat> prev_rot(total_channels, glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+    std::vector<bool> has_prev(total_channels, false);
 
     auto append_frame_key = [&](std::size_t src_frame, double tick_time) {
         const auto& mats = all_frame_mats[src_frame];
+
+        // 1. Каналы костей скелета (в локальном пространстве родителя)
         for (std::size_t b = 0; b < nb; ++b) {
             const int parent = bone_infos[b].parent;
             const glm::mat4 local = (parent >= 0 && static_cast<std::size_t>(parent) < nb)
-                ? (InvertRigidTransform(mats[static_cast<std::size_t>(parent)]) * mats[b])
-                : mats[b];
+                                        ? (InvertRigidTransform(mats[static_cast<std::size_t>(parent)]) * mats[b])
+                                        : mats[b];
 
             const glm::vec3 pos = glm::vec3(local[3]);
             glm::quat rot = glm::normalize(glm::quat_cast(glm::mat3(local)));
             if (has_prev[b] && glm::dot(prev_rot[b], rot) < 0.0f) {
-                rot = -rot; // Кратчайшая дуга для SLERP без переворота на 360°
+                rot = -rot;
             }
             prev_rot[b] = rot;
             has_prev[b] = true;
 
             auto& ch = clip.channels[b];
+            ch.position_keys.push_back(VecKey{ tick_time, pos });
+            ch.rotation_keys.push_back(QuatKey{ tick_time, rot });
+        }
+
+        // 2. Каналы корневых тегов стыковки (с транспонированным базисом M_tag = R = M_bone^T)
+        for (std::size_t t = 0; t < nt; ++t) {
+            const std::size_t ch_idx = nb + t;
+            const glm::mat4 tag_mat = BoneMatrixToTagMatrix(mats[resolved_tags[t].bone_index]);
+
+            const glm::vec3 pos = glm::vec3(tag_mat[3]);
+            glm::quat rot = glm::normalize(glm::quat_cast(glm::mat3(tag_mat)));
+            if (has_prev[ch_idx] && glm::dot(prev_rot[ch_idx], rot) < 0.0f) {
+                rot = -rot;
+            }
+            prev_rot[ch_idx] = rot;
+            has_prev[ch_idx] = true;
+
+            auto& ch = clip.channels[ch_idx];
             ch.position_keys.push_back(VecKey{ tick_time, pos });
             ch.rotation_keys.push_back(QuatKey{ tick_time, rot });
         }
@@ -416,8 +454,8 @@ AnimationClip BuildSkeletalClip(
 
     if (add_loop_wrap) {
         const std::uint32_t wrap_local = reversed
-            ? (looping_frames - 1U)
-            : (frame_count - looping_frames);
+                                             ? (looping_frames - 1U)
+                                             : (frame_count - looping_frames);
         append_frame_key(static_cast<std::size_t>(start_frame + wrap_local), static_cast<double>(frame_count));
     }
 
@@ -461,6 +499,27 @@ ModelAsset MdsLoader::Parse(
             static_cast<std::size_t>(hdr.ofs_tags),
             num_tags * sizeof(RawMdsTag));
         raw_tags = tags_reader.ReadArray<RawMdsTag>(num_tags);
+    }
+
+    // Формируем дедуплицированный список тегов (из таблицы mdsTag_t и костей с префиксом tag_)
+    std::vector<ResolvedMdsTag> resolved_tags;
+    std::unordered_set<std::string> tag_names_lower;
+    for (const auto& rt : raw_tags) {
+        if (rt.bone_index < 0 || static_cast<std::size_t>(rt.bone_index) >= num_bones) {
+            continue;
+        }
+        const std::string tag_raw(rt.name, ::strnlen(rt.name, sizeof(rt.name)));
+        const std::string tag_lower = util::ToLowerTrimmed(tag_raw);
+        if (!tag_lower.empty() && tag_names_lower.insert(tag_lower).second) {
+            resolved_tags.push_back(ResolvedMdsTag{ tag_lower, static_cast<std::size_t>(rt.bone_index) });
+        }
+    }
+    for (std::size_t b = 0; b < num_bones; ++b) {
+        const std::string bname(bone_infos[b].name, ::strnlen(bone_infos[b].name, sizeof(bone_infos[b].name)));
+        const std::string lower = util::ToLowerTrimmed(bname);
+        if (lower.starts_with("tag_") && tag_names_lower.insert(lower).second) {
+            resolved_tags.push_back(ResolvedMdsTag{ lower, b });
+        }
     }
 
     // 3. Распаковываем матрицы костей для всех кадров
@@ -527,7 +586,7 @@ ModelAsset MdsLoader::Parse(
                     t.indexes[2] < 0 || t.indexes[2] >= shdr.num_verts) {
                     continue;
                 }
-                // В RTCW (как и в Q2/Q3) лицевая грань CW -> разворачиваем в OpenGL CCW (0, 2, 1)
+                // CW -> OpenGL CCW (0, 2, 1)
                 ps.indices.push_back(static_cast<std::uint32_t>(t.indexes[0]));
                 ps.indices.push_back(static_cast<std::uint32_t>(t.indexes[2]));
                 ps.indices.push_back(static_cast<std::uint32_t>(t.indexes[1]));
@@ -547,14 +606,14 @@ ModelAsset MdsLoader::Parse(
     asset.format = ModelFormat::Mds;
     asset.global_inverse_transform = glm::mat4(1.0f);
     asset.torso_parent_bone = (hdr.torso_parent >= 0 && static_cast<std::size_t>(hdr.torso_parent) < num_bones)
-        ? hdr.torso_parent
-        : -1;
+                                  ? hdr.torso_parent
+                                  : -1;
 
-    // Кости и узлы иерархии (обеспечиваем уникальные имена узлов для каналов анимации)
+    // Узлы костей скелета (зарезервируем имена тегов для отдельных корневых узлов с транспонированным базисом)
     asset.bones.reserve(num_bones);
-    asset.nodes.reserve(num_bones + num_tags);
+    asset.nodes.reserve(num_bones + resolved_tags.size());
     std::vector<std::string> bone_node_names(num_bones);
-    std::unordered_set<std::string> used_node_names;
+    std::unordered_set<std::string> used_node_names = tag_names_lower;
 
     for (std::size_t b = 0; b < num_bones; ++b) {
         const auto& bi = bone_infos[b];
@@ -564,7 +623,7 @@ ModelAsset MdsLoader::Parse(
         }
         std::string unique_name = bname;
         if (!used_node_names.insert(util::ToLowerAscii(unique_name)).second) {
-            unique_name = bname + "_" + std::to_string(b);
+            unique_name = bname + "_bone_" + std::to_string(b);
             used_node_names.insert(util::ToLowerAscii(unique_name));
         }
         bone_node_names[b] = unique_name;
@@ -580,10 +639,10 @@ ModelAsset MdsLoader::Parse(
         node.name = unique_name;
         node.parent_index = (bi.parent >= 0 && static_cast<std::size_t>(bi.parent) < num_bones) ? bi.parent : -1;
         node.bone_index = static_cast<int>(b);
-        node.is_tag = util::ToLowerAscii(unique_name).starts_with("tag_");
+        node.is_tag = false;
         node.local_transform = (node.parent_index >= 0)
-            ? (InvertRigidTransform(ref_mats[static_cast<std::size_t>(node.parent_index)]) * ref_mats[b])
-            : ref_mats[b];
+                                   ? (InvertRigidTransform(ref_mats[static_cast<std::size_t>(node.parent_index)]) * ref_mats[b])
+                                   : ref_mats[b];
         asset.nodes.push_back(std::move(node));
     }
 
@@ -594,33 +653,15 @@ ModelAsset MdsLoader::Parse(
         }
     }
 
-    // Регистрируем теги из mdsTag_t (без дублирования анимации, если кость уже носит это имя)
-    for (const auto& rt : raw_tags) {
-        if (rt.bone_index < 0 || static_cast<std::size_t>(rt.bone_index) >= num_bones) {
-            continue;
-        }
-        const std::string tag_raw(rt.name, ::strnlen(rt.name, sizeof(rt.name)));
-        const std::string tag_lower = util::ToLowerTrimmed(tag_raw);
-        if (tag_lower.empty()) {
-            continue;
-        }
-
-        const auto bidx = static_cast<std::size_t>(rt.bone_index);
-        if (util::EqualsIgnoreCase(asset.nodes[bidx].name, tag_lower)) {
-            asset.nodes[bidx].name = tag_lower;
-            asset.nodes[bidx].is_tag = true;
-            bone_node_names[bidx] = tag_lower;
-        } else {
-            const int tag_node_idx = static_cast<int>(asset.nodes.size());
-            ModelNode tag_node;
-            tag_node.name = tag_lower;
-            tag_node.parent_index = rt.bone_index;
-            tag_node.bone_index = -1;
-            tag_node.is_tag = true;
-            tag_node.local_transform = glm::mat4(1.0f);
-            asset.nodes.push_back(std::move(tag_node));
-            asset.nodes[bidx].children.push_back(tag_node_idx);
-        }
+    // Создаём корневые узлы тегов с истинной ориентацией R = transpose(M_bone)
+    for (const auto& rt : resolved_tags) {
+        ModelNode tag_node;
+        tag_node.name = rt.name_lower;
+        tag_node.parent_index = -1;
+        tag_node.bone_index = -1;
+        tag_node.is_tag = true;
+        tag_node.local_transform = BoneMatrixToTagMatrix(ref_mats[rt.bone_index]);
+        asset.nodes.push_back(std::move(tag_node));
     }
 
     // Материалы, меши и вершины в bind-позе референсного кадра
@@ -710,7 +751,7 @@ ModelAsset MdsLoader::Parse(
 
             asset.animations.push_back(BuildSkeletalClip(
                 e.name, first, count, loop, static_cast<double>(e.fps),
-                e.move_speed, e.reversed, bone_node_names, bone_infos, all_frame_mats));
+                e.move_speed, e.reversed, bone_node_names, bone_infos, resolved_tags, all_frame_mats));
         }
     }
 
@@ -718,7 +759,7 @@ ModelAsset MdsLoader::Parse(
         asset.animations.push_back(BuildSkeletalClip(
             "all_frames", 0U, static_cast<std::uint32_t>(num_frames),
             static_cast<std::uint32_t>(num_frames), 20.0, 0.0f, false,
-            bone_node_names, bone_infos, all_frame_mats));
+            bone_node_names, bone_infos, resolved_tags, all_frame_mats));
     }
 
     return asset;

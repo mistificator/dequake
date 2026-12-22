@@ -15,6 +15,8 @@ add_library(dequake_render STATIC
     RayPicker.cpp
     ModelAnimator.hpp
     ModelAnimator.cpp
+    ModelBaker.hpp
+    ModelBaker.cpp
     ModelRenderer.hpp
     ModelRenderer.cpp
     MapEntityScene.hpp

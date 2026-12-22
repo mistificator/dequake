@@ -1,6 +1,7 @@
 #pragma once
 
 #include "patches/GlobalRemapRules.hpp"
+#include "patches/dequake_patch_bridge.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -23,11 +24,17 @@ struct EntityRuntimeDirective {
     bool immortal = false;
     bool has_immortal = false;
 
-    std::string model2; // Пустая строка при has_model2 == true -> явно без оружия ("none")
+    std::string model2; // Пустая строка при has_model2 == true -> явно без оружия
     bool has_model2 = false;
 
     std::string player_skin; // Формат "male/grunt", "female/athena", "cyborg/oni911"
     bool has_player_skin = false;
+
+    std::string custom_model; // Запечённый MD2: "models/dequake/<actor_id>/tris.md2"
+    bool has_custom_model = false;
+
+    DequakeActorAnimLayout anim_layout{};
+    bool has_anim_layout = false;
 };
 
 struct EntityPatchReport {
@@ -50,6 +57,8 @@ struct EntityPatchReport {
     std::string error_message;
 };
 
+// Единая точка входа для игровой DLL: применяет remap_rules.json + <map>.override.json
+// и подгружает манифесты запечённых актёров models/dequake/<id>/actor.dqmodel.json
 class EntityPatchRuntime {
 public:
     static std::filesystem::path FindRemapRulesFile(

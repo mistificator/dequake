@@ -16,32 +16,57 @@ bool StartsWithPrefix(const char* str, const char* prefix) noexcept {
     return std::strncmp(str, prefix, len) == 0;
 }
 
-void SelectDeathAnim(DequakeActorAnim* anim, uint32_t seed) noexcept {
-    const uint32_t variant = seed % 3U;
-    if (variant == 0U) {
-        anim->frame = DEQ_PF_DEATH1_FIRST;
-        anim->end_frame = DEQ_PF_DEATH1_LAST;
-    } else if (variant == 1U) {
-        anim->frame = DEQ_PF_DEATH2_FIRST;
-        anim->end_frame = DEQ_PF_DEATH2_LAST;
-    } else {
-        anim->frame = DEQ_PF_DEATH3_FIRST;
-        anim->end_frame = DEQ_PF_DEATH3_LAST;
+void SanitizeRange(DequakeAnimRange& r) noexcept {
+    if (r.first < 0) {
+        r.first = 0;
+    }
+    if (r.last < r.first) {
+        r.last = r.first;
+    }
+    if (r.step_ms < 33 || r.step_ms > 1000) {
+        r.step_ms = 100;
     }
 }
 
-void SelectPainAnim(DequakeActorAnim* anim) noexcept {
-    const int p = anim->pain_cycle++ % 3;
-    if (p == 0) {
-        anim->frame = DEQ_PF_PAIN1_FIRST;
-        anim->end_frame = DEQ_PF_PAIN1_LAST;
-    } else if (p == 1) {
-        anim->frame = DEQ_PF_PAIN2_FIRST;
-        anim->end_frame = DEQ_PF_PAIN2_LAST;
-    } else {
-        anim->frame = DEQ_PF_PAIN3_FIRST;
-        anim->end_frame = DEQ_PF_PAIN3_LAST;
+void SanitizeLayout(DequakeActorAnimLayout& lay) noexcept {
+    SanitizeRange(lay.stand);
+    SanitizeRange(lay.walk);
+    SanitizeRange(lay.run);
+    SanitizeRange(lay.attack);
+
+    lay.pain_count = std::clamp(lay.pain_count, 0, 3);
+    for (int i = 0; i < lay.pain_count; ++i) {
+        SanitizeRange(lay.pain[i]);
     }
+
+    lay.death_count = std::clamp(lay.death_count, 0, 3);
+    for (int i = 0; i < lay.death_count; ++i) {
+        SanitizeRange(lay.death[i]);
+    }
+    if (lay.death_count == 0) {
+        lay.death[0] = lay.stand;
+        lay.death_count = 1;
+    }
+}
+
+void SelectDeathAnim(DequakeActorAnim* anim, uint32_t seed) noexcept {
+    const int count = std::max(1, anim->layout.death_count);
+    const int idx = static_cast<int>(seed % static_cast<uint32_t>(count));
+    anim->frame = anim->layout.death[idx].first;
+    anim->end_frame = anim->layout.death[idx].last;
+    anim->current_step_ms = anim->layout.death[idx].step_ms;
+    anim->state_anim_timer_ms = anim->current_step_ms;
+}
+
+void SelectPainAnim(DequakeActorAnim* anim) noexcept {
+    if (anim->layout.pain_count <= 0) {
+        return;
+    }
+    const int idx = (anim->pain_cycle++) % anim->layout.pain_count;
+    anim->frame = anim->layout.pain[idx].first;
+    anim->end_frame = anim->layout.pain[idx].last;
+    anim->current_step_ms = anim->layout.pain[idx].step_ms;
+    anim->state_anim_timer_ms = anim->current_step_ms;
 }
 
 } // namespace
@@ -162,28 +187,72 @@ int dequake_skin_pool_acquire(
     return slot;
 }
 
-void dequake_actor_anim_init(
+void dequake_actor_anim_default_layout(DequakeActorAnimLayout* out_layout) {
+    if (!out_layout) {
+        return;
+    }
+    std::memset(out_layout, 0, sizeof(*out_layout));
+    out_layout->is_custom = 0;
+    out_layout->stand   = { DEQ_PF_STAND_FIRST,  DEQ_PF_STAND_LAST,  100 };
+    out_layout->walk    = { DEQ_PF_RUN_FIRST,    DEQ_PF_RUN_LAST,    DEQ_MIN_WALK_STEP_MS };
+    out_layout->has_real_walk = 0;
+    out_layout->run     = { DEQ_PF_RUN_FIRST,    DEQ_PF_RUN_LAST,    DEQ_MIN_RUN_STEP_MS };
+    out_layout->attack  = { DEQ_PF_ATTACK_FIRST, DEQ_PF_ATTACK_LAST, 100 };
+    out_layout->attack_fire_frame = -1;
+    out_layout->pain[0] = { DEQ_PF_PAIN1_FIRST,  DEQ_PF_PAIN1_LAST,  100 };
+    out_layout->pain[1] = { DEQ_PF_PAIN2_FIRST,  DEQ_PF_PAIN2_LAST,  100 };
+    out_layout->pain[2] = { DEQ_PF_PAIN3_FIRST,  DEQ_PF_PAIN3_LAST,  100 };
+    out_layout->pain_count = 3;
+    out_layout->death[0] = { DEQ_PF_DEATH1_FIRST, DEQ_PF_DEATH1_LAST, 100 };
+    out_layout->death[1] = { DEQ_PF_DEATH2_FIRST, DEQ_PF_DEATH2_LAST, 100 };
+    out_layout->death[2] = { DEQ_PF_DEATH3_FIRST, DEQ_PF_DEATH3_LAST, 100 };
+    out_layout->death_count = 3;
+}
+
+void dequake_actor_anim_init_with_layout(
     DequakeActorAnim* anim,
     uint32_t edict_num,
     int32_t engine_frame,
     int32_t health,
-    const float origin[3]) {
+    const float origin[3],
+    const DequakeActorAnimLayout* layout) {
     if (!anim) {
         return;
     }
     std::memset(anim, 0, sizeof(*anim));
     anim->enabled = 1;
+
+    if (layout && layout->is_custom) {
+        anim->layout = *layout;
+        SanitizeLayout(anim->layout);
+    } else {
+        dequake_actor_anim_default_layout(&anim->layout);
+    }
+
     anim->has_saved_engine_frame = 1;
     anim->saved_engine_frame = engine_frame;
     anim->state = DEQ_ANIM_STAND;
-    anim->frame = static_cast<int32_t>(edict_num % static_cast<uint32_t>(DEQ_PF_STAND_LAST + 1));
-    anim->end_frame = DEQ_PF_STAND_LAST;
+
+    const int32_t stand_span = std::max<int32_t>(1, anim->layout.stand.last - anim->layout.stand.first + 1);
+    anim->frame = anim->layout.stand.first + static_cast<int32_t>(edict_num % static_cast<uint32_t>(stand_span));
+    anim->end_frame = anim->layout.stand.last;
+    anim->current_step_ms = anim->layout.stand.step_ms;
+    anim->state_anim_timer_ms = anim->current_step_ms;
     anim->prev_health = health;
     if (origin) {
         anim->prev_origin[0] = origin[0];
         anim->prev_origin[1] = origin[1];
         anim->prev_origin[2] = origin[2];
     }
+}
+
+void dequake_actor_anim_init(
+    DequakeActorAnim* anim,
+    uint32_t edict_num,
+    int32_t engine_frame,
+    int32_t health,
+    const float origin[3]) {
+    dequake_actor_anim_init_with_layout(anim, edict_num, engine_frame, health, origin, nullptr);
 }
 
 void dequake_actor_anim_restore_pre_frame(
@@ -212,6 +281,9 @@ void dequake_actor_anim_update_post_frame(
         return;
     }
 
+    const DequakeActorAnimLayout& lay = anim->layout;
+    const int tick_ms = (in->tick_ms > 0) ? in->tick_ms : DEQ_RERELEASE_TICK_MS;
+
     if (in->dead) {
         anim->has_saved_engine_frame = 0;
         if (!anim->was_dead) {
@@ -220,8 +292,16 @@ void dequake_actor_anim_update_post_frame(
             SelectDeathAnim(anim, in->edict_num + in->anim_tick);
             out->entered_death = 1;
         } else {
-            if (in->step_10hz && anim->frame < anim->end_frame) {
-                ++anim->frame;
+            if (in->main_loop && anim->frame < anim->end_frame) {
+                anim->state_anim_timer_ms -= tick_ms;
+                if (anim->state_anim_timer_ms <= 0) {
+                    const int step = std::max(33, anim->current_step_ms);
+                    ++anim->frame;
+                    anim->state_anim_timer_ms += step;
+                    if (anim->state_anim_timer_ms < -step) {
+                        anim->state_anim_timer_ms = 0;
+                    }
+                }
             }
             if (in->on_ground && anim->frame >= anim->end_frame) {
                 out->stop_corpse_velocity = 1;
@@ -239,16 +319,25 @@ void dequake_actor_anim_update_post_frame(
         anim->saw_attack_flag = 1;
     }
 
-    // Получение урона -> короткий флинч боли (если не в стойке стрельбы)
+    // Получение урона -> короткий флинч боли (если есть клипы pain и не в стойке стрельбы)
     if (in->health < anim->prev_health) {
         anim->prev_health = in->health;
-        if (anim->state != DEQ_ANIM_PAIN && anim->attack_hold_ticks <= 0) {
+        if (lay.pain_count > 0 && anim->state != DEQ_ANIM_PAIN && anim->attack_hold_ticks <= 0) {
             anim->state = DEQ_ANIM_PAIN;
             SelectPainAnim(anim);
         }
     } else if (in->health > anim->prev_health) {
         anim->prev_health = in->health;
     }
+
+    const float walk_speed_scale = lay.has_real_walk ? DEQ_BAKED_WALK_SPEED_SCALE : DEQ_WALK_SPEED_SCALE;
+    const float walk_units_per_frame = lay.has_real_walk ? DEQ_BAKED_UNITS_PER_WALK_FRAME : DEQ_UNITS_PER_WALK_FRAME;
+    const int walk_min_step_ms = lay.has_real_walk
+                                     ? std::max(lay.walk.step_ms, 50)
+                                     : DEQ_MIN_WALK_STEP_MS;
+    const int run_min_step_ms = lay.is_custom
+                                    ? std::max(lay.run.step_ms, 50)
+                                    : DEQ_MIN_RUN_STEP_MS;
 
     // 1. Сырой сдвиг движка на текущем тике (до масштабирования скорости ходьбы)
     const float prev_x = anim->prev_origin[0];
@@ -270,14 +359,13 @@ void dequake_actor_anim_update_post_frame(
             anim->move_dist_window += valid_dist;
         }
 
-        const int tick_ms = (in->tick_ms > 0) ? in->tick_ms : DEQ_RERELEASE_TICK_MS;
         anim->step_cooldown_ms -= tick_ms;
         if (anim->step_cooldown_ms < -tick_ms) {
             anim->step_cooldown_ms = -tick_ms;
         }
     }
 
-    // 2. Конечный автомат состояний (Stand / Walk / Run / Attack / Pain) на 10 Гц
+    // 2. Переходы состояний (Stand / Walk / Run / Attack) оцениваются на 10 Гц
     if (in->step_10hz) {
         const float dist_10hz = anim->move_dist_window;
         anim->move_dist_window = 0.0f;
@@ -299,51 +387,43 @@ void dequake_actor_anim_update_post_frame(
             --anim->attack_hold_ticks;
         }
 
-        if (anim->state == DEQ_ANIM_PAIN) {
-            if (anim->frame < anim->end_frame) {
-                ++anim->frame;
-            } else {
-                anim->state = DEQ_ANIM_STAND;
-                anim->frame = DEQ_PF_STAND_FIRST;
-                anim->end_frame = DEQ_PF_STAND_LAST;
-            }
-        }
-
         if (anim->state != DEQ_ANIM_PAIN) {
             if (anim->attack_hold_ticks > 0 && anim->move_hold_ticks <= 0) {
                 anim->stride_accum = 0.0f;
                 anim->step_cooldown_ms = 0;
                 if (anim->state != DEQ_ANIM_ATTACK) {
                     anim->state = DEQ_ANIM_ATTACK;
-                    anim->frame = DEQ_PF_ATTACK_FIRST;
-                    anim->end_frame = DEQ_PF_ATTACK_LAST;
-                } else {
-                    ++anim->frame;
-                    if (anim->frame > DEQ_PF_ATTACK_LAST) {
-                        anim->frame = DEQ_PF_ATTACK_FIRST;
-                    }
+                    anim->frame = lay.attack.first;
+                    anim->end_frame = lay.attack.last;
+                    anim->current_step_ms = lay.attack.step_ms;
+                    anim->state_anim_timer_ms = anim->current_step_ms;
                 }
             } else if (anim->move_hold_ticks > 0) {
                 const bool want_run = (anim->state == DEQ_ANIM_RUN)
-                    ? (anim->avg_speed_10hz >= DEQ_RUN_SPEED_UNITS_PER_10HZ * DEQ_RUN_DROP_HYSTERESIS)
-                    : (anim->avg_speed_10hz >= DEQ_RUN_SPEED_UNITS_PER_10HZ);
+                ? (anim->avg_speed_10hz >= DEQ_RUN_SPEED_UNITS_PER_10HZ * DEQ_RUN_DROP_HYSTERESIS)
+                : (anim->avg_speed_10hz >= DEQ_RUN_SPEED_UNITS_PER_10HZ);
 
                 if (want_run) {
                     if (anim->state != DEQ_ANIM_RUN) {
                         anim->state = DEQ_ANIM_RUN;
-                        anim->frame = DEQ_PF_RUN_FIRST;
-                        anim->end_frame = DEQ_PF_RUN_LAST;
+                        anim->frame = lay.run.first;
+                        anim->end_frame = lay.run.last;
                         anim->stride_accum = 0.0f;
-                        anim->step_cooldown_ms = DEQ_MIN_RUN_STEP_MS;
+                        anim->step_cooldown_ms = run_min_step_ms;
                     }
                 } else {
                     if (anim->state != DEQ_ANIM_WALK) {
                         anim->state = DEQ_ANIM_WALK;
-                        anim->walk_step_idx = 0;
-                        anim->frame = k_deq_walk_frames[0];
-                        anim->end_frame = k_deq_walk_frames[DEQ_WALK_FRAME_COUNT - 1];
+                        if (lay.has_real_walk) {
+                            anim->frame = lay.walk.first;
+                            anim->end_frame = lay.walk.last;
+                        } else {
+                            anim->walk_step_idx = 0;
+                            anim->frame = k_deq_walk_frames[0];
+                            anim->end_frame = k_deq_walk_frames[DEQ_WALK_FRAME_COUNT - 1];
+                        }
                         anim->stride_accum = 0.0f;
-                        anim->step_cooldown_ms = DEQ_MIN_WALK_STEP_MS;
+                        anim->step_cooldown_ms = walk_min_step_ms;
                     }
                 }
             } else {
@@ -351,19 +431,16 @@ void dequake_actor_anim_update_post_frame(
                 anim->step_cooldown_ms = 0;
                 if (anim->state != DEQ_ANIM_STAND) {
                     anim->state = DEQ_ANIM_STAND;
-                    anim->frame = DEQ_PF_STAND_FIRST;
-                    anim->end_frame = DEQ_PF_STAND_LAST;
-                } else {
-                    ++anim->frame;
-                    if (anim->frame > DEQ_PF_STAND_LAST) {
-                        anim->frame = DEQ_PF_STAND_FIRST;
-                    }
+                    anim->frame = lay.stand.first;
+                    anim->end_frame = lay.stand.last;
+                    anim->current_step_ms = lay.stand.step_ms;
+                    anim->state_anim_timer_ms = anim->current_step_ms;
                 }
             }
         }
     }
 
-    // 3. При ходьбе уменьшаем физическое смещение по земле (DEQ_WALK_SPEED_SCALE)
+    // 3. Масштабирование шага при ходьбе и точное продвижение кадров по миллисекундам
     if (in->main_loop) {
         float actual_dist = valid_dist;
         const float horiz_vel_sq =
@@ -375,9 +452,9 @@ void dequake_actor_anim_update_post_frame(
             std::fabs(raw_dz) <= DEQ_WALK_MAX_STEP_Z &&
             horiz_vel_sq < DEQ_WALK_MAX_KNOCKBACK_VEL_SQ) {
             out->override_origin = 1;
-            out->new_origin[0] = prev_x + raw_dx * DEQ_WALK_SPEED_SCALE;
-            out->new_origin[1] = prev_y + raw_dy * DEQ_WALK_SPEED_SCALE;
-            actual_dist *= DEQ_WALK_SPEED_SCALE;
+            out->new_origin[0] = prev_x + raw_dx * walk_speed_scale;
+            out->new_origin[1] = prev_y + raw_dy * walk_speed_scale;
+            actual_dist *= walk_speed_scale;
             anim->prev_origin[0] = out->new_origin[0];
             anim->prev_origin[1] = out->new_origin[1];
             anim->prev_origin[2] = in->origin[2];
@@ -391,16 +468,55 @@ void dequake_actor_anim_update_post_frame(
             anim->stride_accum += actual_dist;
         }
 
-        // 4. Переключаем кадры ходьбы / бега по фактической дистанции и таймеру в мс
-        if (anim->step_cooldown_ms <= 0) {
+        if (anim->state == DEQ_ANIM_STAND ||
+            anim->state == DEQ_ANIM_ATTACK ||
+            anim->state == DEQ_ANIM_PAIN) {
+            anim->state_anim_timer_ms -= tick_ms;
+            if (anim->state_anim_timer_ms <= 0) {
+                const int step = std::max(33, anim->current_step_ms);
+                anim->state_anim_timer_ms += step;
+                if (anim->state_anim_timer_ms < -step) {
+                    anim->state_anim_timer_ms = 0;
+                }
+
+                if (anim->state == DEQ_ANIM_PAIN) {
+                    if (anim->frame < anim->end_frame) {
+                        ++anim->frame;
+                    } else {
+                        anim->state = DEQ_ANIM_STAND;
+                        anim->frame = lay.stand.first;
+                        anim->end_frame = lay.stand.last;
+                        anim->current_step_ms = lay.stand.step_ms;
+                        anim->state_anim_timer_ms = anim->current_step_ms;
+                    }
+                } else if (anim->state == DEQ_ANIM_ATTACK) {
+                    ++anim->frame;
+                    if (anim->frame > lay.attack.last) {
+                        anim->frame = lay.attack.first;
+                    }
+                } else {
+                    ++anim->frame;
+                    if (anim->frame > lay.stand.last) {
+                        anim->frame = lay.stand.first;
+                    }
+                }
+            }
+        } else if (anim->step_cooldown_ms <= 0) {
             if (anim->state == DEQ_ANIM_WALK) {
-                if (anim->stride_accum >= DEQ_UNITS_PER_WALK_FRAME) {
+                if (anim->stride_accum >= walk_units_per_frame) {
                     anim->stride_accum = std::min(
-                        anim->stride_accum - DEQ_UNITS_PER_WALK_FRAME,
-                        DEQ_UNITS_PER_WALK_FRAME);
-                    anim->walk_step_idx = (anim->walk_step_idx + 1U) % DEQ_WALK_FRAME_COUNT;
-                    anim->frame = k_deq_walk_frames[anim->walk_step_idx];
-                    anim->step_cooldown_ms += DEQ_MIN_WALK_STEP_MS;
+                        anim->stride_accum - walk_units_per_frame,
+                        walk_units_per_frame);
+                    if (lay.has_real_walk) {
+                        ++anim->frame;
+                        if (anim->frame > lay.walk.last) {
+                            anim->frame = lay.walk.first;
+                        }
+                    } else {
+                        anim->walk_step_idx = (anim->walk_step_idx + 1U) % DEQ_WALK_FRAME_COUNT;
+                        anim->frame = k_deq_walk_frames[anim->walk_step_idx];
+                    }
+                    anim->step_cooldown_ms += walk_min_step_ms;
                 } else {
                     anim->step_cooldown_ms = 0;
                 }
@@ -410,10 +526,10 @@ void dequake_actor_anim_update_post_frame(
                         anim->stride_accum - DEQ_UNITS_PER_RUN_FRAME,
                         DEQ_UNITS_PER_RUN_FRAME);
                     ++anim->frame;
-                    if (anim->frame > DEQ_PF_RUN_LAST) {
-                        anim->frame = DEQ_PF_RUN_FIRST;
+                    if (anim->frame > lay.run.last) {
+                        anim->frame = lay.run.first;
                     }
-                    anim->step_cooldown_ms += DEQ_MIN_RUN_STEP_MS;
+                    anim->step_cooldown_ms += run_min_step_ms;
                 } else {
                     anim->step_cooldown_ms = 0;
                 }

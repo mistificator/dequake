@@ -29,6 +29,7 @@ struct NpcRuntimeSlot {
     bool provoked = false;
     int32_t last_health = 0;
     int actor_skin_slot = -1;
+    int32_t tracked_modelindex = 0;
     DequakeActorAnim anim{};
 };
 
@@ -237,6 +238,7 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
         static_cast<int>(game.maxclients));
 
     std::size_t matched_count = 0;
+    std::size_t custom_models_count = 0;
     const uint32_t start_idx = game.maxclients + 1U;
 
     for (std::size_t d = 0; d < res.directive_count; ++d) {
@@ -292,8 +294,23 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
 
         bool need_relink = false;
         int assigned_skin_slot = -1;
+        int32_t assigned_modelindex = 0;
 
-        if (dir.has_player_skin && dir.player_skin[0] != '\0' && s_has_import && s_import.configstring) {
+        if (dir.has_custom_model && dir.custom_model[0] != '\0' && s_has_import && s_import.modelindex) {
+            const int32_t midx = s_import.modelindex(dir.custom_model);
+            if (midx > 0) {
+                ent->s.modelindex = midx;
+                ent->s.skinnum = 0;
+                assigned_modelindex = midx;
+                ++custom_models_count;
+                need_relink = true;
+            } else {
+                char wbuf[256]{};
+                std::snprintf(wbuf, sizeof(wbuf),
+                              "[Dequake] WARN: modelindex failed for '%s'\n", dir.custom_model);
+                DequakePrint(wbuf);
+            }
+        } else if (dir.has_player_skin && dir.player_skin[0] != '\0' && s_has_import && s_import.configstring) {
             int cs_idx = 0;
             int is_new = 0;
             char cs_val[DEQ_CONFIGSTRING_BUF_SIZE]{};
@@ -306,8 +323,11 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
                 ent->s.modelindex = DEQ_PLAYER_MODEL_INDEX;
                 ent->s.skinnum = slot;
                 assigned_skin_slot = slot;
+                assigned_modelindex = DEQ_PLAYER_MODEL_INDEX;
                 need_relink = true;
             }
+        } else if (is_actor && ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+            assigned_modelindex = DEQ_PLAYER_MODEL_INDEX;
         }
 
         if (dir.has_model2 && s_has_import && s_import.modelindex) {
@@ -319,14 +339,18 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
             s_import.linkentity(ent);
         }
 
-        const bool track_player_anim = is_actor && (ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX);
-        if (dir.has_disposition || dir.has_immortal || assigned_skin_slot >= 0 || track_player_anim) {
+        const bool track_anim =
+            (assigned_modelindex > 0) &&
+            (is_actor || (dir.has_anim_layout && dir.anim_layout.is_custom));
+
+        if (dir.has_disposition || dir.has_immortal || assigned_skin_slot >= 0 || track_anim) {
             NpcRuntimeSlot& slot = s_npc_slots[best_idx];
             slot.active = true;
             slot.disposition = dir.has_disposition ? dir.disposition : DEQUAKE_DISP_DEFAULT;
             slot.immortal = (dir.has_immortal && dir.immortal != 0);
             slot.provoked = false;
             slot.actor_skin_slot = assigned_skin_slot;
+            slot.tracked_modelindex = assigned_modelindex;
 
             const bool is_monster = HasFlag(ent->svflags, SVF_MONSTER);
             const bool was_not_counted = HasFlag(ent->monsterinfo.aiflags, AI_DO_NOT_COUNT) ||
@@ -362,19 +386,27 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
 
             slot.last_health = ent->health;
 
-            if (track_player_anim) {
+            if (track_anim) {
                 const float ent_orig[3] = { ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] };
-                dequake_actor_anim_init(
-                    &slot.anim, best_idx, static_cast<int32_t>(ent->s.frame), ent->health, ent_orig);
+                const DequakeActorAnimLayout* lay_ptr =
+                    (dir.has_anim_layout && dir.anim_layout.is_custom) ? &dir.anim_layout : nullptr;
+                dequake_actor_anim_init_with_layout(
+                    &slot.anim, best_idx, static_cast<int32_t>(ent->s.frame), ent->health, ent_orig, lay_ptr);
                 ent->s.frame = slot.anim.frame;
             }
         }
     }
 
-    char buf[128]{};
-    std::snprintf(buf, sizeof(buf),
-                  "[Dequake] Directives applied: %zu / %zu\n",
-                  matched_count, res.directive_count);
+    char buf[160]{};
+    if (custom_models_count > 0) {
+        std::snprintf(buf, sizeof(buf),
+                      "[Dequake] Directives applied: %zu / %zu (custom baked models: %zu)\n",
+                      matched_count, res.directive_count, custom_models_count);
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "[Dequake] Directives applied: %zu / %zu\n",
+                      matched_count, res.directive_count);
+    }
     DequakePrint(buf);
 }
 
@@ -399,7 +431,10 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
             continue;
         }
 
-        if (!post_frame && slot.anim.enabled && ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+        const bool model_matches =
+            (slot.tracked_modelindex > 0) && (ent->s.modelindex == slot.tracked_modelindex);
+
+        if (!post_frame && slot.anim.enabled && model_matches) {
             int32_t frame = static_cast<int32_t>(ent->s.frame);
             dequake_actor_anim_restore_pre_frame(&slot.anim, &frame);
             ent->s.frame = frame;
@@ -409,6 +444,11 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
             ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX &&
             ent->s.skinnum != slot.actor_skin_slot) {
             ent->s.skinnum = slot.actor_skin_slot;
+        } else if (slot.tracked_modelindex > 0 &&
+                   slot.tracked_modelindex != DEQ_PLAYER_MODEL_INDEX &&
+                   ent->s.modelindex == slot.tracked_modelindex &&
+                   ent->s.skinnum != 0) {
+            ent->s.skinnum = 0;
         }
 
         const bool alive = !ent->deadflag && ent->health > 0;
@@ -474,7 +514,7 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
         }
 
         if (post_frame && slot.anim.enabled) {
-            if (ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+            if (model_matches) {
                 ApplyActorAnimPostFrame(ent, slot, i, main_loop, step_10hz);
             } else {
                 slot.anim.has_saved_engine_frame = 0;

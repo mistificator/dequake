@@ -72,8 +72,12 @@ add_library(dequake_core STATIC
     textures/Q3ShaderTable.cpp
     textures/Q4MaterialTable.hpp
     textures/Q4MaterialTable.cpp
+    textures/TextureAtlasPacker.hpp
+    textures/TextureAtlasPacker.cpp
     textures/TextureLoader.hpp
     textures/TextureLoader.cpp
+    models/Md2Writer.hpp
+    models/Md2Writer.cpp
     models/ModelTypes.hpp
     models/ActorBakeRecipe.hpp
     models/ActorBakeRecipe.cpp
@@ -121,6 +125,9 @@ target_link_libraries(dequake_core
         miniz
         assimp::assimp
 )
+
+target_link_libraries(dequake_core PRIVATE meshoptimizer)
+target_compile_definitions(dequake_core PRIVATE DEQUAKE_HAS_MESHOPT=1)
 
 if(MSVC)
     target_compile_options(dequake_core PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)

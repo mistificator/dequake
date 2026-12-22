@@ -34,17 +34,13 @@ class ActorBakePanel final : public QWidget {
 public:
     explicit ActorBakePanel(QWidget* parent = nullptr);
 
-    // Обновляет списки клипов, статистику геометрии и (опционально) заполняет таблицу рецептом
     void UpdateSceneContext(
         const models::ModelAsset* primary,
         const models::ModelAsset* upper,
         const BakeSceneStats& stats,
         const models::ActorBakeRecipe* recipe_override = nullptr);
 
-    // Применяет готовый рецепт (после Auto-Fill или загрузки *.dqrecipe.json)
     void ApplyRecipeToUi(const models::ActorBakeRecipe& recipe);
-
-    // Переносит значения UI (actor_id, настройки экспорта, 8 строк анимаций) поверх базового рецепта
     void FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) const;
 
     models::BakedSlotMapping MappingForSlot(models::ActorAnimSlot slot) const;
@@ -64,6 +60,7 @@ private:
         QComboBox* primary_clip = nullptr;
         QComboBox* upper_clip = nullptr;
         QSpinBox* frames_spin = nullptr;
+        QSpinBox* fps_spin = nullptr;
         QPushButton* preview_btn = nullptr;
     };
 
@@ -79,6 +76,7 @@ private:
     QLineEdit* display_name_edit_ = nullptr;
 
     QComboBox* weapon_mode_combo_ = nullptr;
+    QComboBox* skin_format_combo_ = nullptr;
     QComboBox* atlas_size_combo_ = nullptr;
     QSpinBox* max_verts_spin_ = nullptr;
     QLabel* budget_label_ = nullptr;

@@ -1,27 +1,16 @@
 #include "vfs/VirtualFileSystem.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 #include "vfs/DirArchive.hpp"
 #include "vfs/PakArchive.hpp"
 #include "vfs/ZipArchive.hpp"
-#include "util/PathUtil.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <stdexcept>
+#include <system_error>
 #include <unordered_map>
 
 namespace dequake::vfs {
-
-namespace {
-
-std::string ToLowerAscii(std::string_view sv) {
-    std::string out(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-} // namespace
 
 std::string VirtualFileSystem::NormalizePath(std::string_view raw_path) {
     return util::NormalizeVirtualPath(raw_path);
@@ -46,7 +35,7 @@ std::string VirtualFileSystem::ExtractExtensionLower(std::string_view normalized
 
 std::unique_ptr<IArchive> VirtualFileSystem::OpenArchiveByExtension(
     std::string source_id, const std::filesystem::path& file_path) {
-    const std::string ext = ToLowerAscii(file_path.extension().string());
+    const std::string ext = util::ToLowerAscii(file_path.extension().string());
     if (ext == ".pak") {
         return std::make_unique<PakArchive>(std::move(source_id), file_path);
     }
@@ -56,15 +45,54 @@ std::unique_ptr<IArchive> VirtualFileSystem::OpenArchiveByExtension(
     throw std::runtime_error("Unsupported archive extension (" + ext + "): " + file_path.filename().string());
 }
 
-void VirtualFileSystem::Mount(std::unique_ptr<IArchive> archive, std::string virtual_prefix) {
+void VirtualFileSystem::Mount(
+    std::unique_ptr<IArchive> archive,
+    std::string virtual_prefix,
+    std::string layer_tag) {
     if (!archive) {
         return;
     }
     layers_.push_back(MountedLayer{
+        std::move(layer_tag),
         std::move(archive),
         NormalizePrefix(virtual_prefix)
     });
     index_dirty_ = true;
+}
+
+bool VirtualFileSystem::MountOrRefreshDirectory(
+    std::string layer_tag,
+    const std::filesystem::path& dir_path,
+    std::string virtual_prefix) {
+    if (layer_tag.empty() || dir_path.empty()) {
+        return false;
+    }
+
+    layers_.erase(
+        std::remove_if(layers_.begin(), layers_.end(), [&](const MountedLayer& layer) {
+            return layer.tag == layer_tag;
+        }),
+        layers_.end());
+    index_dirty_ = true;
+
+    std::error_code ec;
+    if (!std::filesystem::exists(dir_path, ec)) {
+        std::filesystem::create_directories(dir_path, ec);
+    }
+    if (!std::filesystem::exists(dir_path, ec) || !std::filesystem::is_directory(dir_path, ec)) {
+        EnsureIndexBuilt();
+        return false;
+    }
+
+    try {
+        auto dir = std::make_unique<DirArchive>(layer_tag, dir_path);
+        Mount(std::move(dir), std::move(virtual_prefix), std::move(layer_tag));
+        EnsureIndexBuilt();
+        return true;
+    } catch (...) {
+        EnsureIndexBuilt();
+        return false;
+    }
 }
 
 MountReport VirtualFileSystem::MountFromConfig(const config::ResourceConfig& cfg) {
@@ -90,7 +118,7 @@ MountReport VirtualFileSystem::MountFromConfig(const config::ResourceConfig& cfg
                     if (!entry.is_regular_file()) {
                         continue;
                     }
-                    const std::string ext = ToLowerAscii(entry.path().extension().string());
+                    const std::string ext = util::ToLowerAscii(entry.path().extension().string());
                     if (std::find(spec.auto_mount_extensions.begin(),
                                   spec.auto_mount_extensions.end(), ext) != spec.auto_mount_extensions.end()) {
                         archives.push_back(entry.path());
@@ -98,7 +126,7 @@ MountReport VirtualFileSystem::MountFromConfig(const config::ResourceConfig& cfg
                 }
 
                 std::sort(archives.begin(), archives.end(), [](const auto& a, const auto& b) {
-                    return ToLowerAscii(a.filename().string()) < ToLowerAscii(b.filename().string());
+                    return util::ToLowerAscii(a.filename().string()) < util::ToLowerAscii(b.filename().string());
                 });
 
                 for (const auto& arch_path : archives) {
@@ -122,7 +150,16 @@ MountReport VirtualFileSystem::MountFromConfig(const config::ResourceConfig& cfg
         }
     }
 
-    // Сразу прогреваем индекс один раз после монтирования всех источников
+    // Автоматически монтируем выходную папку мода верхним слоем (наивысший приоритет, без префикса)
+    if (!cfg.workspace_output_dir.empty()) {
+        if (MountOrRefreshDirectory("workspace", cfg.workspace_output_dir, "")) {
+            report.mounted_sources.push_back("workspace");
+        } else {
+            report.warnings.push_back(
+                "Could not mount workspace_output_dir: " + cfg.workspace_output_dir.string());
+        }
+    }
+
     EnsureIndexBuilt();
     return report;
 }
@@ -234,7 +271,7 @@ const std::vector<FileEntry>& VirtualFileSystem::ListAll() const {
 std::vector<FileEntry> VirtualFileSystem::FindByExtension(std::string_view extension) const {
     EnsureIndexBuilt();
 
-    std::string ext = ToLowerAscii(extension);
+    std::string ext = util::ToLowerAscii(extension);
     if (!ext.empty() && ext[0] != '.') {
         ext.insert(ext.begin(), '.');
     }
@@ -259,7 +296,7 @@ std::vector<FileEntry> VirtualFileSystem::FindInDirectory(
     EnsureIndexBuilt();
 
     const std::string dir = NormalizePrefix(dir_prefix);
-    std::string ext = ToLowerAscii(extension);
+    std::string ext = util::ToLowerAscii(extension);
     if (!ext.empty() && ext[0] != '.') {
         ext.insert(ext.begin(), '.');
     }

@@ -43,12 +43,16 @@ public:
     explicit ModelStudioWidget(QWidget* parent = nullptr);
 
     void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
+    void RefreshModelList();
     void OpenModel(const std::string& virtual_path);
 
 signals:
     void statusMessageRequested(const QString& message, int timeout_ms = 4000);
     void studioStatusUpdated(const QString& text);
     void renderError(const QString& message);
+    void actorBaked(const QString& output_root_dir,
+                    const QString& actor_id,
+                    const QString& baked_model_vpath);
 
 private:
     struct SlotUi {
@@ -101,6 +105,7 @@ private:
     void OnUseCurrentFrameForFire();
     void OnSaveBakeRecipe();
     void OnLoadBakeRecipe();
+    void OnBakeMd2();
     void OnCopyMissingShaders();
     void OnLoadExternalMd5Anim();
 

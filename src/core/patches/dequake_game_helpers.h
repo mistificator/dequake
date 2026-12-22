@@ -42,8 +42,6 @@ void dequake_skin_pool_init(
     int cs_general,
     int maxclients);
 
-/* Возвращает индекс слота (>= 0) или -1 при нехватке места.
-   Если *out_is_new != 0, вызывающий код должен передать out_cs_value в configstring(*out_cs_index, ...). */
 int dequake_skin_pool_acquire(
     DequakeSkinPool* pool,
     const char* player_skin,
@@ -52,9 +50,10 @@ int dequake_skin_pool_acquire(
     size_t out_cs_value_size,
     int* out_is_new);
 
-/* Конечный автомат анимаций моделей игрока (players/male|female|cyborg/tris.md2, m_player.h) */
+/* Конечный автомат анимаций актёров (поддерживает и m_player.h, и запечённые actor.dqmodel.json) */
 typedef struct DequakeActorAnim {
     int enabled;
+    DequakeActorAnimLayout layout;
     int has_saved_engine_frame;
     int32_t saved_engine_frame;
     int state;
@@ -68,6 +67,8 @@ typedef struct DequakeActorAnim {
     float avg_speed_10hz;
     float stride_accum;
     int step_cooldown_ms;
+    int state_anim_timer_ms;
+    int current_step_ms;
     int move_hold_ticks;
     int attack_hold_ticks;
     int saw_attack_flag;
@@ -97,12 +98,25 @@ typedef struct DequakeActorAnimOutput {
     float new_origin[2];       /* Новые X, Y при override_origin != 0 */
 } DequakeActorAnimOutput;
 
+/* Заполняет стандартную раскладку кадров модели игрока Quake II (m_player.h, 0..197) */
+void dequake_actor_anim_default_layout(DequakeActorAnimLayout* out_layout);
+
+/* Инициализация со стандартной раскладкой m_player.h */
 void dequake_actor_anim_init(
     DequakeActorAnim* anim,
     uint32_t edict_num,
     int32_t engine_frame,
     int32_t health,
     const float origin[3]);
+
+/* Инициализация с кастомной раскладкой (из actor.dqmodel.json; при layout == NULL -> m_player.h) */
+void dequake_actor_anim_init_with_layout(
+    DequakeActorAnim* anim,
+    uint32_t edict_num,
+    int32_t engine_frame,
+    int32_t health,
+    const float origin[3],
+    const DequakeActorAnimLayout* layout);
 
 /* Pre-frame: возвращает движку его нативный кадр m_actor.h перед вызовом M_MoveFrame */
 void dequake_actor_anim_restore_pre_frame(

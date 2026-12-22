@@ -124,6 +124,10 @@ int dequake_patch_entities(
 
                     CopyTruncated(dst.player_skin, sizeof(dst.player_skin), src.player_skin);
                     dst.has_player_skin = src.has_player_skin ? 1 : 0;
+                    CopyTruncated(dst.custom_model, sizeof(dst.custom_model), src.custom_model);
+                    dst.has_custom_model = src.has_custom_model ? 1 : 0;
+                    dst.anim_layout = src.anim_layout;
+                    dst.has_anim_layout = src.has_anim_layout ? 1 : 0;
                 }
                 out_result->directives = arr;
                 out_result->directive_count = count;

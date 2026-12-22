@@ -44,7 +44,6 @@ bool ContainsAny(std::string_view text, std::initializer_list<std::string_view> 
     return false;
 }
 
-// Универсальный скорер имён клипов (работает для RTCW wolfanim.cfg, Q4 .md5anim, Q2 .md2 и glTF/FBX)
 int ScoreClipNameForSlot(ActorAnimSlot slot, std::string_view raw_name) {
     const std::string name = util::ToLowerAscii(raw_name);
     if (name.empty() || name == "all_frames") {
@@ -52,86 +51,88 @@ int ScoreClipNameForSlot(ActorAnimSlot slot, std::string_view raw_name) {
     }
 
     const bool is_crouch_or_special = ContainsAny(name, {
-        "crouch", "cr_", "_cr", "prone", "swim", "climb", "ladder",
-        "chair", "sit", "sleep", "table", "talk", "salute", "smoke", "cine"
-    });
+                                                            "crouch", "cr_", "_cr", "kneel", "duck", "cover", "low", "squat",
+                                                            "crawl", "lean", "prone", "swim", "climb", "ladder", "pray",
+                                                            "chair", "sit", "sleep", "table", "talk", "salute", "smoke", "cine",
+                                                            "injured", "wound"
+                                                        });
     const bool is_death = ContainsAny(name, { "death", "dead", "die" });
     const bool is_pain  = ContainsAny(name, { "pain", "flinch", "hit" });
 
     int score = 0;
     switch (slot) {
-        case ActorAnimSlot::Stand:
-            if (is_death || is_pain) return -500;
-            if (name == "alert_idle" || name == "stand" || name == "idle" || name == "legs_idle") score += 120;
-            else if (name == "relaxed_idle" || name == "stand_idle" || name == "idle_stand") score += 110;
-            else if (ContainsAny(name, { "idle", "stand" })) score += 80;
-            else return -100;
-            if (ContainsAny(name, { "alert", "combat", "rifle", "2h" })) score += 15;
-            if (ContainsAny(name, { "walk", "run", "attack", "fire", "reload", "turn" })) score -= 60;
-            if (is_crouch_or_special) score -= 50;
-            return score;
+    case ActorAnimSlot::Stand:
+        if (is_death || is_pain) return -500;
+        if (name == "alert_idle" || name == "stand" || name == "idle" || name == "legs_idle") score += 120;
+        else if (name == "relaxed_idle" || name == "stand_idle" || name == "idle_stand") score += 110;
+        else if (ContainsAny(name, { "idle", "stand" })) score += 80;
+        else return -100;
+        if (ContainsAny(name, { "alert", "combat", "rifle", "2h" })) score += 15;
+        if (ContainsAny(name, { "walk", "run", "attack", "fire", "reload", "turn" })) score -= 60;
+        if (is_crouch_or_special) score -= 50;
+        return score;
 
-        case ActorAnimSlot::Walk:
-            if (is_death || is_pain) return -500;
-            if (name == "alert_walk" || name == "alert_walk_no_reload" || name == "walk" || name == "legs_walk") score += 120;
-            else if (name == "relaxed_walk" || name == "walk_forward") score += 110;
-            else if (ContainsAny(name, { "walk", "patrol" })) score += 80;
-            else return -100;
-            if (ContainsAny(name, { "back", "strafe", "left", "right", "limp" })) score -= 45;
-            if (ContainsAny(name, { "alert", "forward", "2h", "rifle" })) score += 12;
-            if (is_crouch_or_special) score -= 50;
-            return score;
+    case ActorAnimSlot::Walk:
+        if (is_death || is_pain) return -500;
+        if (name == "alert_walk" || name == "alert_walk_no_reload" || name == "walk" || name == "legs_walk") score += 120;
+        else if (name == "relaxed_walk" || name == "walk_forward") score += 110;
+        else if (ContainsAny(name, { "walk", "patrol" })) score += 80;
+        else return -100;
+        if (ContainsAny(name, { "back", "strafe", "left", "right", "limp" })) score -= 45;
+        if (ContainsAny(name, { "alert", "forward", "2h", "rifle" })) score += 12;
+        if (is_crouch_or_special) score -= 50;
+        return score;
 
-        case ActorAnimSlot::Run:
-            if (is_death || is_pain) return -500;
-            if (name == "alert_run" || name == "run" || name == "legs_run") score += 120;
-            else if (name == "run_forward" || name == "sprint") score += 110;
-            else if (ContainsAny(name, { "run", "sprint", "charge" })) score += 80;
-            else return -100;
-            if (ContainsAny(name, { "back", "strafe", "left", "right" })) score -= 45;
-            if (ContainsAny(name, { "alert", "forward", "2h", "rifle" })) score += 12;
-            if (is_crouch_or_special) score -= 50;
-            return score;
+    case ActorAnimSlot::Run:
+        if (is_death || is_pain) return -500;
+        if (name == "alert_run" || name == "run" || name == "legs_run") score += 120;
+        else if (name == "run_forward" || name == "sprint") score += 110;
+        else if (ContainsAny(name, { "run", "sprint", "charge" })) score += 80;
+        else return -100;
+        if (ContainsAny(name, { "back", "strafe", "left", "right" })) score -= 45;
+        if (ContainsAny(name, { "alert", "forward", "2h", "rifle" })) score += 12;
+        if (is_crouch_or_special) score -= 50;
+        return score;
 
-        case ActorAnimSlot::Attack:
-            if (is_death || is_pain) return -500;
-            if (name == "alert_attack" || name == "attack" || name == "attak" || name == "fire") score += 120;
-            else if (ContainsAny(name, { "attack", "attak", "fire", "shoot" })) score += 85;
-            else return -100;
-            if (ContainsAny(name, { "rifle", "2h", "mg", "stand", "alert" })) score += 15;
-            if (ContainsAny(name, { "melee", "kick", "knife", "grenade", "throw" })) score -= 35;
-            if (is_crouch_or_special) score -= 50;
-            return score;
+    case ActorAnimSlot::Attack:
+        if (is_death || is_pain) return -500;
+        if (name == "alert_attack" || name == "attack" || name == "attak" || name == "fire") score += 120;
+        else if (ContainsAny(name, { "attack", "attak", "fire", "shoot" })) score += 85;
+        else return -100;
+        if (ContainsAny(name, { "rifle", "2h", "mg", "stand", "alert" })) score += 15;
+        if (ContainsAny(name, { "melee", "kick", "knife", "grenade", "throw" })) score -= 35;
+        if (is_crouch_or_special) score -= 50;
+        return score;
 
-        case ActorAnimSlot::Pain1:
-        case ActorAnimSlot::Pain2:
-            if (is_death) return -500;
-            if (!is_pain) return -100;
-            score += 90;
-            if (slot == ActorAnimSlot::Pain1) {
-                if (ContainsAny(name, { "pain1", "chest", "torso", "stand" })) score += 25;
-            } else {
-                if (ContainsAny(name, { "pain2", "head", "arm", "gut", "shoulder" })) score += 25;
-            }
-            if (is_crouch_or_special) score -= 40;
-            return score;
+    case ActorAnimSlot::Pain1:
+    case ActorAnimSlot::Pain2:
+        if (is_death) return -500;
+        if (!is_pain) return -100;
+        score += 90;
+        if (slot == ActorAnimSlot::Pain1) {
+            if (ContainsAny(name, { "pain1", "chest", "torso", "stand" })) score += 25;
+        } else {
+            if (ContainsAny(name, { "pain2", "head", "arm", "gut", "shoulder" })) score += 25;
+        }
+        if (is_crouch_or_special) score -= 40;
+        return score;
 
-        case ActorAnimSlot::Death1:
-        case ActorAnimSlot::Death2:
-            if (!is_death) return -100;
-            score += 90;
-            if (ContainsAny(name, { "dead" }) && !ContainsAny(name, { "death" })) score -= 40;
-            if (slot == ActorAnimSlot::Death1) {
-                if (ContainsAny(name, { "death1", "chest", "forward", "stand", "front" })) score += 25;
-            } else {
-                if (ContainsAny(name, { "death2", "head", "back", "fall", "death3" })) score += 25;
-            }
-            if (is_crouch_or_special) score -= 30;
-            return score;
+    case ActorAnimSlot::Death1:
+    case ActorAnimSlot::Death2:
+        if (!is_death) return -100;
+        score += 90;
+        if (ContainsAny(name, { "dead" }) && !ContainsAny(name, { "death" })) score -= 40;
+        if (slot == ActorAnimSlot::Death1) {
+            if (ContainsAny(name, { "death1", "chest", "forward", "stand", "front" })) score += 25;
+        } else {
+            if (ContainsAny(name, { "death2", "head", "back", "fall", "death3" })) score += 25;
+        }
+        if (is_crouch_or_special) score -= 30;
+        return score;
 
-        case ActorAnimSlot::Count:
-        default:
-            return -1000;
+    case ActorAnimSlot::Count:
+    default:
+        return -1000;
     }
 }
 
@@ -159,7 +160,7 @@ std::string PickBestLoadedClip(
             continue;
         }
         if (avoid_lower.contains(util::ToLowerAscii(c.name))) {
-            s -= 15; // Разрешаем повтор только если второго уникального клипа нет
+            s -= 15;
         }
         if (s > best_score) {
             best_score = s;
@@ -167,6 +168,81 @@ std::string PickBestLoadedClip(
         }
     }
     return best_name;
+}
+
+double ComputeClipDurationSec(const AnimationClip& clip) noexcept {
+    const double tps = (clip.ticks_per_second > 1e-4) ? clip.ticks_per_second : 20.0;
+    if (clip.kind == AnimationKind::VertexMorph) {
+        return static_cast<double>(clip.frame_count) / tps;
+    }
+    if (clip.duration_ticks > 1e-4) {
+        return clip.duration_ticks / tps;
+    }
+    return static_cast<double>(clip.frame_count) / tps;
+}
+
+int MaxAutoFramesForSlot(ActorAnimSlot slot) noexcept {
+    switch (slot) {
+    case ActorAnimSlot::Stand:  return 32;
+    case ActorAnimSlot::Walk:   return 16;
+    case ActorAnimSlot::Run:    return 14;
+    case ActorAnimSlot::Attack: return 14;
+    case ActorAnimSlot::Pain1:
+    case ActorAnimSlot::Pain2:  return 8;
+    case ActorAnimSlot::Death1:
+    case ActorAnimSlot::Death2: return 20;
+    case ActorAnimSlot::Count:
+    default:                    return 12;
+    }
+}
+
+void CalibrateMappingTiming(
+    ActorAnimSlot slot,
+    const ModelAsset& primary,
+    const ModelAsset* upper,
+    BakedSlotMapping& mapping) noexcept {
+    if (mapping.primary_clip.empty()) {
+        return;
+    }
+
+    const AnimationClip* clip = nullptr;
+    for (const auto& c : primary.animations) {
+        if (util::EqualsIgnoreCase(c.name, mapping.primary_clip)) {
+            clip = &c;
+            break;
+        }
+    }
+    if (!clip) {
+        return;
+    }
+
+    if (slot == ActorAnimSlot::Attack && upper && !mapping.upper_clip.empty()) {
+        for (const auto& c : upper->animations) {
+            if (util::EqualsIgnoreCase(c.name, mapping.upper_clip)) {
+                clip = &c;
+                break;
+            }
+        }
+    }
+
+    const double dur_sec = ComputeClipDurationSec(*clip);
+    if (dur_sec <= 0.05) {
+        mapping.target_frames = 1;
+        mapping.fps = 10;
+        return;
+    }
+
+    const int max_f = MaxAutoFramesForSlot(slot);
+    const int ideal_at_10fps = std::max(2, static_cast<int>(std::lround(dur_sec * 10.0)));
+    mapping.target_frames = std::clamp(ideal_at_10fps, 2, max_f);
+
+    // Сохраняем реальную длительность 1:1 (если 6-секундный idle сжат в 32 кадра -> 5 FPS)
+    const int real_fps = static_cast<int>(std::lround(static_cast<double>(mapping.target_frames) / dur_sec));
+    mapping.fps = std::clamp(real_fps, 2, 15);
+
+    if (slot == ActorAnimSlot::Attack) {
+        mapping.fire_frame = std::clamp(mapping.target_frames / 3, 0, std::max(0, mapping.target_frames - 1));
+    }
 }
 
 glm::vec3 ReadVec3(const nlohmann::json& arr, const glm::vec3& fallback) {
@@ -180,46 +256,46 @@ glm::vec3 ReadVec3(const nlohmann::json& arr, const glm::vec3& fallback) {
 
 std::string_view ActorAnimSlotKey(ActorAnimSlot slot) noexcept {
     switch (slot) {
-        case ActorAnimSlot::Stand:  return "stand";
-        case ActorAnimSlot::Walk:   return "walk";
-        case ActorAnimSlot::Run:    return "run";
-        case ActorAnimSlot::Attack: return "attack";
-        case ActorAnimSlot::Pain1:  return "pain1";
-        case ActorAnimSlot::Pain2:  return "pain2";
-        case ActorAnimSlot::Death1: return "death1";
-        case ActorAnimSlot::Death2: return "death2";
-        case ActorAnimSlot::Count:
-        default:                    return "unknown";
+    case ActorAnimSlot::Stand:  return "stand";
+    case ActorAnimSlot::Walk:   return "walk";
+    case ActorAnimSlot::Run:    return "run";
+    case ActorAnimSlot::Attack: return "attack";
+    case ActorAnimSlot::Pain1:  return "pain1";
+    case ActorAnimSlot::Pain2:  return "pain2";
+    case ActorAnimSlot::Death1: return "death1";
+    case ActorAnimSlot::Death2: return "death2";
+    case ActorAnimSlot::Count:
+    default:                    return "unknown";
     }
 }
 
 std::string_view ActorAnimSlotLabel(ActorAnimSlot slot) noexcept {
     switch (slot) {
-        case ActorAnimSlot::Stand:  return "Stand";
-        case ActorAnimSlot::Walk:   return "Walk";
-        case ActorAnimSlot::Run:    return "Run";
-        case ActorAnimSlot::Attack: return "Attack";
-        case ActorAnimSlot::Pain1:  return "Pain 1";
-        case ActorAnimSlot::Pain2:  return "Pain 2";
-        case ActorAnimSlot::Death1: return "Death 1";
-        case ActorAnimSlot::Death2: return "Death 2";
-        case ActorAnimSlot::Count:
-        default:                    return "Unknown";
+    case ActorAnimSlot::Stand:  return "Stand";
+    case ActorAnimSlot::Walk:   return "Walk";
+    case ActorAnimSlot::Run:    return "Run";
+    case ActorAnimSlot::Attack: return "Attack";
+    case ActorAnimSlot::Pain1:  return "Pain 1";
+    case ActorAnimSlot::Pain2:  return "Pain 2";
+    case ActorAnimSlot::Death1: return "Death 1";
+    case ActorAnimSlot::Death2: return "Death 2";
+    case ActorAnimSlot::Count:
+    default:                    return "Unknown";
     }
 }
 
 int DefaultFrameCountForSlot(ActorAnimSlot slot) noexcept {
     switch (slot) {
-        case ActorAnimSlot::Stand:  return 10;
-        case ActorAnimSlot::Walk:   return 10;
-        case ActorAnimSlot::Run:    return 8;
-        case ActorAnimSlot::Attack: return 8;
-        case ActorAnimSlot::Pain1:  return 4;
-        case ActorAnimSlot::Pain2:  return 4;
-        case ActorAnimSlot::Death1: return 10;
-        case ActorAnimSlot::Death2: return 10;
-        case ActorAnimSlot::Count:
-        default:                    return 8;
+    case ActorAnimSlot::Stand:  return 16;
+    case ActorAnimSlot::Walk:   return 10;
+    case ActorAnimSlot::Run:    return 8;
+    case ActorAnimSlot::Attack: return 8;
+    case ActorAnimSlot::Pain1:  return 4;
+    case ActorAnimSlot::Pain2:  return 4;
+    case ActorAnimSlot::Death1: return 12;
+    case ActorAnimSlot::Death2: return 12;
+    case ActorAnimSlot::Count:
+    default:                    return 8;
     }
 }
 
@@ -232,10 +308,10 @@ bool DefaultLoopForSlot(ActorAnimSlot slot) noexcept {
 
 std::string_view ActorWeaponExportModeName(ActorWeaponExportMode mode) noexcept {
     switch (mode) {
-        case ActorWeaponExportMode::BakeIntoBody:  return "bake_into_body";
-        case ActorWeaponExportMode::SeparateVWeap: return "separate_vweap";
-        case ActorWeaponExportMode::None:          return "none";
-        default:                                   return "bake_into_body";
+    case ActorWeaponExportMode::BakeIntoBody:  return "bake_into_body";
+    case ActorWeaponExportMode::SeparateVWeap: return "separate_vweap";
+    case ActorWeaponExportMode::None:          return "none";
+    default:                                   return "bake_into_body";
     }
 }
 
@@ -248,6 +324,18 @@ ActorWeaponExportMode ParseActorWeaponExportMode(std::string_view raw) noexcept 
         return ActorWeaponExportMode::None;
     }
     return ActorWeaponExportMode::BakeIntoBody;
+}
+
+std::string_view ActorSkinFormatName(ActorSkinFormat fmt) noexcept {
+    return (fmt == ActorSkinFormat::TgaRle) ? "tga_rle" : "png";
+}
+
+ActorSkinFormat ParseActorSkinFormat(std::string_view raw) noexcept {
+    const std::string lower = util::ToLowerTrimmed(raw);
+    if (lower == "tga" || lower == "tga_rle" || lower == "tga24") {
+        return ActorSkinFormat::TgaRle;
+    }
+    return ActorSkinFormat::Png;
 }
 
 ActorBakeRecipe::ActorBakeRecipe() {
@@ -266,7 +354,6 @@ std::string ActorBakeRecipe::SuggestActorId(std::string_view primary_virtual_pat
         return "custom_actor";
     }
 
-    // Определяем префикс источника (q3, q4, rtcw, baseq2)
     std::string source_tag;
     const std::size_t first_slash = norm.find('/');
     if (first_slash != std::string::npos) {
@@ -279,7 +366,6 @@ std::string ActorBakeRecipe::SuggestActorId(std::string_view primary_virtual_pat
     const std::string stem = util::FileStem(norm);
     std::string base_name = stem;
 
-    // Для типовых имён файлов (lower, body, tris) берём имя родительской папки (sarge, deathshead1, marine)
     if (stem == "lower" || stem == "upper" || stem == "body" || stem == "tris" || stem == "model") {
         const std::string dir = util::ParentDir(norm);
         if (dir.size() >= 2U) {
@@ -317,17 +403,16 @@ Q2CalibrationEstimate ActorBakeRecipe::EstimateQ2Calibration(
 }
 
 void ActorBakeRecipe::AutoFillAnimations(const ModelAsset& primary, const ModelAsset* upper) {
-    // Сбрасываем предыдущие имена клипов, сохраняя базовые настройки длительностей
     for (std::size_t i = 0; i < kActorAnimSlotCount; ++i) {
         const auto slot = static_cast<ActorAnimSlot>(i);
         anims[i].primary_clip.clear();
         anims[i].upper_clip.clear();
         anims[i].target_frames = DefaultFrameCountForSlot(slot);
+        anims[i].fps = 10;
         anims[i].loop = DefaultLoopForSlot(slot);
         anims[i].fire_frame = (slot == ActorAnimSlot::Attack) ? 2 : -1;
     }
 
-    // Ветка 1: двухчастный боец Quake III (lower.md3 + upper.md3 с каноническими LEGS_* / TORSO_* / BOTH_*)
     const bool is_q3_dual = (primary.format == ModelFormat::Md3 && upper != nullptr &&
                              !FindExactClipName(primary, { "LEGS_IDLE", "LEGS_WALK", "LEGS_RUN" }).empty());
     if (is_q3_dual) {
@@ -354,52 +439,54 @@ void ActorBakeRecipe::AutoFillAnimations(const ModelAsset& primary, const ModelA
         anims[static_cast<std::size_t>(ActorAnimSlot::Pain2)]  = { legs_pain2, torso_pain2,   4, 10, -1, false };
         anims[static_cast<std::size_t>(ActorAnimSlot::Death1)] = { death1,     u_death1,     10, 10, -1, false };
         anims[static_cast<std::size_t>(ActorAnimSlot::Death2)] = { death2,     u_death2,     10, 10, -1, false };
-        return;
-    }
+    } else {
+        std::unordered_set<std::string> used_pain;
+        std::unordered_set<std::string> used_death;
 
-    // Ветка 2: универсальный автоподбор (RTCW .mds, Quake 4 .md5mesh, Quake 2 .md2, glTF/FBX)
-    std::unordered_set<std::string> used_pain;
-    std::unordered_set<std::string> used_death;
-
-    auto assign_slot = [&](ActorAnimSlot slot, std::unordered_set<std::string>* avoid_set = nullptr) {
-        const std::string chosen = avoid_set
-            ? PickBestLoadedClip(primary, slot, *avoid_set)
-            : PickBestLoadedClip(primary, slot);
-        if (!chosen.empty()) {
-            anims[static_cast<std::size_t>(slot)].primary_clip = chosen;
-            if (avoid_set) {
-                avoid_set->insert(util::ToLowerAscii(chosen));
+        auto assign_slot = [&](ActorAnimSlot slot, std::unordered_set<std::string>* avoid_set = nullptr) {
+            const std::string chosen = avoid_set
+                                           ? PickBestLoadedClip(primary, slot, *avoid_set)
+                                           : PickBestLoadedClip(primary, slot);
+            if (!chosen.empty()) {
+                anims[static_cast<std::size_t>(slot)].primary_clip = chosen;
+                if (avoid_set) {
+                    avoid_set->insert(util::ToLowerAscii(chosen));
+                }
             }
+        };
+
+        assign_slot(ActorAnimSlot::Stand);
+        assign_slot(ActorAnimSlot::Walk);
+        assign_slot(ActorAnimSlot::Run);
+        assign_slot(ActorAnimSlot::Attack);
+        assign_slot(ActorAnimSlot::Pain1, &used_pain);
+        assign_slot(ActorAnimSlot::Pain2, &used_pain);
+        assign_slot(ActorAnimSlot::Death1, &used_death);
+        assign_slot(ActorAnimSlot::Death2, &used_death);
+
+        auto& stand  = anims[static_cast<std::size_t>(ActorAnimSlot::Stand)];
+        auto& walk   = anims[static_cast<std::size_t>(ActorAnimSlot::Walk)];
+        auto& run    = anims[static_cast<std::size_t>(ActorAnimSlot::Run)];
+        auto& attack = anims[static_cast<std::size_t>(ActorAnimSlot::Attack)];
+        auto& pain1  = anims[static_cast<std::size_t>(ActorAnimSlot::Pain1)];
+        auto& pain2  = anims[static_cast<std::size_t>(ActorAnimSlot::Pain2)];
+        auto& death1 = anims[static_cast<std::size_t>(ActorAnimSlot::Death1)];
+        auto& death2 = anims[static_cast<std::size_t>(ActorAnimSlot::Death2)];
+
+        if (stand.primary_clip.empty() && !primary.animations.empty() &&
+            !util::EqualsIgnoreCase(primary.animations.front().name, "all_frames")) {
+            stand.primary_clip = primary.animations.front().name;
         }
-    };
-
-    assign_slot(ActorAnimSlot::Stand);
-    assign_slot(ActorAnimSlot::Walk);
-    assign_slot(ActorAnimSlot::Run);
-    assign_slot(ActorAnimSlot::Attack);
-    assign_slot(ActorAnimSlot::Pain1, &used_pain);
-    assign_slot(ActorAnimSlot::Pain2, &used_pain);
-    assign_slot(ActorAnimSlot::Death1, &used_death);
-    assign_slot(ActorAnimSlot::Death2, &used_death);
-
-    // Если какой-то из смежных слотов не нашёлся — мягкий фоллбэк (напр. Walk <-> Run)
-    auto& stand  = anims[static_cast<std::size_t>(ActorAnimSlot::Stand)];
-    auto& walk   = anims[static_cast<std::size_t>(ActorAnimSlot::Walk)];
-    auto& run    = anims[static_cast<std::size_t>(ActorAnimSlot::Run)];
-    auto& attack = anims[static_cast<std::size_t>(ActorAnimSlot::Attack)];
-    auto& pain1  = anims[static_cast<std::size_t>(ActorAnimSlot::Pain1)];
-    auto& pain2  = anims[static_cast<std::size_t>(ActorAnimSlot::Pain2)];
-    auto& death1 = anims[static_cast<std::size_t>(ActorAnimSlot::Death1)];
-    auto& death2 = anims[static_cast<std::size_t>(ActorAnimSlot::Death2)];
-
-    if (stand.primary_clip.empty() && !primary.animations.empty()) {
-        stand.primary_clip = primary.animations.front().name;
+        if (walk.primary_clip.empty())   walk.primary_clip   = !run.primary_clip.empty() ? run.primary_clip : stand.primary_clip;
+        if (run.primary_clip.empty())    run.primary_clip    = walk.primary_clip;
+        if (attack.primary_clip.empty()) attack.primary_clip = stand.primary_clip;
+        if (pain2.primary_clip.empty())  pain2.primary_clip  = pain1.primary_clip;
+        if (death2.primary_clip.empty()) death2.primary_clip = death1.primary_clip;
     }
-    if (walk.primary_clip.empty())   walk.primary_clip   = !run.primary_clip.empty() ? run.primary_clip : stand.primary_clip;
-    if (run.primary_clip.empty())    run.primary_clip    = walk.primary_clip;
-    if (attack.primary_clip.empty()) attack.primary_clip = stand.primary_clip;
-    if (pain2.primary_clip.empty())  pain2.primary_clip  = pain1.primary_clip;
-    if (death2.primary_clip.empty()) death2.primary_clip = death1.primary_clip;
+
+    for (std::size_t i = 0; i < kActorAnimSlotCount; ++i) {
+        CalibrateMappingTiming(static_cast<ActorAnimSlot>(i), primary, upper, anims[i]);
+    }
 }
 
 std::string ActorBakeRecipe::PickBestExternalMd5Anim(
@@ -481,6 +568,7 @@ ActorBakeRecipe ActorBakeRecipe::LoadFromFile(const std::filesystem::path& file_
     if (root.contains("export") && root["export"].is_object()) {
         const auto& exp = root["export"];
         r.weapon_mode  = ParseActorWeaponExportMode(exp.value("weapon_mode", std::string("bake_into_body")));
+        r.skin_format  = ParseActorSkinFormat(exp.value("skin_format", std::string("png")));
         r.atlas_size   = std::clamp(exp.value("atlas_size", 1024), 256, 4096);
         r.max_vertices = std::clamp(exp.value("max_vertices", kMd2MaxVertices), 256, kMd2MaxVertices);
     }
@@ -541,6 +629,7 @@ void ActorBakeRecipe::SaveToFile(const std::filesystem::path& file_path) const {
 
     root["export"] = {
         { "weapon_mode",  std::string(ActorWeaponExportModeName(weapon_mode)) },
+        { "skin_format",  std::string(ActorSkinFormatName(skin_format)) },
         { "atlas_size",   atlas_size },
         { "max_vertices", max_vertices }
     };

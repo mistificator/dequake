@@ -1,4 +1,5 @@
 #include "ModelStudioWidget.hpp"
+#include "ModelBaker.hpp"
 #include "models/ModelLoader.hpp"
 #include "models/RtcwAssemblyResolver.hpp"
 #include "util/PathUtil.hpp"
@@ -441,6 +442,7 @@ void ModelStudioWidget::BuildUi() {
     // --- Вкладка 4: Bake / Export ---
     bake_panel_ = new ActorBakePanel(right_tabs_);
     right_tabs_->addTab(bake_panel_, "Bake / Export");
+    connect(bake_panel_, &ActorBakePanel::bakeMd2Requested, this, &ModelStudioWidget::OnBakeMd2);
 
     main_splitter->setSizes({ 300, 820, 400 });
     main_splitter->setStretchFactor(0, 0);
@@ -631,6 +633,12 @@ void ModelStudioWidget::SetVfs(
     RefreshExternalMd5List();
     RefreshMaterialDiagnostics();
     SyncBakePanel(true);
+}
+
+void ModelStudioWidget::RefreshModelList() {
+    tex_loader_cache_.clear();
+    all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
+    PopulateModelList();
 }
 
 std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(
@@ -1649,6 +1657,115 @@ void ModelStudioWidget::OnLoadBakeRecipe() {
         }
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, "Load Recipe Failed", QString::fromUtf8(ex.what()));
+    }
+}
+
+void ModelStudioWidget::OnBakeMd2() {
+    if (!vfs_ || !viewport_->SlotAsset(ModelSlot::Primary)) {
+        return;
+    }
+
+    auto recipe = BuildRecipeFromCurrentScene();
+    const std::filesystem::path default_root = workspace_output_dir_.empty()
+                                                   ? (std::filesystem::current_path() / "overrides")
+                                                   : workspace_output_dir_;
+    std::error_code ec;
+    std::filesystem::create_directories(default_root, ec);
+
+    const QString chosen_dir = QFileDialog::getExistingDirectory(
+        this,
+        "Select Mod / Overrides Output Directory (models/dequake/<actor_id> will be created inside)",
+        PathToQString(default_root));
+    if (chosen_dir.isEmpty()) {
+        return;
+    }
+
+    render::BakePreloadedScene preloaded;
+    preloaded.primary = viewport_->SlotAsset(ModelSlot::Primary);
+    preloaded.upper   = viewport_->SlotAsset(ModelSlot::Upper);
+    preloaded.head    = viewport_->SlotAsset(ModelSlot::Head);
+    preloaded.weapon  = viewport_->SlotAsset(ModelSlot::Weapon);
+
+    auto loader_for = [&](const std::shared_ptr<const models::ModelAsset>& a)
+        -> std::shared_ptr<textures::TextureLoader> {
+        return a ? GetOrCreateTextureLoader(vfs_->FindMountPrefix(a->source_virtual_path)) : nullptr;
+    };
+    preloaded.primary_tex_loader = loader_for(preloaded.primary);
+    preloaded.upper_tex_loader   = loader_for(preloaded.upper);
+    preloaded.head_tex_loader    = loader_for(preloaded.head);
+    preloaded.weapon_tex_loader  = loader_for(preloaded.weapon);
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    try {
+        const auto res = render::ModelBaker::BakeActor(
+            *vfs_,
+            recipe,
+            std::filesystem::path(chosen_dir.toStdU16String()),
+            &preloaded,
+            prefer_hd_textures_);
+        QApplication::restoreOverrideCursor();
+
+        QString summary =
+            QString("Baked actor <b>%1</b> successfully!<br><br>"
+                    "<b>Output folder:</b> %2<br>"
+                    "<b>Body MD2:</b> %3 verts, %4 tris, %5 frames (%6 KB)%7<br>"
+                    "<b>Atlas:</b> skin.png + skin.pcx (%8 x %8)<br>"
+                    "<b>Manifest:</b> actor.dqmodel.json")
+                .arg(QString::fromStdString(res.actor_id))
+                .arg(PathToQString(res.output_dir).toHtmlEscaped())
+                .arg(res.body_stats.final_xyz_vertices)
+                .arg(res.body_stats.final_triangles)
+                .arg(res.body_stats.final_frames)
+                .arg(res.body_stats.file_size_bytes / 1024)
+                .arg(res.body_stats.decimated
+                         ? (res.body_stats.used_meshoptimizer
+                                ? " <i>(decimated via meshoptimizer)</i>"
+                                : " <i>(decimated via clustering)</i>")
+                         : "")
+                .arg(recipe.atlas_size);
+
+        if (res.has_separate_weapon) {
+            summary += QString("<br><b>Weapon VWeap MD2:</b> %1 verts, %2 tris (%3 KB)")
+            .arg(res.weapon_stats.final_xyz_vertices)
+                .arg(res.weapon_stats.final_triangles)
+                .arg(res.weapon_stats.file_size_bytes / 1024);
+        }
+
+        if (!res.warnings.empty()) {
+            summary += QString("<br><br><span style='color:#ffb84d;'><b>Warnings (%1):</b></span><br>")
+            .arg(res.warnings.size());
+            const std::size_t show_n = std::min<std::size_t>(res.warnings.size(), 6U);
+            for (std::size_t i = 0; i < show_n; ++i) {
+                summary += "• " + QString::fromStdString(res.warnings[i]).toHtmlEscaped() + "<br>";
+            }
+        }
+
+        const QString baked_vpath = QString("models/dequake/%1/tris.md2").arg(QString::fromStdString(res.actor_id));
+
+        // Мгновенно переиндексируем выходную папку в VFS, Map Viewer и списке моделей Студии
+        emit actorBaked(chosen_dir, QString::fromStdString(res.actor_id), baked_vpath);
+
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Information);
+        box.setWindowTitle("Bake to MD2 Complete");
+        box.setTextFormat(Qt::RichText);
+        box.setText(summary);
+        QPushButton* open_baked_btn = box.addButton("Open Baked MD2", QMessageBox::AcceptRole);
+        box.addButton(QMessageBox::Ok);
+        box.exec();
+
+        if (box.clickedButton() == open_baked_btn) {
+            OpenModel(baked_vpath.toStdString());
+            viewport_->RefreshSlotMaterials(ModelSlot::Primary, prefer_hd_textures_);
+        }
+
+        emit statusMessageRequested(
+            "Baked MD2 actor 'misc_actor_" + QString::fromStdString(res.actor_id) +
+                "' -> " + PathToQString(res.body_md2_path),
+            6000);
+    } catch (const std::exception& ex) {
+        QApplication::restoreOverrideCursor();
+        QMessageBox::critical(this, "Bake to MD2 Failed", QString::fromUtf8(ex.what()));
     }
 }
 

@@ -8,11 +8,22 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <optional>
+#include <unordered_map>
+
+#include <nlohmann/json.hpp>
 
 namespace dequake::patches {
 
 namespace {
+
+struct BakedActorManifest {
+    std::string actor_id;
+    std::string model_path;
+    std::string weapon_model_path;
+    DequakeActorAnimLayout layout{};
+};
 
 bool IsCustomRuntimeKey(std::string_view key) noexcept {
     return util::EqualsIgnoreCase(key, DEQ_KEY_DISPOSITION) ||
@@ -24,7 +35,6 @@ bool IsCustomRuntimeKey(std::string_view key) noexcept {
 }
 
 std::string DefaultSkinStemForPlayerModel(std::string_view model_dir) {
-    // В оригинальном Quake II имена стартовых скинов не совпадают с именем папки модели
     if (util::EqualsIgnoreCase(model_dir, "male"))   return "grunt";
     if (util::EqualsIgnoreCase(model_dir, "female")) return "athena";
     if (util::EqualsIgnoreCase(model_dir, "cyborg")) return "oni911";
@@ -46,9 +56,165 @@ std::string ExtractModelDirFromActorClass(std::string_view classname, bool& out_
     return {};
 }
 
-std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::Entity>& entities) {
+// Извлекает <actor_id> из пути вида "models/dequake/<actor_id>/tris.md2"
+std::string ExtractBakedActorIdFromModelPath(std::string_view raw_path) {
+    const std::string norm = util::NormalizeVirtualPath(raw_path);
+    static constexpr std::string_view kPrefix = "models/dequake/";
+    if (!norm.starts_with(kPrefix)) {
+        return {};
+    }
+    const std::string_view tail = std::string_view(norm).substr(kPrefix.size());
+    const std::size_t slash = tail.find('/');
+    if (slash == std::string_view::npos || slash == 0) {
+        return {};
+    }
+    return std::string(tail.substr(0, slash));
+}
+
+bool ReadAnimRange(
+    const nlohmann::json& anims,
+    const char* key,
+    DequakeAnimRange& out,
+    int32_t* out_fire = nullptr) {
+    if (!anims.contains(key) || !anims[key].is_object()) {
+        return false;
+    }
+    const auto& obj = anims[key];
+    const int32_t first = obj.value("first", -1);
+    const int32_t last = obj.value("last", -1);
+    if (first < 0 || last < first) {
+        return false;
+    }
+    const int32_t fps = std::clamp(obj.value("fps", 10), 1, 30);
+    out.first = first;
+    out.last = last;
+    out.step_ms = std::clamp(1000 / fps, 33, 1000);
+    if (out_fire) {
+        *out_fire = obj.value("fire_frame", -1);
+    }
+    return true;
+}
+
+std::optional<BakedActorManifest> LoadBakedActorManifestFromDisk(
+    const std::string& actor_id,
+    const std::vector<std::filesystem::path>& search_dirs) {
+    if (actor_id.empty()) {
+        return std::nullopt;
+    }
+
+    std::filesystem::path manifest_path;
+    for (const auto& dir : search_dirs) {
+        if (dir.empty()) {
+            continue;
+        }
+        const auto cand = dir / "models" / "dequake" / actor_id / "actor.dqmodel.json";
+        if (util::IsExistingRegularFile(cand)) {
+            manifest_path = cand;
+            break;
+        }
+    }
+    if (manifest_path.empty()) {
+        return std::nullopt;
+    }
+
+    try {
+        std::ifstream in(manifest_path);
+        if (!in.is_open()) {
+            return std::nullopt;
+        }
+        nlohmann::json j;
+        in >> j;
+
+        BakedActorManifest m;
+        m.actor_id = actor_id;
+        m.model_path = util::NormalizeVirtualPath(j.value(DEQ_KEY_MODEL, std::string{}));
+        if (m.model_path.empty()) {
+            m.model_path = "models/dequake/" + actor_id + "/tris.md2";
+        }
+        if (j.contains(DEQ_KEY_WEAPON_MODEL) && j[DEQ_KEY_WEAPON_MODEL].is_string()) {
+            m.weapon_model_path = util::NormalizeVirtualPath(j[DEQ_KEY_WEAPON_MODEL].get<std::string>());
+        }
+
+        auto& lay = m.layout;
+        lay.is_custom = 1;
+        lay.stand = { 0, 0, 100 };
+        lay.walk = { 0, 0, 100 };
+        lay.has_real_walk = 0;
+        lay.run = { 0, 0, 100 };
+        lay.attack = { 0, 0, 100 };
+        lay.attack_fire_frame = -1;
+        lay.pain_count = 0;
+        lay.death_count = 0;
+
+        if (j.contains("animations") && j["animations"].is_object()) {
+            const auto& anims = j["animations"];
+
+            const bool has_stand = ReadAnimRange(anims, "stand", lay.stand);
+            const bool has_walk = ReadAnimRange(anims, "walk", lay.walk);
+            const bool has_run = ReadAnimRange(anims, "run", lay.run);
+            const bool has_attack = ReadAnimRange(anims, "attack", lay.attack, &lay.attack_fire_frame);
+
+            if (!has_stand) {
+                lay.stand = has_walk ? lay.walk : (has_run ? lay.run : DequakeAnimRange{ 0, 0, 100 });
+            }
+            if (has_walk) {
+                lay.has_real_walk = 1;
+            } else {
+                lay.walk = has_run ? lay.run : lay.stand;
+            }
+            if (!has_run) {
+                lay.run = has_walk ? lay.walk : lay.stand;
+            }
+            if (!has_attack) {
+                lay.attack = lay.stand;
+            }
+
+            const char* pain_keys[3] = { "pain1", "pain2", "pain3" };
+            for (const char* pk : pain_keys) {
+                DequakeAnimRange r{};
+                if (lay.pain_count < 3 && ReadAnimRange(anims, pk, r)) {
+                    lay.pain[lay.pain_count++] = r;
+                }
+            }
+
+            const char* death_keys[3] = { "death1", "death2", "death3" };
+            for (const char* dk : death_keys) {
+                DequakeAnimRange r{};
+                if (lay.death_count < 3 && ReadAnimRange(anims, dk, r)) {
+                    lay.death[lay.death_count++] = r;
+                }
+            }
+        }
+
+        if (lay.death_count == 0) {
+            lay.death[0] = lay.stand;
+            lay.death_count = 1;
+        }
+
+        return m;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(
+    std::vector<bsp::Entity>& entities,
+    const std::vector<std::filesystem::path>& search_dirs) {
     std::vector<EntityRuntimeDirective> directives;
+    std::unordered_map<std::string, std::optional<BakedActorManifest>> manifest_cache;
     std::size_t actor_auto_id = 1;
+
+    auto find_manifest = [&](const std::string& actor_id) -> const BakedActorManifest* {
+        if (actor_id.empty()) {
+            return nullptr;
+        }
+        auto it = manifest_cache.find(actor_id);
+        if (it == manifest_cache.end()) {
+            it = manifest_cache.emplace(
+                                   actor_id, LoadBakedActorManifestFromDisk(actor_id, search_dirs)).first;
+        }
+        return it->second ? &(*it->second) : nullptr;
+    };
 
     for (auto& ent : entities) {
         if (ent.classname.empty() || util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_WORLDSPAWN)) {
@@ -57,6 +223,19 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::E
 
         bool is_actor_variant = false;
         std::string actor_model_dir = ExtractModelDirFromActorClass(ent.classname, is_actor_variant);
+
+        const BakedActorManifest* baked = nullptr;
+        if (is_actor_variant && !util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_MISC_ACTOR)) {
+            baked = find_manifest(actor_model_dir);
+        }
+        if (!baked) {
+            if (const auto model_prop = ent.FindProperty(DEQ_KEY_MODEL); model_prop && !model_prop->empty()) {
+                const std::string baked_id = ExtractBakedActorIdFromModelPath(*model_prop);
+                if (!baked_id.empty()) {
+                    baked = find_manifest(baked_id);
+                }
+            }
+        }
 
         if (is_actor_variant) {
             if (!util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_MISC_ACTOR)) {
@@ -94,33 +273,52 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::E
             }
         }
 
-        if (const auto skin_prop = ent.FindProperty(DEQ_KEY_PLAYER_SKIN)
-                                       ? ent.FindProperty(DEQ_KEY_PLAYER_SKIN)
-                                       : ent.FindProperty(DEQ_KEY_ALT_SKIN);
-            skin_prop && !skin_prop->empty()) {
-            dir.has_player_skin = true;
-            dir.player_skin = util::ToLowerTrimmed(*skin_prop);
+        if (baked) {
+            dir.has_custom_model = true;
+            dir.custom_model = baked->model_path;
+            dir.has_anim_layout = true;
+            dir.anim_layout = baked->layout;
 
-            // Если на misc_actor явно задан скин другой модели (напр. "female/lotus"), подстраиваем папку оружия
-            if (const std::size_t slash = dir.player_skin.find('/'); slash != std::string::npos && slash > 0) {
-                actor_model_dir = dir.player_skin.substr(0, slash);
+            if (const auto wep_prop = ent.FindProperty(DEQ_KEY_MODEL2)
+                                          ? ent.FindProperty(DEQ_KEY_MODEL2)
+                                          : ent.FindProperty(DEQ_KEY_WEAPON_MODEL);
+                wep_prop && !wep_prop->empty()) {
+                dir.has_model2 = true;
+                if (!util::IsNoneSentinel(*wep_prop)) {
+                    dir.model2 = util::NormalizeVirtualPath(*wep_prop);
+                }
+            } else {
+                dir.has_model2 = true;
+                dir.model2 = baked->weapon_model_path;
             }
-        } else if (is_actor_variant && !actor_model_dir.empty()) {
-            dir.has_player_skin = true;
-            dir.player_skin = actor_model_dir + "/" + DefaultSkinStemForPlayerModel(actor_model_dir);
-        }
+        } else {
+            if (const auto skin_prop = ent.FindProperty(DEQ_KEY_PLAYER_SKIN)
+                                           ? ent.FindProperty(DEQ_KEY_PLAYER_SKIN)
+                                           : ent.FindProperty(DEQ_KEY_ALT_SKIN);
+                skin_prop && !skin_prop->empty()) {
+                dir.has_player_skin = true;
+                dir.player_skin = util::ToLowerTrimmed(*skin_prop);
 
-        if (const auto wep_prop = ent.FindProperty(DEQ_KEY_MODEL2)
-                                      ? ent.FindProperty(DEQ_KEY_MODEL2)
-                                      : ent.FindProperty(DEQ_KEY_WEAPON_MODEL);
-            wep_prop && !wep_prop->empty()) {
-            dir.has_model2 = true;
-            if (!util::IsNoneSentinel(*wep_prop)) {
-                dir.model2 = util::NormalizeVirtualPath(*wep_prop);
+                if (const std::size_t slash = dir.player_skin.find('/'); slash != std::string::npos && slash > 0) {
+                    actor_model_dir = dir.player_skin.substr(0, slash);
+                }
+            } else if (is_actor_variant && !actor_model_dir.empty()) {
+                dir.has_player_skin = true;
+                dir.player_skin = actor_model_dir + "/" + DefaultSkinStemForPlayerModel(actor_model_dir);
             }
-        } else if (is_actor_variant && !actor_model_dir.empty()) {
-            dir.has_model2 = true;
-            dir.model2 = "players/" + actor_model_dir + "/w_machinegun.md2";
+
+            if (const auto wep_prop = ent.FindProperty(DEQ_KEY_MODEL2)
+                                          ? ent.FindProperty(DEQ_KEY_MODEL2)
+                                          : ent.FindProperty(DEQ_KEY_WEAPON_MODEL);
+                wep_prop && !wep_prop->empty()) {
+                dir.has_model2 = true;
+                if (!util::IsNoneSentinel(*wep_prop)) {
+                    dir.model2 = util::NormalizeVirtualPath(*wep_prop);
+                }
+            } else if (is_actor_variant && !actor_model_dir.empty()) {
+                dir.has_model2 = true;
+                dir.model2 = "players/" + actor_model_dir + "/w_machinegun.md2";
+            }
         }
 
         ent.properties.erase(
@@ -129,7 +327,8 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::E
             }),
             ent.properties.end());
 
-        if (dir.has_disposition || dir.has_immortal || dir.has_model2 || dir.has_player_skin) {
+        if (dir.has_disposition || dir.has_immortal || dir.has_model2 ||
+            dir.has_player_skin || dir.has_custom_model || dir.has_anim_layout) {
             directives.push_back(std::move(dir));
         }
     }
@@ -246,7 +445,7 @@ EntityPatchReport EntityPatchRuntime::ApplyToEntityLump(
             report.deleted_count > 0;
 
         if (anything_changed) {
-            report.directives = ExtractAndStripDirectives(applied.active_entities);
+            report.directives = ExtractAndStripDirectives(applied.active_entities, search_dirs);
             report.patched_entities_text = MapOverridePatch::ExportEntText(applied.active_entities);
             report.patch_applied = true;
         }

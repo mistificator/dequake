@@ -30,8 +30,13 @@ constexpr std::size_t kActorAnimSlotCount = static_cast<std::size_t>(ActorAnimSl
 
 enum class ActorWeaponExportMode : std::uint8_t {
     BakeIntoBody = 0, // Впечь оружие в единый меш (100% совпадение с руками)
-    SeparateVWeap,    // Экспортировать отдельным синхронным w_weapon.md2 (model2)
+    SeparateVWeap,    // Экспортировать отдельным синхронным weapon.md2 (model2)
     None              // Экспортировать безоружного NPC
+};
+
+enum class ActorSkinFormat : std::uint8_t {
+    Png = 0, // Компактный PNG (~0.3–1.2 МБ) — нативно в Remaster (Kex), Q2RTX, Q2PRO, Yamagi
+    TgaRle   // Сжатый RLE 24-bit TGA — универсальный фоллбэк
 };
 
 std::string_view ActorAnimSlotKey(ActorAnimSlot slot) noexcept;
@@ -41,6 +46,9 @@ bool DefaultLoopForSlot(ActorAnimSlot slot) noexcept;
 
 std::string_view ActorWeaponExportModeName(ActorWeaponExportMode mode) noexcept;
 ActorWeaponExportMode ParseActorWeaponExportMode(std::string_view raw) noexcept;
+
+std::string_view ActorSkinFormatName(ActorSkinFormat fmt) noexcept;
+ActorSkinFormat ParseActorSkinFormat(std::string_view raw) noexcept;
 
 struct BakedSlotMapping {
     std::string primary_clip; // Имя клипа в слоте Primary (или имя .md5anim для Q4)
@@ -60,7 +68,7 @@ struct ActorBakeRecipe {
     static constexpr int kSchemaVersion = 1;
     static constexpr int kMd2MaxVertices = 2048;
     static constexpr int kMd2MaxTriangles = 4096;
-    static constexpr float kQ2TargetActorHeight = 55.0f; // Вписывается в хитбокс Q2 32x32x56 без клиппинга макушки
+    static constexpr float kQ2TargetActorHeight = 55.0f;
 
     std::string actor_id;
     std::string display_name;
@@ -87,10 +95,11 @@ struct ActorBakeRecipe {
     float scale = 1.0f;
     float z_offset = 0.0f;
     float yaw_offset_deg = 0.0f;
-    float studio_floor_z = -24.0f; // Текущий уровень пола в ModelViewportWidget (-24 или 0)
+    float studio_floor_z = -24.0f;
 
     // Параметры запекания MD2 и атласа
     ActorWeaponExportMode weapon_mode = ActorWeaponExportMode::BakeIntoBody;
+    ActorSkinFormat skin_format = ActorSkinFormat::Png;
     int atlas_size = 1024;
     int max_vertices = kMd2MaxVertices;
 
@@ -98,21 +107,17 @@ struct ActorBakeRecipe {
 
     ActorBakeRecipe();
 
-    // Подбирает осмысленный идентификатор (например, "rtcw_deathshead1", "q3_sarge", "q4_marine")
     static std::string SuggestActorId(std::string_view primary_virtual_path);
 
-    // Вычисляет масштаб и Z-сдвиг для выравнивания сборки внутри эталонного бокса Quake II
     static Q2CalibrationEstimate EstimateQ2Calibration(
         const glm::vec3& assembled_min,
         const glm::vec3& assembled_max,
         float studio_floor_z) noexcept;
 
-    // Автоматически заполняет 8 игровых состояний по загруженным клипам (Q3 / RTCW / Q4 / Q2)
     void AutoFillAnimations(
         const ModelAsset& primary,
         const ModelAsset* upper = nullptr);
 
-    // Подбирает лучший внешний .md5anim из каталога Quake 4 для указанного состояния
     static std::string PickBestExternalMd5Anim(
         ActorAnimSlot slot,
         const std::vector<std::string>& md5anim_paths,

@@ -120,6 +120,7 @@ void MainWindow::BuildUi() {
             [this](const QString& msg, int timeout_ms) {
                 statusBar()->showMessage(msg, timeout_ms);
             });
+    connect(model_studio_, &ModelStudioWidget::actorBaked, this, &MainWindow::OnActorBaked);
 
     // --- Левый док: список карт VFS ---
     maps_dock_ = new QDockWidget("VFS Maps (.bsp)", this);
@@ -695,6 +696,29 @@ std::size_t MainWindow::RefreshVfsCatalogs() {
     return discovered;
 }
 
+void MainWindow::OnActorBaked(
+    const QString& output_root_dir,
+    const QString& actor_id,
+    const QString& /*baked_model_vpath*/) {
+    const std::filesystem::path baked_root(output_root_dir.toStdU16String());
+    if (!baked_root.empty()) {
+        workspace_output_dir_ = baked_root;
+        vfs_.MountOrRefreshDirectory("workspace", baked_root, "");
+    }
+
+    RefreshVfsCatalogs();
+    model_studio_->RefreshModelList();
+
+    if (current_map_) {
+        RebuildActiveEntities(true);
+    }
+
+    statusBar()->showMessage(
+        QString("Mounted baked actor 'misc_actor_%1' in VFS (ready in Model Studio & Map Viewer)")
+            .arg(actor_id),
+        6000);
+}
+
 std::filesystem::path MainWindow::DefaultRemapRulesPath() const {
     if (!workspace_output_dir_.empty()) {
         return workspace_output_dir_ / DEQ_REMAP_RULES_FILENAME;
@@ -782,7 +806,10 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
     }
 
     try {
-        const auto cfg = config::ResourceConfig::LoadFromFile(config_path);
+        auto cfg = config::ResourceConfig::LoadFromFile(config_path);
+        if (cfg.workspace_output_dir.empty()) {
+            cfg.workspace_output_dir = std::filesystem::current_path() / "overrides";
+        }
         workspace_output_dir_ = cfg.workspace_output_dir;
         LoadGlobalRemapRules();
 

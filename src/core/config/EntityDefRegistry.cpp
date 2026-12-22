@@ -399,6 +399,47 @@ std::size_t EntityDefRegistry::DiscoverFromVfs(
     // 5. Регистрируем модели игроков и морпехов (info_player_*, misc_actor*)
     RegisterPlayerModels(player_catalog);
 
+    // 6. Авторегистрируем запечённых актёров (models/dequake/<actor_id>/actor.dqmodel.json)
+    for (const auto& entry : vfs.FindByExtension(".json")) {
+        const std::string rel = StripMountPrefix(vfs, entry.virtual_path);
+        if (!rel.starts_with("models/dequake/") || !rel.ends_with("/actor.dqmodel.json")) {
+            continue;
+        }
+        const auto text = vfs.ReadText(entry.virtual_path);
+        if (!text) {
+            continue;
+        }
+
+        try {
+            const auto j = nlohmann::json::parse(*text);
+            const std::string actor_id = util::ToLowerTrimmed(j.value("actor_id", std::string{}));
+            std::string cls_name = util::ToLowerTrimmed(j.value("classname", std::string{}));
+            if (cls_name.empty() && !actor_id.empty()) {
+                cls_name = std::string(DEQ_CLASS_ACTOR_PREFIX) + actor_id;
+            }
+            const std::string model_path = util::NormalizeVirtualPath(j.value(DEQ_KEY_MODEL, std::string{}));
+            if (cls_name.empty() || model_path.empty()) {
+                continue;
+            }
+
+            EntityDef def = category_defaults_[static_cast<std::size_t>(EntityCategory::Monster)];
+            def.category = EntityCategory::Monster;
+            def.color = ColorForActorVariant(actor_id.empty() ? cls_name : actor_id);
+            if (j.contains("mins")) def.mins = ReadVec3(j["mins"], def.mins);
+            if (j.contains("maxs")) def.maxs = ReadVec3(j["maxs"], def.maxs);
+            def.model_path = model_path;
+            if (j.contains(DEQ_KEY_WEAPON_MODEL) && j[DEQ_KEY_WEAPON_MODEL].is_string()) {
+                def.weapon_model_path = util::NormalizeVirtualPath(j[DEQ_KEY_WEAPON_MODEL].get<std::string>());
+            }
+            // Запечённый актёр использует собственный атлас skin.png/.pcx, а не player_skin
+            def.default_player_skin.clear();
+
+            class_defs_[cls_name] = std::move(def);
+        } catch (...) {
+            // Игнорируем некорректный манифест, не ломая остальные сущности
+        }
+    }
+
     return (class_defs_.size() > before_count) ? (class_defs_.size() - before_count) : 0U;
 }
 

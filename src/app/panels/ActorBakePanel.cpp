@@ -35,7 +35,6 @@ void SelectComboByClipName(QComboBox* combo, std::string_view clip_name) {
             return;
         }
     }
-    // Если клип из загруженного рецепта отсутствует в текущем списке — добавляем его явно
     const QString q = ToQString(clip_name);
     combo->addItem(q + " (missing)", q);
     combo->setCurrentIndex(combo->count() - 1);
@@ -91,6 +90,12 @@ void ActorBakePanel::BuildUi() {
     weapon_mode_combo_->addItem("None (unarmed)", static_cast<int>(models::ActorWeaponExportMode::None));
     cfg_form->addRow("Weapon:", weapon_mode_combo_);
 
+    skin_format_combo_ = new QComboBox(cfg_group);
+    skin_format_combo_->addItem("PNG (compact)", static_cast<int>(models::ActorSkinFormat::Png));
+    skin_format_combo_->addItem("TGA (RLE)", static_cast<int>(models::ActorSkinFormat::TgaRle));
+    skin_format_combo_->setToolTip("PNG is ~10x smaller and natively supported in Remaster, Q2RTX, Q2PRO and Yamagi");
+    cfg_form->addRow("Skin:", skin_format_combo_);
+
     auto* tex_row = new QHBoxLayout();
     atlas_size_combo_ = new QComboBox(cfg_group);
     atlas_size_combo_->addItem("512 x 512", 512);
@@ -117,7 +122,7 @@ void ActorBakePanel::BuildUi() {
     auto_fit_btn_ = new QPushButton("Auto-Fit Q2 Box", cfg_group);
     auto_fit_btn_->setToolTip("Compute scale and Z offset so assembled character fits Q2 32x32x56 hitbox");
     auto_fill_btn_ = new QPushButton("Auto-Fill Clips", cfg_group);
-    auto_fill_btn_->setToolTip("Automatically map 8 states for Q3 / RTCW / Q4 (loads .md5anim if needed) / Q2");
+    auto_fill_btn_->setToolTip("Automatically map 8 states and match original clip duration (Fr / FPS)");
     quick_row->addWidget(auto_fit_btn_);
     quick_row->addWidget(auto_fill_btn_);
     cfg_layout->addLayout(quick_row);
@@ -128,8 +133,8 @@ void ActorBakePanel::BuildUi() {
     auto* anim_layout = new QVBoxLayout(anim_group);
     anim_layout->setSpacing(6);
 
-    anim_table_ = new QTableWidget(static_cast<int>(models::kActorAnimSlotCount), 5, anim_group);
-    anim_table_->setHorizontalHeaderLabels({ "State", "Primary Clip", "Upper Clip", "Fr", "" });
+    anim_table_ = new QTableWidget(static_cast<int>(models::kActorAnimSlotCount), 6, anim_group);
+    anim_table_->setHorizontalHeaderLabels({ "State", "Primary Clip", "Upper Clip", "Fr", "FPS", "" });
     anim_table_->verticalHeader()->setVisible(false);
     anim_table_->setSelectionMode(QAbstractItemView::NoSelection);
     anim_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -137,8 +142,9 @@ void ActorBakePanel::BuildUi() {
     anim_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     anim_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     anim_table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    anim_table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
-    anim_table_->setColumnWidth(4, 30);
+    anim_table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    anim_table_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
+    anim_table_->setColumnWidth(5, 30);
     anim_table_->setMinimumHeight(248);
 
     for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
@@ -162,15 +168,22 @@ void ActorBakePanel::BuildUi() {
         auto* frames_sp = new QSpinBox(anim_table_);
         frames_sp->setRange(0, 64);
         frames_sp->setValue(models::DefaultFrameCountForSlot(slot));
-        frames_sp->setFixedWidth(48);
+        frames_sp->setFixedWidth(46);
         anim_table_->setCellWidget(r, 3, frames_sp);
+
+        auto* fps_sp = new QSpinBox(anim_table_);
+        fps_sp->setRange(1, 30);
+        fps_sp->setValue(10);
+        fps_sp->setFixedWidth(44);
+        fps_sp->setToolTip("Playback speed in Quake II (frames per second)");
+        anim_table_->setCellWidget(r, 4, fps_sp);
 
         auto* prev_btn = new QPushButton(QString::fromUtf8("▶"), anim_table_);
         prev_btn->setFixedSize(26, 22);
         prev_btn->setToolTip("Preview this animation state in 3D viewport");
-        anim_table_->setCellWidget(r, 4, prev_btn);
+        anim_table_->setCellWidget(r, 5, prev_btn);
 
-        rows_[i] = RowUi{ prim_cb, upper_cb, frames_sp, prev_btn };
+        rows_[i] = RowUi{ prim_cb, upper_cb, frames_sp, fps_sp, prev_btn };
 
         connect(prim_cb, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
         connect(frames_sp, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
@@ -208,9 +221,9 @@ void ActorBakePanel::BuildUi() {
     io_row->addWidget(save_recipe_btn_);
     layout->addLayout(io_row);
 
-    bake_md2_btn_ = new QPushButton("Bake to MD2... (Stage M3)", content);
+    bake_md2_btn_ = new QPushButton("Bake to MD2...", content);
     bake_md2_btn_->setEnabled(false);
-    bake_md2_btn_->setToolTip("MD2 ModelBaker & TextureAtlasPacker will be wired in Stage M3");
+    bake_md2_btn_->setToolTip("Bake assembled model, texture atlas (PNG/TGA+PCX) and actor.dqmodel.json");
     layout->addWidget(bake_md2_btn_);
     layout->addStretch(1);
 
@@ -307,6 +320,7 @@ void ActorBakePanel::UpdateSceneContext(
     auto_fill_btn_->setEnabled(has_model);
     use_current_frame_btn_->setEnabled(has_model);
     save_recipe_btn_->setEnabled(has_model);
+    bake_md2_btn_->setEnabled(has_model);
 
     RefreshBudgetSummary();
 }
@@ -320,6 +334,13 @@ void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
         const int widx = weapon_mode_combo_->findData(static_cast<int>(recipe.weapon_mode));
         if (widx >= 0) {
             weapon_mode_combo_->setCurrentIndex(widx);
+        }
+    }
+    {
+        QSignalBlocker bs(skin_format_combo_);
+        const int sidx = skin_format_combo_->findData(static_cast<int>(recipe.skin_format));
+        if (sidx >= 0) {
+            skin_format_combo_->setCurrentIndex(sidx);
         }
     }
     {
@@ -342,6 +363,10 @@ void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
             QSignalBlocker bf(rows_[i].frames_spin);
             rows_[i].frames_spin->setValue(std::clamp(m.target_frames, 0, 64));
         }
+        {
+            QSignalBlocker bfps(rows_[i].fps_spin);
+            rows_[i].fps_spin->setValue(std::clamp(m.fps, 1, 30));
+        }
     }
 
     const auto& atk = recipe.anims[static_cast<std::size_t>(models::ActorAnimSlot::Attack)];
@@ -359,6 +384,8 @@ void ActorBakePanel::FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) co
     in_out_recipe.display_name = display_name_edit_->text().trimmed().toStdString();
     in_out_recipe.weapon_mode =
         static_cast<models::ActorWeaponExportMode>(weapon_mode_combo_->currentData().toInt());
+    in_out_recipe.skin_format =
+        static_cast<models::ActorSkinFormat>(skin_format_combo_->currentData().toInt());
     in_out_recipe.atlas_size = atlas_size_combo_->currentData().toInt();
     in_out_recipe.max_vertices = max_verts_spin_->value();
 
@@ -368,7 +395,7 @@ void ActorBakePanel::FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) co
         dst.primary_clip = rows_[i].primary_clip->currentData().toString().toStdString();
         dst.upper_clip = rows_[i].upper_clip->currentData().toString().toStdString();
         dst.target_frames = rows_[i].frames_spin->value();
-        dst.fps = 10;
+        dst.fps = rows_[i].fps_spin->value();
         dst.loop = models::DefaultLoopForSlot(slot);
         dst.fire_frame = (slot == models::ActorAnimSlot::Attack) ? attack_fire_frame_spin_->value() : -1;
     }
@@ -381,7 +408,7 @@ models::BakedSlotMapping ActorBakePanel::MappingForSlot(models::ActorAnimSlot sl
         m.primary_clip = rows_[idx].primary_clip->currentData().toString().toStdString();
         m.upper_clip = rows_[idx].upper_clip->currentData().toString().toStdString();
         m.target_frames = rows_[idx].frames_spin->value();
-        m.fps = 10;
+        m.fps = rows_[idx].fps_spin->value();
         m.loop = models::DefaultLoopForSlot(slot);
         m.fire_frame = (slot == models::ActorAnimSlot::Attack) ? attack_fire_frame_spin_->value() : -1;
     }
