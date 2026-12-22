@@ -18,6 +18,8 @@ enum class ModelFormat : std::uint8_t {
     Unknown = 0,
     Md2,
     Md3,
+    Mdc,
+    Mds,
     Md5,
     Iqm,
     Gltf,
@@ -27,7 +29,7 @@ enum class ModelFormat : std::uint8_t {
 };
 
 enum class AnimationKind : std::uint8_t {
-    Skeletal = 0, // MD5, IQM, glTF, FBX
+    Skeletal = 0, // MD5, MDS, IQM, glTF, FBX
     VertexMorph   // MD2, MD3
 };
 
@@ -65,13 +67,14 @@ struct ModelSubMesh {
 struct BoneInfo {
     std::string name;
     glm::mat4 offset_matrix{ 1.0f }; // Inverse bind pose matrix
+    float torso_weight = 0.0f;       // Вес вращения торса из RTCW .mds
 };
 
 struct ModelNode {
     std::string name;
     int parent_index = -1;
     int bone_index = -1; // -1, если узел не является деформирующей костью
-    bool is_tag = false; // Истинно для Quake III тегов (tag_torso, tag_head, tag_weapon и т.д.)
+    bool is_tag = false; // Истинно для тегов стыковки (tag_torso, tag_head, tag_weapon и т.д.)
     glm::mat4 local_transform{ 1.0f };
     std::vector<std::uint32_t> mesh_indices; // Индексы сабмешей в ModelAsset::meshes
     std::vector<int> children;
@@ -100,10 +103,11 @@ struct AnimationClip {
     double duration_ticks = 0.0;
     double ticks_per_second = 24.0;
     std::vector<NodeAnimChannel> channels;
-    // Для VertexMorph (MD2/MD3)
+    // Диапазон кадров (для MD2/MD3, а также метаданные клипов RTCW .mds)
     std::uint32_t start_frame = 0;
     std::uint32_t frame_count = 0;
-    std::uint32_t looping_frames = 0; // Сколько последних кадров зацикливаются (Q3 animation.cfg)
+    std::uint32_t looping_frames = 0; // Сколько последних кадров зацикливаются (Q3/RTCW)
+    float move_speed = 0.0f;          // Скорость движения (юниты/с из wolfanim.cfg)
 };
 
 struct TagFrame {
@@ -123,6 +127,7 @@ struct ModelAsset {
     std::vector<ModelNode> nodes;
     std::vector<BoneInfo> bones;
     std::unordered_map<std::string, int> bone_index_by_name;
+    int torso_parent_bone = -1; // Кость разделения ног и торса (RTCW .mds)
 
     // Анимации и теги стыковки
     std::vector<AnimationClip> animations;
@@ -159,8 +164,9 @@ struct ModelAsset {
 struct ModelLoadOptions {
     bool flip_uvs = false;
     bool calc_tangents = true;
-    bool apply_default_q3_skin = true; // Автоматически применять *_default.skin для MD3
+    bool apply_default_q3_skin = true; // Автоматически применять *_default.skin для MD3 / MDS
     bool apply_q3_anim_cfg = true;     // Автоматически парсить animation.cfg для lower.md3 / upper.md3
+    bool apply_rtcw_anim_cfg = true;   // Автоматически парсить wolfanim.cfg для RTCW .mds
     std::string base_prefix;           // Опциональный префикс источника (если пуст — определяется по VFS)
     std::string md5anim_override_path; // Подмена .md5anim для загрузки произвольной анимации Q4
 };

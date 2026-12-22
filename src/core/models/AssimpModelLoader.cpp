@@ -183,6 +183,8 @@ ModelFormat AssimpModelLoader::DetectFormatFromPath(std::string_view virtual_pat
     const std::string lower = ToLowerAscii(virtual_path);
     if (lower.ends_with(".md2")) return ModelFormat::Md2;
     if (lower.ends_with(".md3")) return ModelFormat::Md3;
+    if (lower.ends_with(".mdc")) return ModelFormat::Mdc;
+    if (lower.ends_with(".mds")) return ModelFormat::Mds;
     if (lower.ends_with(".md5mesh") || lower.ends_with(".md5anim")) return ModelFormat::Md5;
     if (lower.ends_with(".iqm")) return ModelFormat::Iqm;
     if (lower.ends_with(".gltf") || lower.ends_with(".glb")) return ModelFormat::Gltf;

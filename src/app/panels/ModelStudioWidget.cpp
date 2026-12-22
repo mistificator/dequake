@@ -1,11 +1,13 @@
 #include "ModelStudioWidget.hpp"
 #include "models/ModelLoader.hpp"
+#include "models/RtcwAssemblyResolver.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <sstream>
-#include <unordered_set>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -37,9 +39,9 @@ constexpr std::size_t SlotIdx(ModelSlot s) noexcept {
 
 const char* SlotDisplayName(ModelSlot s) noexcept {
     switch (s) {
-    case ModelSlot::Primary: return "Primary / Body / Lower";
+    case ModelSlot::Primary: return "Primary / Lower";
     case ModelSlot::Upper:   return "Upper (tag_torso)";
-    case ModelSlot::Head:    return "Head (tag_head / head_joint)";
+    case ModelSlot::Head:    return "Head (tag_head)";
     case ModelSlot::Weapon:  return "Weapon (tag_weapon)";
     case ModelSlot::Count:
     default:                 return "Slot";
@@ -61,6 +63,8 @@ const char* FormatDisplayName(models::ModelFormat fmt) noexcept {
     switch (fmt) {
     case models::ModelFormat::Md2:  return "MD2";
     case models::ModelFormat::Md3:  return "MD3";
+    case models::ModelFormat::Mdc:  return "MDC (RTCW)";
+    case models::ModelFormat::Mds:  return "MDS (RTCW)";
     case models::ModelFormat::Md5:  return "MD5";
     case models::ModelFormat::Iqm:  return "IQM";
     case models::ModelFormat::Gltf: return "glTF";
@@ -88,6 +92,10 @@ std::string SanitizeIdentifier(std::string_view raw) {
     return out;
 }
 
+QString ToQString(std::string_view sv) {
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
 } // namespace
 
 ModelStudioWidget::ModelStudioWidget(QWidget* parent)
@@ -100,12 +108,10 @@ void ModelStudioWidget::BuildUi() {
     root_layout->setContentsMargins(0, 0, 0, 0);
     root_layout->setSpacing(0);
 
-    // --- Верхний тулбар Студии ---
     auto* toolbar = new QToolBar("Model Studio", this);
     toolbar->setMovable(false);
     root_layout->addWidget(toolbar);
 
-    // --- Главный горизонтальный сплиттер: Браузер | Вьюпорт+Таймлайн | Инспектор ---
     auto* main_splitter = new QSplitter(Qt::Horizontal, this);
     root_layout->addWidget(main_splitter, 1);
 
@@ -120,33 +126,38 @@ void ModelStudioWidget::BuildUi() {
     format_filter_combo_->addItem("All", "");
     format_filter_combo_->addItem("MD2", ".md2");
     format_filter_combo_->addItem("MD3", ".md3");
+    format_filter_combo_->addItem("MDC (RTCW)", ".mdc");
+    format_filter_combo_->addItem("MDS (RTCW)", ".mds");
     format_filter_combo_->addItem("MD5", ".md5mesh");
     format_filter_combo_->addItem("glTF/GLB", "gltf");
     format_filter_combo_->addItem("FBX/OBJ", "fbxobj");
-    format_filter_combo_->setFixedWidth(92);
+    format_filter_combo_->setFixedWidth(104);
     filter_row->addWidget(format_filter_combo_);
 
     model_filter_edit_ = new QLineEdit(left_panel);
-    model_filter_edit_->setPlaceholderText("Filter models (sarge, marine...)");
+    model_filter_edit_->setPlaceholderText("Filter models (sarge, infantryss, marine...)");
     model_filter_edit_->setClearButtonEnabled(true);
     filter_row->addWidget(model_filter_edit_, 1);
     left_layout->addLayout(filter_row);
 
+    auto* count_row = new QHBoxLayout();
     model_count_label_ = new QLabel("Models: 0", left_panel);
-    left_layout->addWidget(model_count_label_);
+    count_row->addWidget(model_count_label_, 1);
+
+    auto_assemble_check_ = new QCheckBox("Auto-Assemble", left_panel);
+    auto_assemble_check_->setChecked(true);
+    auto_assemble_check_->setToolTip(
+        "Automatically assemble Q3 (lower+upper+head), Q4 (body+def_head) and RTCW (body.mds+head.md3)");
+    count_row->addWidget(auto_assemble_check_);
+    left_layout->addLayout(count_row);
 
     model_list_ = new QListWidget(left_panel);
     model_list_->setUniformItemSizes(true);
     left_layout->addWidget(model_list_, 1);
 
     auto* open_row = new QHBoxLayout();
-    auto* open_primary_btn = new QPushButton("Open Primary", left_panel);
-    auto_assemble_check_ = new QCheckBox("Auto-Assemble (Q3/Q4)", left_panel);
-    auto_assemble_check_->setChecked(true);
-    auto_assemble_check_->setToolTip(
-        "Automatically assemble Q3 lower+upper+head and attach Q4 def_head on open");
-    open_row->addWidget(open_primary_btn);
-    open_row->addWidget(auto_assemble_check_);
+    auto* open_primary_btn = new QPushButton("Open Selected", left_panel);
+    open_row->addWidget(open_primary_btn, 1);
     left_layout->addLayout(open_row);
 
     auto* attach_row = new QHBoxLayout();
@@ -226,14 +237,9 @@ void ModelStudioWidget::BuildUi() {
     model_stats_label_ = new QLabel("No model loaded", info_group);
     model_stats_label_->setWordWrap(true);
     info_layout->addWidget(model_stats_label_);
-
-    missing_shaders_banner_ = new QLabel("", info_group);
-    missing_shaders_banner_->setWordWrap(true);
-    missing_shaders_banner_->setVisible(false);
-    info_layout->addWidget(missing_shaders_banner_);
     asm_layout->addWidget(info_group);
 
-    auto* slots_group = new QGroupBox("Assembly Slots & Skins", asm_widget);
+    auto* slots_group = new QGroupBox("Assembly Slots & Skins (Q3 / Q4 / RTCW)", asm_widget);
     auto* slots_layout = new QVBoxLayout(slots_group);
     slots_layout->setSpacing(6);
 
@@ -272,14 +278,14 @@ void ModelStudioWidget::BuildUi() {
         }
 
         if (slot == ModelSlot::Head) {
-            q4_head_row_widget_ = new QWidget(slot_box);
-            auto* q4h_row = new QHBoxLayout(q4_head_row_widget_);
-            q4h_row->setContentsMargins(0, 0, 0, 0);
-            q4h_row->addWidget(new QLabel("Q4 Head:", q4_head_row_widget_));
-            q4_head_combo_ = new QComboBox(q4_head_row_widget_);
-            q4h_row->addWidget(q4_head_combo_, 1);
-            q4_head_row_widget_->setVisible(false);
-            s_layout->addWidget(q4_head_row_widget_);
+            head_variant_row_widget_ = new QWidget(slot_box);
+            auto* hv_row = new QHBoxLayout(head_variant_row_widget_);
+            hv_row->setContentsMargins(0, 0, 0, 0);
+            hv_row->addWidget(new QLabel("Variant:", head_variant_row_widget_));
+            head_variant_combo_ = new QComboBox(head_variant_row_widget_);
+            hv_row->addWidget(head_variant_combo_, 1);
+            head_variant_row_widget_->setVisible(false);
+            s_layout->addWidget(head_variant_row_widget_);
         }
 
         connect(slot_ui_[i].clear_button, &QPushButton::clicked, this, [this, slot]() {
@@ -381,23 +387,21 @@ void ModelStudioWidget::BuildUi() {
     anim_layout->addWidget(markers_group, 1);
     right_tabs_->addTab(anim_widget, "Animations");
 
-    // --- Вкладка 3: Materials / Shaders Diagnostics ---
+    // --- Вкладка 3: Materials / Shaders diagnostics ---
     auto* mat_widget = new QWidget(right_tabs_);
     auto* mat_layout = new QVBoxLayout(mat_widget);
     mat_layout->setContentsMargins(6, 6, 6, 6);
     mat_layout->setSpacing(6);
 
-    materials_summary_label_ = new QLabel("No models loaded", mat_widget);
+    materials_summary_label_ = new QLabel("No materials loaded", mat_widget);
     materials_summary_label_->setWordWrap(true);
     mat_layout->addWidget(materials_summary_label_);
 
     auto* mat_ctrl_row = new QHBoxLayout();
-    missing_only_check_ = new QCheckBox("Show MISSING only", mat_widget);
-    mat_ctrl_row->addWidget(missing_only_check_, 1);
-
-    copy_missing_btn_ = new QPushButton("Copy Missing", mat_widget);
-    copy_missing_btn_->setEnabled(false);
-    mat_ctrl_row->addWidget(copy_missing_btn_);
+    show_missing_only_check_ = new QCheckBox("Show MISSING only", mat_widget);
+    mat_ctrl_row->addWidget(show_missing_only_check_, 1);
+    auto* copy_missing_btn = new QPushButton("Copy Missing", mat_widget);
+    mat_ctrl_row->addWidget(copy_missing_btn);
     mat_layout->addLayout(mat_ctrl_row);
 
     materials_table_ = new QTableWidget(0, 4, mat_widget);
@@ -414,7 +418,7 @@ void ModelStudioWidget::BuildUi() {
 
     materials_tab_index_ = right_tabs_->addTab(mat_widget, "Materials");
 
-    main_splitter->setSizes({ 310, 830, 380 });
+    main_splitter->setSizes({ 300, 860, 360 });
     main_splitter->setStretchFactor(0, 0);
     main_splitter->setStretchFactor(1, 1);
     main_splitter->setStretchFactor(2, 0);
@@ -437,11 +441,11 @@ void ModelStudioWidget::BuildUi() {
     add_toggle("Wireframe", false, [this](bool c) { viewport_->SetWireframe(c); });
     add_toggle("Normals", false, [this](bool c) { viewport_->SetShowNormals(c); });
     add_toggle("Backface Cull", true, [this](bool c) { viewport_->SetBackfaceCulling(c); });
+    add_toggle("Collision", false, [this](bool c) { viewport_->SetShowCollisionMeshes(c); });
 
     toolbar->addSeparator();
     add_toggle("Skeleton", true, [this](bool c) { viewport_->SetShowSkeleton(c); });
     add_toggle("Tags", true, [this](bool c) { viewport_->SetShowTags(c); });
-    add_toggle("Collision", false, [this](bool c) { viewport_->SetShowCollisionMeshes(c); });
     add_toggle("Grid", true, [this](bool c) { viewport_->SetShowGrid(c); });
     add_toggle("Axes", true, [this](bool c) { viewport_->SetShowAxes(c); });
     add_toggle("Q2 Box (32x32x56)", true, [this](bool c) { viewport_->SetShowQ2RefBox(c); });
@@ -462,12 +466,6 @@ void ModelStudioWidget::BuildUi() {
                 .arg(fps, 0, 'f', 0));
     });
 
-    connect(missing_only_check_, &QCheckBox::toggled, this, [this](bool) {
-        RefreshMaterialDiagnostics();
-    });
-    connect(copy_missing_btn_, &QPushButton::clicked,
-            this, &ModelStudioWidget::CopyMissingShadersToClipboard);
-
     connect(format_filter_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         PopulateModelList();
     });
@@ -485,15 +483,6 @@ void ModelStudioWidget::BuildUi() {
             OpenModel(path);
         }
     });
-    connect(auto_assemble_check_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
-            const std::string path = primary->source_virtual_path;
-            if (checked || viewport_->SlotAsset(ModelSlot::Upper) || viewport_->SlotAsset(ModelSlot::Head)) {
-                OpenModel(path);
-            }
-        }
-    });
-
     connect(attach_upper_btn, &QPushButton::clicked, this, [this]() {
         if (const auto path = SelectedBrowserModelPath(); !path.empty()) {
             LoadModelIntoSlot(ModelSlot::Upper, path, false);
@@ -510,7 +499,8 @@ void ModelStudioWidget::BuildUi() {
         }
     });
 
-    connect(q4_head_combo_, &QComboBox::currentIndexChanged, this, &ModelStudioWidget::OnQ4HeadVariantChanged);
+    connect(head_variant_combo_, &QComboBox::currentIndexChanged,
+            this, &ModelStudioWidget::OnHeadVariantChanged);
 
     // Таймлайн
     connect(play_pause_btn_, &QPushButton::clicked, this, [this]() {
@@ -576,6 +566,11 @@ void ModelStudioWidget::BuildUi() {
     });
     connect(export_json_btn, &QPushButton::clicked, this, &ModelStudioWidget::ExportMarkersJson);
     connect(export_cpp_btn, &QPushButton::clicked, this, &ModelStudioWidget::ExportMarkersCppHeader);
+
+    // Материалы
+    connect(show_missing_only_check_, &QCheckBox::toggled,
+            this, [this](bool) { RefreshMaterialDiagnostics(); });
+    connect(copy_missing_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnCopyMissingShaders);
 }
 
 void ModelStudioWidget::SetVfs(
@@ -585,8 +580,7 @@ void ModelStudioWidget::SetVfs(
     workspace_output_dir_ = std::move(workspace_output_dir);
     tex_loader_cache_.clear();
     q4_resolver_cache_.clear();
-    q4_head_options_.clear();
-    q4_head_row_widget_->setVisible(false);
+    ClearHeadVariantCombo();
 
     viewport_->ClearAllSlots();
     markers_.clear();
@@ -595,15 +589,13 @@ void ModelStudioWidget::SetVfs(
     all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
     PopulateModelList();
     RefreshSlotInfoUi();
-    RefreshMaterialDiagnostics();
     RefreshAnimationControls();
     RefreshExternalMd5List();
+    RefreshMaterialDiagnostics();
 }
 
-std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(const std::string& prefix) {
-    if (!vfs_) {
-        return nullptr;
-    }
+std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(
+    const std::string& prefix) {
     if (const auto it = tex_loader_cache_.find(prefix); it != tex_loader_cache_.end()) {
         return it->second;
     }
@@ -612,10 +604,8 @@ std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLo
     return loader;
 }
 
-std::shared_ptr<models::Q4AssemblyResolver> ModelStudioWidget::GetOrCreateQ4Resolver(const std::string& prefix) {
-    if (!vfs_) {
-        return nullptr;
-    }
+std::shared_ptr<models::Q4AssemblyResolver> ModelStudioWidget::GetOrCreateQ4Resolver(
+    const std::string& prefix) {
     if (const auto it = q4_resolver_cache_.find(prefix); it != q4_resolver_cache_.end()) {
         return it->second;
     }
@@ -668,43 +658,35 @@ void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
         return;
     }
 
-    const std::string norm = vfs::VirtualFileSystem::NormalizePath(virtual_path);
-    const bool auto_asm = auto_assemble_check_ && auto_assemble_check_->isChecked();
+    if (auto_assemble_check_ && auto_assemble_check_->isChecked()) {
+        if (models::RtcwAssemblyResolver::IsRtcwCharacterPath(*vfs_, virtual_path)) {
+            AutoAssembleRtcwFrom(virtual_path);
+            return;
+        }
 
-    if (auto_asm) {
-        if (norm.ends_with(".md3")) {
-            const auto part = models::Q3AnimConfig::DetectPartFromPath(norm);
+        const std::string lower = util::ToLowerAscii(virtual_path);
+        if (lower.ends_with(".md3")) {
+            const auto part = models::Q3AnimConfig::DetectPartFromPath(virtual_path);
             if (part == models::Q3ModelPart::Lower ||
                 part == models::Q3ModelPart::Upper ||
                 part == models::Q3ModelPart::Head) {
-                AutoAssembleQ3From(norm);
-                return;
+                const std::string dir = util::ParentDir(virtual_path);
+                if (vfs_->Exists(dir + "lower.md3") || vfs_->Exists(dir + "upper.md3")) {
+                    AutoAssembleQ3From(virtual_path);
+                    return;
+                }
             }
-        } else if (norm.ends_with(".md5mesh")) {
-            AutoAssembleQ4From(norm);
+        } else if (lower.ends_with(".md5mesh")) {
+            AutoAssembleQ4From(virtual_path);
             return;
         }
     }
 
-    q4_head_options_.clear();
-    q4_head_row_widget_->setVisible(false);
+    ClearHeadVariantCombo();
+    viewport_->ClearAllSlots();
     markers_.clear();
     RebuildMarkersTable();
-
-    viewport_->BeginBatchUpdate();
-    viewport_->ClearAllSlots();
-    for (auto& ui : slot_ui_) {
-        ui.skin_options.clear();
-        QSignalBlocker b(ui.skin_combo);
-        ui.skin_combo->clear();
-        ui.skin_combo->setEnabled(false);
-    }
-    LoadModelIntoSlot(ModelSlot::Primary, norm, false, {}, true);
-    viewport_->EndBatchUpdate(true);
-
-    RefreshSlotInfoUi();
-    RefreshAnimationControls();
-    RefreshExternalMd5List();
+    LoadModelIntoSlot(ModelSlot::Primary, virtual_path, true);
 }
 
 bool ModelStudioWidget::LoadModelIntoSlot(
@@ -725,14 +707,18 @@ bool ModelStudioWidget::LoadModelIntoSlot(
             models::ModelLoader::LoadFromVfs(*vfs_, virtual_path, opts));
         auto tex_loader = GetOrCreateTextureLoader(prefix);
 
-        viewport_->SetSlotModel(slot, asset, std::move(tex_loader), prefer_hd_textures_, reset_camera, attachment);
+        viewport_->SetSlotModel(
+            slot, asset, std::move(tex_loader), prefer_hd_textures_, reset_camera, attachment);
 
+        // Заполняем список доступных .skin для MD3 и RTCW MDS
         auto& ui = slot_ui_[SlotIdx(slot)];
         ui.skin_options.clear();
         {
             QSignalBlocker blocker(ui.skin_combo);
             ui.skin_combo->clear();
-            if (asset->format == models::ModelFormat::Md3) {
+            if (asset->format == models::ModelFormat::Md3 ||
+                asset->format == models::ModelFormat::Mdc ||
+                asset->format == models::ModelFormat::Mds) {
                 ui.skin_options = models::Q3SkinParser::FindSkinsForModel(*vfs_, virtual_path);
                 for (const auto& opt : ui.skin_options) {
                     ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
@@ -747,12 +733,13 @@ bool ModelStudioWidget::LoadModelIntoSlot(
             if (slot == ModelSlot::Primary) {
                 RefreshExternalMd5List();
             }
-            emit statusMessageRequested(
-                QString("Loaded %1 into %2 (%3 tris)")
-                    .arg(QString::fromStdString(FileNameOnly(virtual_path)))
-                    .arg(SlotDisplayName(slot))
-                    .arg(asset->TotalTriangleCount()));
         }
+
+        emit statusMessageRequested(
+            QString("Loaded %1 into %2 (%3 tris)")
+                .arg(ToQString(util::FileName(virtual_path)))
+                .arg(SlotDisplayName(slot))
+                .arg(asset->TotalTriangleCount()));
         return true;
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, "Model Load Failed", QString::fromUtf8(ex.what()));
@@ -765,56 +752,33 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
         return;
     }
 
-    const std::string dir = ParentDir(virtual_path);
+    const std::string dir = util::ParentDir(virtual_path);
     const std::string lower_path = dir + "lower.md3";
     const std::string upper_path = dir + "upper.md3";
-    const std::string head_path  = dir + "head.md3";
+    const std::string head_path = dir + "head.md3";
 
     const bool has_lower = vfs_->Exists(lower_path);
     const bool has_upper = vfs_->Exists(upper_path);
-    const bool has_head  = vfs_->Exists(head_path);
+    const bool has_head = vfs_->Exists(head_path);
 
-    q4_head_options_.clear();
-    q4_head_row_widget_->setVisible(false);
+    ClearHeadVariantCombo();
     markers_.clear();
     RebuildMarkersTable();
 
     viewport_->BeginBatchUpdate();
     viewport_->ClearAllSlots();
-    for (auto& ui : slot_ui_) {
-        ui.skin_options.clear();
-        QSignalBlocker b(ui.skin_combo);
-        ui.skin_combo->clear();
-        ui.skin_combo->setEnabled(false);
-    }
 
+    if (has_lower) {
+        LoadModelIntoSlot(ModelSlot::Primary, lower_path, false, {}, true);
+    }
+    if (has_upper) {
+        LoadModelIntoSlot(has_lower ? ModelSlot::Upper : ModelSlot::Primary, upper_path, false, {}, true);
+    }
+    if (has_head) {
+        LoadModelIntoSlot(ModelSlot::Head, head_path, false, {}, true);
+    }
     if (!has_lower && !has_upper && !has_head) {
         LoadModelIntoSlot(ModelSlot::Primary, virtual_path, false, {}, true);
-    } else {
-        if (has_lower) {
-            LoadModelIntoSlot(ModelSlot::Primary, lower_path, false, {}, true);
-        }
-        if (has_upper) {
-            LoadModelIntoSlot(has_lower ? ModelSlot::Upper : ModelSlot::Primary, upper_path, false, {}, true);
-        }
-        if (has_head) {
-            LoadModelIntoSlot(ModelSlot::Head, head_path, false, {}, true);
-        }
-    }
-
-    if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
-        int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
-        if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
-        if (legs_clip >= 0) {
-            viewport_->SetSlotClip(ModelSlot::Primary, legs_clip);
-        }
-    }
-    if (auto upper = viewport_->SlotAsset(ModelSlot::Upper)) {
-        int torso_clip = FindClipIndexByName(*upper, "TORSO_STAND");
-        if (torso_clip < 0) torso_clip = FindClipIndexByName(*upper, "TORSO_STAND2");
-        if (torso_clip >= 0) {
-            viewport_->SetSlotClip(ModelSlot::Upper, torso_clip);
-        }
     }
 
     viewport_->EndBatchUpdate(true);
@@ -823,13 +787,13 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
     RefreshAnimationControls();
     RefreshExternalMd5List();
 
+    // Выбираем естественные стартовые позы вместо BOTH_DEATH1
     if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
         int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
         if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
         if (legs_clip >= 0) {
             const int idx = primary_clip_combo_->findData(legs_clip);
             if (idx >= 0) {
-                QSignalBlocker b(primary_clip_combo_);
                 primary_clip_combo_->setCurrentIndex(idx);
             }
         }
@@ -840,13 +804,12 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
         if (torso_clip >= 0) {
             const int idx = upper_clip_combo_->findData(torso_clip);
             if (idx >= 0) {
-                QSignalBlocker b(upper_clip_combo_);
                 upper_clip_combo_->setCurrentIndex(idx);
             }
         }
     }
 
-    emit statusMessageRequested(QString("Auto-assembled Q3 model from %1").arg(QString::fromStdString(dir)));
+    emit statusMessageRequested(QString("Assembled Q3 model from %1").arg(QString::fromStdString(dir)));
 }
 
 void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
@@ -854,74 +817,162 @@ void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
         return;
     }
 
-    const std::string prefix = vfs_->FindMountPrefix(virtual_path);
-    auto resolver = GetOrCreateQ4Resolver(prefix);
-
-    q4_head_options_.clear();
-    if (resolver) {
-        q4_head_options_ = resolver->FindHeadAttachments(virtual_path);
-        if (q4_head_options_.empty()) {
-            if (auto def_head = resolver->ResolveDefaultHead(virtual_path)) {
-                q4_head_options_.push_back(std::move(*def_head));
-            }
-        }
-    }
-
+    ClearHeadVariantCombo();
     markers_.clear();
     RebuildMarkersTable();
 
+    const std::string prefix = vfs_->FindMountPrefix(virtual_path);
+    auto resolver = GetOrCreateQ4Resolver(prefix);
+    const auto heads = resolver->FindHeadAttachments(virtual_path);
+
     viewport_->BeginBatchUpdate();
     viewport_->ClearAllSlots();
-    for (auto& ui : slot_ui_) {
-        ui.skin_options.clear();
-        QSignalBlocker b(ui.skin_combo);
-        ui.skin_combo->clear();
-        ui.skin_combo->setEnabled(false);
-    }
 
     const bool body_ok = LoadModelIntoSlot(ModelSlot::Primary, virtual_path, false, {}, true);
-    if (body_ok && !q4_head_options_.empty()) {
-        const auto& h = q4_head_options_.front();
-        SlotAttachment attach{ h.head_joint, h.head_offset };
-        LoadModelIntoSlot(ModelSlot::Head, h.head_mesh_path, false, attach, true);
+    if (body_ok && !heads.empty()) {
+        std::vector<HeadVariantOption> options;
+        options.reserve(heads.size());
+        for (const auto& h : heads) {
+            HeadVariantOption opt;
+            opt.label = h.entity_def_name.empty()
+                            ? std::string(util::FileName(h.head_mesh_path))
+                            : (h.entity_def_name + " (" + std::string(util::FileName(h.head_mesh_path)) + ")");
+            opt.mesh_path = h.head_mesh_path;
+            opt.attachment = SlotAttachment{ h.head_joint, h.head_offset };
+            options.push_back(std::move(opt));
+        }
+
+        LoadModelIntoSlot(ModelSlot::Head, options[0].mesh_path, false, options[0].attachment, true);
+        PopulateHeadVariantCombo(std::move(options), 0);
     }
 
     viewport_->EndBatchUpdate(true);
-
-    {
-        QSignalBlocker b(q4_head_combo_);
-        q4_head_combo_->clear();
-        for (const auto& h : q4_head_options_) {
-            const QString label = QString("%1  (%2)")
-            .arg(QString::fromStdString(FileNameOnly(h.head_mesh_path)))
-                .arg(QString::fromStdString(h.entity_def_name));
-            q4_head_combo_->addItem(label);
-        }
-        q4_head_row_widget_->setVisible(!q4_head_options_.empty());
-    }
 
     RefreshSlotInfoUi();
     RefreshAnimationControls();
     RefreshExternalMd5List();
 
-    if (!q4_head_options_.empty()) {
+    if (body_ok && !head_variant_options_.empty()) {
         emit statusMessageRequested(
-            QString("Auto-assembled Q4 model + head (%1 via %2)")
-                .arg(QString::fromStdString(FileNameOnly(q4_head_options_.front().head_mesh_path)))
-                .arg(QString::fromStdString(q4_head_options_.front().head_joint)));
-    } else {
-        emit statusMessageRequested(
-            QString("Loaded %1").arg(QString::fromStdString(FileNameOnly(virtual_path))));
+            QString("Assembled Q4 character (%1 head variant(s))").arg(head_variant_options_.size()));
     }
 }
 
-void ModelStudioWidget::OnQ4HeadVariantChanged(int combo_index) {
-    if (combo_index < 0 || static_cast<std::size_t>(combo_index) >= q4_head_options_.size()) {
+void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
+    if (!vfs_) {
         return;
     }
-    const auto& h = q4_head_options_[static_cast<std::size_t>(combo_index)];
-    SlotAttachment attach{ h.head_joint, h.head_offset };
-    LoadModelIntoSlot(ModelSlot::Head, h.head_mesh_path, false, attach);
+
+    const auto plan = models::RtcwAssemblyResolver::ResolveFrom(*vfs_, virtual_path);
+    if (!plan) {
+        ClearHeadVariantCombo();
+        viewport_->ClearAllSlots();
+        markers_.clear();
+        RebuildMarkersTable();
+        LoadModelIntoSlot(ModelSlot::Primary, virtual_path, true);
+        return;
+    }
+
+    ClearHeadVariantCombo();
+    markers_.clear();
+    RebuildMarkersTable();
+
+    viewport_->BeginBatchUpdate();
+    viewport_->ClearAllSlots();
+
+    const bool body_ok = LoadModelIntoSlot(ModelSlot::Primary, plan->body_path, false, {}, true);
+    bool head_attached = false;
+
+    if (body_ok && !plan->heads.empty()) {
+        const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+        const bool has_head_tag = primary && models::RtcwAssemblyResolver::HasTag(*primary, "tag_head");
+
+        if (has_head_tag) {
+            std::vector<HeadVariantOption> options;
+            options.reserve(plan->heads.size());
+            for (const auto& h : plan->heads) {
+                HeadVariantOption opt;
+                opt.label = h.label;
+                opt.mesh_path = h.head_mesh_path;
+                opt.attachment = SlotAttachment{ h.attach_tag, h.head_offset };
+                options.push_back(std::move(opt));
+            }
+
+            head_attached = LoadModelIntoSlot(
+                ModelSlot::Head, options[0].mesh_path, false, options[0].attachment, true);
+            PopulateHeadVariantCombo(std::move(options), 0);
+        }
+    }
+
+    // Ставим естественный idle-клип из wolfanim.cfg вместо 0-го клипа смерти
+    int idle_clip = -1;
+    if (body_ok) {
+        if (const auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
+            idle_clip = models::RtcwAssemblyResolver::PickBestIdleClipIndex(*primary);
+            if (idle_clip >= 0) {
+                viewport_->SetSlotClip(ModelSlot::Primary, idle_clip);
+            }
+        }
+    }
+
+    viewport_->EndBatchUpdate(true);
+
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    RefreshExternalMd5List();
+
+    if (idle_clip >= 0) {
+        const int combo_idx = primary_clip_combo_->findData(idle_clip);
+        if (combo_idx >= 0) {
+            QSignalBlocker b(primary_clip_combo_);
+            primary_clip_combo_->setCurrentIndex(combo_idx);
+        }
+    }
+
+    if (body_ok) {
+        emit statusMessageRequested(
+            head_attached
+                ? QString("Assembled RTCW character from %1 (%2 head variant(s))")
+                      .arg(QString::fromStdString(util::ParentDir(plan->body_path)))
+                      .arg(head_variant_options_.size())
+                : QString("Loaded RTCW model: %1").arg(ToQString(util::FileName(plan->body_path))));
+    }
+}
+
+void ModelStudioWidget::PopulateHeadVariantCombo(
+    std::vector<HeadVariantOption> options,
+    int initial_index) {
+    head_variant_options_ = std::move(options);
+    QSignalBlocker blocker(head_variant_combo_);
+    head_variant_combo_->clear();
+    for (const auto& opt : head_variant_options_) {
+        head_variant_combo_->addItem(QString::fromStdString(opt.label));
+    }
+    const bool visible = head_variant_options_.size() > 1;
+    head_variant_row_widget_->setVisible(visible);
+    if (!head_variant_options_.empty()) {
+        head_variant_combo_->setCurrentIndex(
+            std::clamp(initial_index, 0, static_cast<int>(head_variant_options_.size()) - 1));
+    }
+}
+
+void ModelStudioWidget::ClearHeadVariantCombo() {
+    head_variant_options_.clear();
+    if (head_variant_combo_) {
+        QSignalBlocker blocker(head_variant_combo_);
+        head_variant_combo_->clear();
+    }
+    if (head_variant_row_widget_) {
+        head_variant_row_widget_->setVisible(false);
+    }
+}
+
+void ModelStudioWidget::OnHeadVariantChanged(int combo_index) {
+    if (combo_index < 0 || static_cast<std::size_t>(combo_index) >= head_variant_options_.size()) {
+        return;
+    }
+    const auto& opt = head_variant_options_[static_cast<std::size_t>(combo_index)];
+    LoadModelIntoSlot(ModelSlot::Head, opt.mesh_path, false, opt.attachment, false);
 }
 
 void ModelStudioWidget::OnSlotSkinChanged(ModelSlot slot, int combo_index) {
@@ -958,9 +1009,8 @@ void ModelStudioWidget::OnClearSlot(ModelSlot slot) {
         ui.skin_combo->clear();
         ui.skin_combo->setEnabled(false);
     }
-    if (slot == ModelSlot::Primary) {
-        q4_head_options_.clear();
-        q4_head_row_widget_->setVisible(false);
+    if (slot == ModelSlot::Primary || slot == ModelSlot::Head) {
+        ClearHeadVariantCombo();
     }
     RefreshSlotInfoUi();
     RefreshAnimationControls();
@@ -992,13 +1042,13 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
     const glm::vec3 sz = primary->bounds_max - primary->bounds_min;
     const std::size_t morph_frames = primary->HasMorphFrames() ? primary->meshes[0].morph_frames.size() : 0;
 
-    model_stats_label_->setText(
+    QString html =
         QString("<b>%1</b> (%2)<br>"
                 "Meshes: %3 | Verts: %4 | Tris: %5<br>"
                 "Bones: %6 | Tags: %7 | Morph frames: %8<br>"
                 "Bounds size: (%9, %10, %11)<br>"
                 "Z range: [%12 .. %13]")
-            .arg(QString::fromStdString(FileNameOnly(primary->source_virtual_path)))
+            .arg(ToQString(util::FileName(primary->source_virtual_path)))
             .arg(FormatDisplayName(primary->format))
             .arg(primary->meshes.size())
             .arg(primary->TotalVertexCount())
@@ -1010,146 +1060,14 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
             .arg(sz.y, 0, 'f', 1)
             .arg(sz.z, 0, 'f', 1)
             .arg(primary->bounds_min.z, 0, 'f', 1)
-            .arg(primary->bounds_max.z, 0, 'f', 1));
-}
+            .arg(primary->bounds_max.z, 0, 'f', 1);
 
-void ModelStudioWidget::RefreshMaterialDiagnostics() {
-    cached_material_diags_ = viewport_->CollectMaterialDiagnostics();
-
-    std::size_t total = cached_material_diags_.size();
-    std::size_t missing_count = 0;
-    std::size_t non_visual_count = 0;
-    std::size_t no_tex_count = 0;
-    for (const auto& item : cached_material_diags_) {
-        if (item.diag.is_non_visual) {
-            ++non_visual_count;
-        } else if (!item.diag.resolved) {
-            ++missing_count;
-        } else if (!item.diag.has_texture_path) {
-            ++no_tex_count;
-        }
+    if (last_missing_material_count_ > 0) {
+        html += QString("<br><span style='color:#ff5cc4;'><b>Missing textures/shaders: %1</b></span>")
+        .arg(last_missing_material_count_);
     }
 
-    const bool only_missing = missing_only_check_ && missing_only_check_->isChecked();
-    materials_table_->setRowCount(0);
-
-    for (const auto& item : cached_material_diags_) {
-        if (only_missing && (item.diag.resolved || item.diag.is_non_visual)) {
-            continue;
-        }
-
-        const int row = materials_table_->rowCount();
-        materials_table_->insertRow(row);
-
-        const QString slot_txt = SlotShortName(item.slot);
-        const QString sub_txt = QString::fromStdString(
-            item.diag.submesh_name.empty() ? "<mesh>" : item.diag.submesh_name);
-        const QString path_txt = QString::fromStdString(
-            item.diag.has_texture_path ? item.diag.texture_path
-                                       : (item.diag.material_name.empty() ? "<none>" : item.diag.material_name));
-
-        QString status_txt;
-        QColor status_color;
-        if (item.diag.is_non_visual) {
-            status_txt = "COLLISION";
-            status_color = QColor(90, 200, 245);
-        } else if (!item.diag.resolved) {
-            status_txt = "MISSING";
-            status_color = QColor(255, 77, 196);
-        } else if (!item.diag.has_texture_path) {
-            status_txt = "NO TEX";
-            status_color = QColor(165, 165, 175);
-        } else {
-            status_txt = "OK";
-            status_color = QColor(78, 201, 112);
-        }
-
-        auto* slot_item = new QTableWidgetItem(slot_txt);
-        auto* sub_item = new QTableWidgetItem(sub_txt);
-        auto* path_item = new QTableWidgetItem(path_txt);
-        auto* status_item = new QTableWidgetItem(status_txt);
-
-        const QString tooltip = QString("Material: %1\nTexture/Shader: %2")
-                                    .arg(QString::fromStdString(item.diag.material_name))
-                                    .arg(QString::fromStdString(item.diag.texture_path));
-        path_item->setToolTip(tooltip);
-        sub_item->setToolTip(tooltip);
-
-        status_item->setForeground(QBrush(status_color));
-        if (!item.diag.resolved && !item.diag.is_non_visual) {
-            path_item->setForeground(QBrush(QColor(255, 120, 210)));
-        } else if (item.diag.is_non_visual) {
-            path_item->setForeground(QBrush(QColor(135, 195, 225)));
-        }
-
-        materials_table_->setItem(row, 0, slot_item);
-        materials_table_->setItem(row, 1, sub_item);
-        materials_table_->setItem(row, 2, path_item);
-        materials_table_->setItem(row, 3, status_item);
-    }
-
-    if (total == 0) {
-        materials_summary_label_->setText("No models loaded");
-        missing_shaders_banner_->setVisible(false);
-    } else if (missing_count > 0) {
-        QString txt = QString("Surfaces: %1 | <span style='color:#4ec970;'>OK: %2</span> | "
-                              "<span style='color:#ff4dc4;'><b>MISSING: %3</b></span>")
-                          .arg(total)
-                          .arg(total - missing_count - non_visual_count)
-                          .arg(missing_count);
-        if (non_visual_count > 0) {
-            txt += QString(" | <span style='color:#5ac8f5;'>Collision: %1</span>").arg(non_visual_count);
-        }
-        materials_summary_label_->setText(txt);
-        missing_shaders_banner_->setText(
-            QString("<span style='color:#ff4dc4;'><b>Unresolved shaders/textures: %1</b> "
-                    "(see Materials tab)</span>")
-                .arg(missing_count));
-        missing_shaders_banner_->setVisible(true);
-    } else {
-        QString txt = QString("Surfaces: %1 | <span style='color:#4ec970;'><b>All visual resolved</b></span>")
-        .arg(total);
-        if (non_visual_count > 0) {
-            txt += QString(" | <span style='color:#5ac8f5;'>Collision: %1</span>").arg(non_visual_count);
-        }
-        if (no_tex_count > 0) {
-            txt += QString(" (%1 untextured)").arg(no_tex_count);
-        }
-        materials_summary_label_->setText(txt);
-        missing_shaders_banner_->setVisible(false);
-    }
-
-    copy_missing_btn_->setEnabled(missing_count > 0);
-    if (right_tabs_ && materials_tab_index_ >= 0) {
-        right_tabs_->setTabText(
-            materials_tab_index_,
-            missing_count > 0 ? QString("Materials (%1!)").arg(missing_count) : QString("Materials"));
-    }
-}
-
-void ModelStudioWidget::CopyMissingShadersToClipboard() {
-    std::unordered_set<std::string> seen;
-    QStringList lines;
-
-    for (const auto& item : cached_material_diags_) {
-        if (item.diag.resolved || item.diag.is_non_visual) {
-            continue;
-        }
-        const std::string& key = item.diag.has_texture_path ? item.diag.texture_path : item.diag.material_name;
-        if (!key.empty() && seen.insert(key).second) {
-            lines.push_back(QString::fromStdString(key));
-        }
-    }
-
-    if (lines.isEmpty()) {
-        return;
-    }
-
-    if (QClipboard* cb = QApplication::clipboard()) {
-        cb->setText(lines.join('\n'));
-        emit statusMessageRequested(
-            QString("Copied %1 unresolved shader/texture path(s) to clipboard").arg(lines.size()));
-    }
+    model_stats_label_->setText(html);
 }
 
 void ModelStudioWidget::RefreshAnimationControls() {
@@ -1172,6 +1090,9 @@ void ModelStudioWidget::RefreshAnimationControls() {
             } else {
                 const double sec = (c.ticks_per_second > 1e-4) ? (c.duration_ticks / c.ticks_per_second) : 0.0;
                 label += QString("  (%1s)").arg(sec, 0, 'f', 2);
+                if (c.move_speed > 0.1f) {
+                    label += QString(" [%1 u/s]").arg(c.move_speed, 0, 'f', 0);
+                }
             }
             combo->addItem(label, static_cast<int>(i));
         }
@@ -1194,9 +1115,112 @@ void ModelStudioWidget::RefreshExternalMd5List() {
 
     const auto anims = models::ModelLoader::FindExternalMd5Animations(*vfs_, primary->source_virtual_path);
     for (const auto& path : anims) {
-        md5_anim_combo_->addItem(QString::fromStdString(FileNameOnly(path)), QString::fromStdString(path));
+        md5_anim_combo_->addItem(ToQString(util::FileName(path)), QString::fromStdString(path));
     }
     md5_anim_group_->setVisible(!anims.empty());
+}
+
+void ModelStudioWidget::RefreshMaterialDiagnostics() {
+    const auto all_diags = viewport_->CollectMaterialDiagnostics();
+    const bool missing_only = show_missing_only_check_ && show_missing_only_check_->isChecked();
+
+    std::size_t total_visual = 0;
+    std::size_t missing_cnt = 0;
+    std::size_t hidden_cnt = 0;
+
+    materials_table_->setRowCount(0);
+
+    for (const auto& item : all_diags) {
+        const auto& d = item.diag;
+        if (d.is_non_visual) {
+            ++hidden_cnt;
+        } else {
+            ++total_visual;
+            if (!d.resolved) {
+                ++missing_cnt;
+            }
+        }
+
+        if (missing_only && (d.resolved || d.is_non_visual)) {
+            continue;
+        }
+
+        const int row = materials_table_->rowCount();
+        materials_table_->insertRow(row);
+
+        const QString shader_str = !d.texture_path.empty()
+                                       ? QString::fromStdString(d.texture_path)
+                                       : QString::fromStdString(d.material_name);
+
+        QString status_str = "OK";
+        QColor status_col(90, 225, 130);
+        if (d.is_non_visual) {
+            status_str = "COLLISION";
+            status_col = QColor(115, 185, 245);
+        } else if (!d.resolved) {
+            status_str = "MISSING";
+            status_col = QColor(255, 95, 195);
+        } else if (!d.has_texture_path) {
+            status_str = "COLOR";
+            status_col = QColor(200, 205, 215);
+        }
+
+        materials_table_->setItem(row, 0, new QTableWidgetItem(SlotShortName(item.slot)));
+        materials_table_->setItem(row, 1, new QTableWidgetItem(QString::fromStdString(d.submesh_name)));
+        materials_table_->setItem(row, 2, new QTableWidgetItem(shader_str));
+
+        auto* st_item = new QTableWidgetItem(status_str);
+        st_item->setForeground(QBrush(status_col));
+        materials_table_->setItem(row, 3, st_item);
+    }
+
+    last_missing_material_count_ = missing_cnt;
+
+    if (all_diags.empty()) {
+        materials_summary_label_->setText("No materials loaded");
+    } else {
+        materials_summary_label_->setText(
+            QString("Visual: %1 | Missing: %2 | Collision/Hidden: %3")
+                .arg(total_visual)
+                .arg(missing_cnt)
+                .arg(hidden_cnt));
+    }
+
+    if (materials_tab_index_ >= 0 && right_tabs_) {
+        right_tabs_->setTabText(
+            materials_tab_index_,
+            missing_cnt > 0
+                ? QString("Materials (%1!)").arg(missing_cnt)
+                : QString("Materials (%1)").arg(all_diags.size()));
+    }
+
+    RefreshSlotInfoUi();
+}
+
+void ModelStudioWidget::OnCopyMissingShaders() {
+    const auto all_diags = viewport_->CollectMaterialDiagnostics();
+    QStringList missing;
+    for (const auto& item : all_diags) {
+        const auto& d = item.diag;
+        if (!d.resolved && !d.is_non_visual) {
+            const QString s = !d.texture_path.empty()
+            ? QString::fromStdString(d.texture_path)
+            : QString::fromStdString(d.material_name);
+            if (!s.isEmpty() && !missing.contains(s)) {
+                missing.push_back(s);
+            }
+        }
+    }
+
+    if (missing.isEmpty()) {
+        emit statusMessageRequested("No missing shaders to copy");
+        return;
+    }
+
+    if (auto* cb = QApplication::clipboard()) {
+        cb->setText(missing.join('\n'));
+    }
+    emit statusMessageRequested(QString("Copied %1 missing shader path(s) to clipboard").arg(missing.size()));
 }
 
 void ModelStudioWidget::OnLoadExternalMd5Anim() {
@@ -1231,7 +1255,7 @@ void ModelStudioWidget::OnLoadExternalMd5Anim() {
         viewport_->SetPlaying(true);
 
         emit statusMessageRequested(
-            QString("Loaded .md5anim: %1").arg(QString::fromStdString(FileNameOnly(anim_path))));
+            QString("Loaded .md5anim: %1").arg(ToQString(util::FileName(anim_path))));
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, "MD5 Animation Load Failed", QString::fromUtf8(ex.what()));
     }
@@ -1344,7 +1368,8 @@ void ModelStudioWidget::ExportMarkersJson() {
             { "start_frame", c.start_frame },
             { "frame_count", c.frame_count },
             { "looping_frames", c.looping_frames },
-            { "fps", c.ticks_per_second }
+            { "fps", c.ticks_per_second },
+            { "move_speed", c.move_speed }
         });
     }
     root["clips"] = std::move(clips_arr);
@@ -1383,7 +1408,7 @@ void ModelStudioWidget::ExportMarkersCppHeader() {
         return;
     }
 
-    const std::string prefix = SanitizeIdentifier(FileNameOnly(primary->source_virtual_path));
+    const std::string prefix = SanitizeIdentifier(util::FileName(primary->source_virtual_path));
 
     std::ostringstream ss;
     ss << "// Generated by Dequake Studio\n"
@@ -1431,19 +1456,6 @@ void ModelStudioWidget::ExportMarkersCppHeader() {
     }
     out << ss.str();
     emit statusMessageRequested("Exported C++ header to " + path);
-}
-
-std::string ModelStudioWidget::ParentDir(std::string_view path) {
-    const std::size_t slash = path.rfind('/');
-    if (slash == std::string_view::npos) {
-        return {};
-    }
-    return std::string(path.substr(0, slash + 1));
-}
-
-std::string ModelStudioWidget::FileNameOnly(std::string_view path) {
-    const std::size_t slash = path.rfind('/');
-    return std::string((slash == std::string_view::npos) ? path : path.substr(slash + 1));
 }
 
 int ModelStudioWidget::FindClipIndexByName(

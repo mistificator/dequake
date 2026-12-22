@@ -56,6 +56,12 @@ private:
         std::vector<models::Q3SkinOption> skin_options;
     };
 
+    struct HeadVariantOption {
+        std::string label;
+        std::string mesh_path;
+        SlotAttachment attachment;
+    };
+
     void BuildUi();
     void PopulateModelList();
     std::string SelectedBrowserModelPath() const;
@@ -70,15 +76,19 @@ private:
                            bool defer_ui_refresh = false);
     void AutoAssembleQ3From(const std::string& virtual_path);
     void AutoAssembleQ4From(const std::string& virtual_path);
-    void OnQ4HeadVariantChanged(int combo_index);
+    void AutoAssembleRtcwFrom(const std::string& virtual_path);
+
+    void PopulateHeadVariantCombo(std::vector<HeadVariantOption> options, int initial_index = 0);
+    void ClearHeadVariantCombo();
+    void OnHeadVariantChanged(int combo_index);
     void OnSlotSkinChanged(ModelSlot slot, int combo_index);
     void OnClearSlot(ModelSlot slot);
 
     void RefreshSlotInfoUi();
-    void RefreshMaterialDiagnostics();
-    void CopyMissingShadersToClipboard();
     void RefreshAnimationControls();
     void RefreshExternalMd5List();
+    void RefreshMaterialDiagnostics();
+    void OnCopyMissingShaders();
     void OnLoadExternalMd5Anim();
 
     void OnPlaybackUpdated(const PlaybackInfo& info);
@@ -88,8 +98,6 @@ private:
     void ExportMarkersJson();
     void ExportMarkersCppHeader();
 
-    static std::string ParentDir(std::string_view path);
-    static std::string FileNameOnly(std::string_view path);
     static int FindClipIndexByName(const models::ModelAsset& asset, std::string_view name) noexcept;
 
     const vfs::VirtualFileSystem* vfs_ = nullptr;
@@ -97,6 +105,7 @@ private:
     std::vector<vfs::FileEntry> all_models_;
     bool prefer_hd_textures_ = true;
 
+    // Кэш загрузчиков на сессию VFS (чтобы не перепарсивать .mtr / .def / .shader / colormap.pcx)
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> tex_loader_cache_;
     std::unordered_map<std::string, std::shared_ptr<models::Q4AssemblyResolver>> q4_resolver_cache_;
 
@@ -121,12 +130,11 @@ private:
 
     // Вкладка 1: Assembly & Calibration
     QLabel* model_stats_label_ = nullptr;
-    QLabel* missing_shaders_banner_ = nullptr;
     std::array<SlotUi, kModelSlotCount> slot_ui_{};
     QComboBox* upper_clip_combo_ = nullptr;
-    QWidget* q4_head_row_widget_ = nullptr;
-    QComboBox* q4_head_combo_ = nullptr;
-    std::vector<models::Q4HeadAttachment> q4_head_options_;
+    QWidget* head_variant_row_widget_ = nullptr;
+    QComboBox* head_variant_combo_ = nullptr;
+    std::vector<HeadVariantOption> head_variant_options_;
     QDoubleSpinBox* scale_spin_ = nullptr;
     QDoubleSpinBox* z_offset_spin_ = nullptr;
 
@@ -138,12 +146,11 @@ private:
     QTableWidget* markers_table_ = nullptr;
     std::vector<FrameEventMarker> markers_;
 
-    // Вкладка 3: Materials / Shaders Diagnostics
+    // Вкладка 3: Materials / Shaders diagnostics
     QLabel* materials_summary_label_ = nullptr;
-    QCheckBox* missing_only_check_ = nullptr;
-    QPushButton* copy_missing_btn_ = nullptr;
+    QCheckBox* show_missing_only_check_ = nullptr;
     QTableWidget* materials_table_ = nullptr;
-    std::vector<SlotMaterialDiagnostic> cached_material_diags_;
+    std::size_t last_missing_material_count_ = 0;
 };
 
 } // namespace dequake::app

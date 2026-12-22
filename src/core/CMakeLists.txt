@@ -91,6 +91,14 @@ add_library(dequake_core STATIC
     models/Md2Loader.cpp
     models/Md3Loader.hpp
     models/Md3Loader.cpp
+    models/MdcLoader.hpp
+    models/MdcLoader.cpp
+    models/MdsLoader.hpp
+    models/MdsLoader.cpp
+    models/RtcwAnimConfig.hpp
+    models/RtcwAnimConfig.cpp
+    models/RtcwAssemblyResolver.hpp
+    models/RtcwAssemblyResolver.cpp
     models/ModelLoader.hpp
     models/ModelLoader.cpp
 )

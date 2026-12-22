@@ -85,6 +85,19 @@ std::vector<Q3SkinOption> Q3SkinParser::FindSkinsForModel(
         }
     }
 
+    // Фоллбэк для RTCW .mds: если body_*.skin не найдены, берём все .skin каталога кроме head*/acc*
+    if (options.empty() && norm.ends_with(".mds")) {
+        for (const auto& entry : vfs.FindInDirectory(dir, ".skin", false)) {
+            const std::string sname = util::FileStem(entry.virtual_path);
+            const std::string lower_s = util::ToLowerAscii(sname);
+            if (!sname.empty() &&
+                !lower_s.starts_with("head") &&
+                !lower_s.starts_with("acc_")) {
+                options.push_back(Q3SkinOption{ sname, entry.virtual_path });
+            }
+        }
+    }
+
     std::sort(options.begin(), options.end(), [](const Q3SkinOption& a, const Q3SkinOption& b) {
         if (a.skin_name == "default" && b.skin_name != "default") return true;
         if (b.skin_name == "default" && a.skin_name != "default") return false;

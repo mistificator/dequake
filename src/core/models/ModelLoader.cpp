@@ -2,6 +2,8 @@
 #include "models/AssimpModelLoader.hpp"
 #include "models/Md2Loader.hpp"
 #include "models/Md3Loader.hpp"
+#include "models/MdcLoader.hpp"
+#include "models/MdsLoader.hpp"
 #include "models/PlayerModelCatalog.hpp"
 #include "models/Q3AnimConfig.hpp"
 #include "util/PathUtil.hpp"
@@ -86,6 +88,34 @@ ModelAsset ModelLoader::LoadFromVfs(
         return asset;
     }
 
+    if (fmt == ModelFormat::Mdc) {
+        ModelAsset asset = MdcLoader::LoadFromVfs(vfs, norm);
+
+        if (options.apply_default_q3_skin) {
+            const auto skins = Q3SkinParser::FindSkinsForModel(vfs, norm);
+            if (!skins.empty()) {
+                if (const auto skin_map = Q3SkinParser::LoadFromVfs(vfs, skins[0].virtual_path)) {
+                    ApplyQ3Skin(asset, *skin_map);
+                }
+            }
+        }
+        return asset;
+    }
+
+    if (fmt == ModelFormat::Mds) {
+        ModelAsset asset = MdsLoader::LoadFromVfs(vfs, norm, options.apply_rtcw_anim_cfg);
+
+        if (options.apply_default_q3_skin) {
+            const auto skins = Q3SkinParser::FindSkinsForModel(vfs, norm);
+            if (!skins.empty()) {
+                if (const auto skin_map = Q3SkinParser::LoadFromVfs(vfs, skins[0].virtual_path)) {
+                    ApplyQ3Skin(asset, *skin_map);
+                }
+            }
+        }
+        return asset;
+    }
+
     // MD5, glTF, GLB, FBX, OBJ -> Assimp поверх read-only VFS
     ModelAsset asset = AssimpModelLoader::LoadFromVfs(vfs, norm, options);
     if (!options.md5anim_override_path.empty() && !asset.animations.empty()) {
@@ -147,8 +177,8 @@ std::optional<AnimationClip> ModelLoader::LoadExternalMd5Animation(
 }
 
 std::vector<vfs::FileEntry> ModelLoader::ListSupportedModels(const vfs::VirtualFileSystem& vfs) {
-    static constexpr std::array<std::string_view, 7> kExts = {
-        ".md2", ".md3", ".md5mesh", ".gltf", ".glb", ".fbx", ".obj"
+    static constexpr std::array<std::string_view, 9> kExts = {
+        ".md2", ".md3", ".mdc", ".mds", ".md5mesh", ".gltf", ".glb", ".fbx", ".obj"
     };
 
     std::vector<vfs::FileEntry> out;
