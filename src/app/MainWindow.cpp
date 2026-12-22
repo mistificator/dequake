@@ -4,11 +4,14 @@
 #include "bsp/EntityLogicGraph.hpp"
 #include "config/ResourceConfig.hpp"
 #include "panels/GlobalRemapDialog.hpp"
-#include "patches/PatchKeys.h"
 #include "textures/TextureLoader.hpp"
 #include "util/StringUtil.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <string>
 
 #include <QActionGroup>
@@ -66,6 +69,58 @@ QString PathToQString(const std::filesystem::path& p) {
     return QString::fromStdU16String(p.u16string());
 }
 
+bool IsTrueString(std::string_view sv) noexcept {
+    std::string lower(sv.size(), '\0');
+    std::transform(sv.begin(), sv.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return lower == "1" || lower == "true" || lower == "yes";
+}
+
+render::SkyboxConfig ExtractSkyboxConfig(const std::vector<bsp::Entity>& entities) {
+    render::SkyboxConfig cfg;
+    for (const auto& ent : entities) {
+        if (!util::EqualsIgnoreCase(ent.classname, "worldspawn")) {
+            continue;
+        }
+        if (const auto sky = ent.FindProperty("sky"); sky && !sky->empty()) {
+            cfg.name = std::string(*sky);
+        }
+        if (const auto rot = ent.FindProperty("skyrotate"); rot && !rot->empty()) {
+            std::istringstream iss{ std::string(*rot) };
+            iss.imbue(std::locale::classic());
+            float val = 0.0f;
+            if (iss >> val) {
+                cfg.rotate_deg = val;
+                int inline_auto = 1;
+                if (iss >> inline_auto) {
+                    cfg.autorotate = (inline_auto != 0);
+                }
+            }
+        }
+        if (const auto autorot = ent.FindProperty("skyautorotate"); autorot && !autorot->empty()) {
+            std::istringstream iss{ std::string(*autorot) };
+            iss.imbue(std::locale::classic());
+            int flag = 1;
+            if (iss >> flag) {
+                cfg.autorotate = (flag != 0);
+            } else {
+                cfg.autorotate = IsTrueString(*autorot);
+            }
+        }
+        if (const auto axis = ent.FindProperty("skyaxis"); axis && !axis->empty()) {
+            std::istringstream iss{ std::string(*axis) };
+            iss.imbue(std::locale::classic());
+            glm::vec3 v(0.0f, 0.0f, 1.0f);
+            if (iss >> v.x >> v.y >> v.z) {
+                cfg.axis = v;
+            }
+        }
+        break;
+    }
+    return cfg;
+}
+
 } // namespace
 
 MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* parent)
@@ -103,10 +158,17 @@ void MainWindow::BuildUi() {
     workspace_tabs_ = new QTabWidget(this);
     workspace_tabs_->setDocumentMode(true);
 
-    viewport_ = new ViewportWidget(workspace_tabs_);
+    map_workspace_ = new QMainWindow(workspace_tabs_);
+    map_workspace_->setWindowFlags(Qt::Widget);
+    map_workspace_->setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks);
+
+    viewport_ = new ViewportWidget(map_workspace_);
+    viewport_->setMinimumSize(320, 240);
+    map_workspace_->setCentralWidget(viewport_);
+
     model_studio_ = new ModelStudioWidget(workspace_tabs_);
 
-    workspace_tabs_->addTab(viewport_, "Map Viewer");
+    workspace_tabs_->addTab(map_workspace_, "Map Viewer");
     workspace_tabs_->addTab(model_studio_, "Model Studio");
     setCentralWidget(workspace_tabs_);
 
@@ -123,11 +185,12 @@ void MainWindow::BuildUi() {
     connect(model_studio_, &ModelStudioWidget::actorBaked, this, &MainWindow::OnActorBaked);
 
     // --- Левый док: список карт VFS ---
-    maps_dock_ = new QDockWidget("VFS Maps (.bsp)", this);
+    maps_dock_ = new QDockWidget("VFS Maps (.bsp)", map_workspace_);
     maps_dock_->setObjectName("VfsMapsDock");
     maps_dock_->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
 
     auto* dock_body = new QWidget(maps_dock_);
+    dock_body->setMinimumWidth(180);
     auto* layout = new QVBoxLayout(dock_body);
     layout->setContentsMargins(6, 6, 6, 6);
 
@@ -140,7 +203,7 @@ void MainWindow::BuildUi() {
     layout->addWidget(map_list_);
 
     maps_dock_->setWidget(dock_body);
-    addDockWidget(Qt::LeftDockWidgetArea, maps_dock_);
+    map_workspace_->addDockWidget(Qt::LeftDockWidgetArea, maps_dock_);
 
     connect(map_filter_edit_, &QLineEdit::textChanged, this, &MainWindow::PopulateMapList);
     connect(map_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
@@ -151,8 +214,11 @@ void MainWindow::BuildUi() {
     });
 
     // --- Правый док: инспектор, граф связей и редактор дельта-патча ---
-    entity_inspector_dock_ = new EntityInspectorDock(this);
-    addDockWidget(Qt::RightDockWidgetArea, entity_inspector_dock_);
+    entity_inspector_dock_ = new EntityInspectorDock(map_workspace_);
+    entity_inspector_dock_->setMinimumWidth(260);
+    map_workspace_->addDockWidget(Qt::RightDockWidgetArea, entity_inspector_dock_);
+
+    map_workspace_->resizeDocks({ maps_dock_, entity_inspector_dock_ }, { 260, 360 }, Qt::Horizontal);
 
     connect(viewport_, &ViewportWidget::entitySelected,
             entity_inspector_dock_, &EntityInspectorDock::SelectEntity);
@@ -210,8 +276,8 @@ void MainWindow::BuildUi() {
                 }
             });
 
-    // --- Тулбар вьюпорта карты ---
-    viewport_toolbar_ = addToolBar("Viewport");
+    // --- Тулбар вьюпорта карты (внутри вкладки Map Viewer, под табулярами) ---
+    viewport_toolbar_ = map_workspace_->addToolBar("Viewport");
     viewport_toolbar_->setObjectName("ViewportToolBar");
     viewport_toolbar_->setMovable(false);
 
@@ -340,8 +406,8 @@ void MainWindow::BuildUi() {
     });
 
     viewport_toolbar_->addSeparator();
-    viewport_toolbar_->addWidget(new QLabel(" Spawn: ", this));
-    spawn_combo_ = new QComboBox(this);
+    viewport_toolbar_->addWidget(new QLabel(" Spawn: ", viewport_toolbar_));
+    spawn_combo_ = new QComboBox(viewport_toolbar_);
     spawn_combo_->setMinimumWidth(155);
     viewport_toolbar_->addWidget(spawn_combo_);
     connect(spawn_combo_, QOverload<int>::of(&QComboBox::activated),
@@ -371,8 +437,7 @@ void MainWindow::BuildUi() {
             try {
                 base_entity_defs_ = config::EntityDefRegistry::LoadFromFile(
                     std::filesystem::path(chosen.toStdU16String()));
-                entity_defs_ = base_entity_defs_;
-                entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
+                RefreshVfsCatalogs();
                 if (current_map_) {
                     RebuildActiveEntities(true);
                 }
@@ -637,17 +702,25 @@ void MainWindow::SetPreviewOriginalMode(bool original) {
 
 void MainWindow::OnWorkspaceTabChanged(int new_index) {
     if (last_tab_index_ == TabMapViewer && new_index != TabMapViewer) {
-        saved_maps_dock_visible_ = maps_dock_->isVisible();
-        saved_inspector_dock_visible_ = entity_inspector_dock_->isVisible();
-        saved_toolbar_visible_ = viewport_toolbar_->isVisible();
+        saved_floating_maps_visible_ = maps_dock_->isFloating() && maps_dock_->isVisible();
+        saved_floating_inspector_visible_ =
+            entity_inspector_dock_->isFloating() && entity_inspector_dock_->isVisible();
 
-        maps_dock_->hide();
-        entity_inspector_dock_->hide();
-        viewport_toolbar_->hide();
+        if (saved_floating_maps_visible_) {
+            maps_dock_->hide();
+        }
+        if (saved_floating_inspector_visible_) {
+            entity_inspector_dock_->hide();
+        }
     } else if (last_tab_index_ != TabMapViewer && new_index == TabMapViewer) {
-        maps_dock_->setVisible(saved_maps_dock_visible_);
-        entity_inspector_dock_->setVisible(saved_inspector_dock_visible_);
-        viewport_toolbar_->setVisible(saved_toolbar_visible_);
+        if (saved_floating_maps_visible_ && maps_dock_->isFloating()) {
+            maps_dock_->show();
+        }
+        if (saved_floating_inspector_visible_ && entity_inspector_dock_->isFloating()) {
+            entity_inspector_dock_->show();
+        }
+        saved_floating_maps_visible_ = false;
+        saved_floating_inspector_visible_ = false;
     }
 
     const bool in_map_mode = (new_index == TabMapViewer);
@@ -672,27 +745,26 @@ void MainWindow::LoadEntityDefinitions(const std::filesystem::path& config_hint)
     const auto path = FindEntityDefsPath(config_hint);
     if (path.empty()) {
         base_entity_defs_ = config::EntityDefRegistry{};
-    } else {
-        try {
-            base_entity_defs_ = config::EntityDefRegistry::LoadFromFile(path);
-        } catch (const std::exception& ex) {
-            base_entity_defs_ = config::EntityDefRegistry{};
-            statusBar()->showMessage(
-                QString("Using built-in entity defs (%1)").arg(QString::fromUtf8(ex.what())), 5000);
-        }
+        entity_defs_ = base_entity_defs_;
+        return;
     }
 
-    entity_defs_ = base_entity_defs_;
-    entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
+    try {
+        base_entity_defs_ = config::EntityDefRegistry::LoadFromFile(path);
+        entity_defs_ = base_entity_defs_;
+    } catch (const std::exception& ex) {
+        base_entity_defs_ = config::EntityDefRegistry{};
+        entity_defs_ = base_entity_defs_;
+        statusBar()->showMessage(
+            QString("Using built-in entity defs (%1)").arg(QString::fromUtf8(ex.what())), 5000);
+    }
 }
 
 std::size_t MainWindow::RefreshVfsCatalogs() {
     player_catalog_ = models::PlayerModelCatalog::BuildFromVfs(vfs_);
     entity_defs_ = base_entity_defs_;
     const std::size_t discovered = entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
-    if (entity_inspector_dock_) {
-        entity_inspector_dock_->SetPlayerModelCatalog(player_catalog_);
-    }
+    entity_inspector_dock_->SetPlayerModelCatalog(player_catalog_);
     return discovered;
 }
 
@@ -721,9 +793,9 @@ void MainWindow::OnActorBaked(
 
 std::filesystem::path MainWindow::DefaultRemapRulesPath() const {
     if (!workspace_output_dir_.empty()) {
-        return workspace_output_dir_ / DEQ_REMAP_RULES_FILENAME;
+        return workspace_output_dir_ / "remap_rules.json";
     }
-    return std::filesystem::current_path() / "overrides" / DEQ_REMAP_RULES_FILENAME;
+    return std::filesystem::current_path() / "overrides" / "remap_rules.json";
 }
 
 void MainWindow::LoadGlobalRemapRules() {
@@ -758,9 +830,14 @@ void MainWindow::OpenGlobalRemapDialog() {
     const std::vector<bsp::Entity> empty_ents;
     const auto& base_ents = current_map_ ? current_map_->entities : empty_ents;
     const std::string stem = current_map_ ? current_patch_.map_name : std::string{};
-    const auto known_classes = entity_defs_.KnownClassnames();
 
-    GlobalRemapDialog dlg(global_remap_rules_, base_ents, known_classes, stem, save_path, this);
+    GlobalRemapDialog dlg(
+        global_remap_rules_,
+        base_ents,
+        entity_defs_.KnownClassnames(),
+        stem,
+        save_path,
+        this);
 
     bool preview_applied = false;
     connect(&dlg, &GlobalRemapDialog::applyPreviewRequested, this,
@@ -826,18 +903,17 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
 
         model_studio_->SetVfs(nullptr);
         vfs_ = std::move(new_vfs);
-        const std::size_t discovered_classes = RefreshVfsCatalogs();
+        const std::size_t discovered = RefreshVfsCatalogs();
         model_studio_->SetVfs(&vfs_, workspace_output_dir_);
 
         bsp_entries_ = vfs_.FindByExtension(".bsp");
         PopulateMapList(map_filter_edit_->text());
 
         statusBar()->showMessage(
-            QString("Mounted %1 sources | %2 BSP maps | %3 player models | +%4 VFS classes")
+            QString("Mounted %1 sources, found %2 BSP maps, auto-discovered %3 entity classes")
                 .arg(report.mounted_sources.size())
                 .arg(bsp_entries_.size())
-                .arg(player_catalog_.Models().size())
-                .arg(discovered_classes),
+                .arg(discovered),
             5000);
 
         for (const auto& entry : bsp_entries_) {
@@ -869,7 +945,7 @@ void MainWindow::PopulateMapList(const QString& filter) {
 
 std::filesystem::path MainWindow::DefaultPatchPathForMap(std::string_view virtual_path) const {
     const std::string stem = patches::MapOverridePatch::ExtractMapStem(virtual_path);
-    const std::string filename = (stem.empty() ? std::string("map") : stem) + DEQ_OVERRIDE_FILE_SUFFIX;
+    const std::string filename = (stem.empty() ? std::string("map") : stem) + ".override.json";
     if (!workspace_output_dir_.empty()) {
         return workspace_output_dir_ / "maps" / filename;
     }
@@ -1131,6 +1207,8 @@ void MainWindow::RebuildActiveEntities(bool preserve_selection, int force_select
         current_applied_ = current_patch_.ApplyTo(*current_map_, ActiveGlobalRemapRules());
     }
 
+    viewport_->SetSkybox(ExtractSkyboxConfig(current_applied_.active_entities));
+
     auto graph = bsp::EntityLogicGraph::Build(*current_map_, current_applied_.active_entities);
     current_links_count_ = graph.links.size();
     current_broken_links_count_ = graph.broken_links.size();
@@ -1225,17 +1303,8 @@ void MainWindow::OnPropertySetRequested(int entity_index, const QString& key, co
     if (!current_map_ || preview_original_) {
         return;
     }
-
-    const bsp::Entity* base = FindBaseEntity(entity_index);
-    bool keep_identical = false;
-    if (base && key.compare(QLatin1String(DEQ_KEY_CLASSNAME), Qt::CaseInsensitive) == 0 && ActiveGlobalRemapRules()) {
-        if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
-            keep_identical = (rule->action == patches::RemapAction::Replace && !rule->to_classname.empty());
-        }
-    }
-
     current_patch_.SetProperty(
-        entity_index, base, key.toStdString(), value.toStdString(), keep_identical);
+        entity_index, FindBaseEntity(entity_index), key.toStdString(), value.toStdString());
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 }
@@ -1268,12 +1337,12 @@ void MainWindow::OnNpcDispositionChanged(int entity_index, const QString& dispos
 
     if (disp_str.empty() || disp_str == "default") {
         if (global_sets_disposition) {
-            current_patch_.SetProperty(entity_index, base, DEQ_KEY_DISPOSITION, "default");
+            current_patch_.SetProperty(entity_index, base, "dequake_disposition", "default");
         } else {
-            current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_DISPOSITION);
+            current_patch_.RemoveProperty(entity_index, base, "dequake_disposition");
         }
     } else {
-        current_patch_.SetProperty(entity_index, base, DEQ_KEY_DISPOSITION, disp_str);
+        current_patch_.SetProperty(entity_index, base, "dequake_disposition", disp_str);
     }
 
     patch_dirty_ = true;
@@ -1291,20 +1360,20 @@ void MainWindow::OnNpcImmortalChanged(int entity_index, bool immortal) {
     if (base && ActiveGlobalRemapRules()) {
         if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
             if (rule->action == patches::RemapAction::Replace) {
-                if (const auto it = rule->set_properties.find(DEQ_KEY_IMMORTAL);
+                if (const auto it = rule->set_properties.find("dequake_immortal");
                     it != rule->set_properties.end()) {
-                    global_sets_immortal = util::IsTrueFlag(it->second);
+                    global_sets_immortal = IsTrueString(it->second);
                 }
             }
         }
     }
 
     if (immortal) {
-        current_patch_.SetProperty(entity_index, base, DEQ_KEY_IMMORTAL, "1");
+        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "1");
     } else if (global_sets_immortal) {
-        current_patch_.SetProperty(entity_index, base, DEQ_KEY_IMMORTAL, "0");
+        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "0");
     } else {
-        current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_IMMORTAL);
+        current_patch_.RemoveProperty(entity_index, base, "dequake_immortal");
     }
 
     patch_dirty_ = true;
@@ -1324,9 +1393,9 @@ void MainWindow::OnMoveToCameraRequested(int entity_index) {
     const std::string origin_str = FormatQuakeOrigin(pos);
     const std::string yaw_str = FormatQuakeYaw(viewport_->CameraYawDeg());
 
-    current_patch_.SetProperty(entity_index, base, DEQ_KEY_ORIGIN, origin_str);
-    current_patch_.SetProperty(entity_index, base, DEQ_KEY_ANGLE, yaw_str);
-    current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_ANGLES);
+    current_patch_.SetProperty(entity_index, base, "origin", origin_str);
+    current_patch_.SetProperty(entity_index, base, "angle", yaw_str);
+    current_patch_.RemoveProperty(entity_index, base, "angles");
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 
@@ -1360,7 +1429,7 @@ void MainWindow::OnSnapToFloorRequested(int entity_index) {
 
     const bsp::Entity* base = FindBaseEntity(entity_index);
     const std::string origin_str = FormatQuakeOrigin(*snapped);
-    current_patch_.SetProperty(entity_index, base, DEQ_KEY_ORIGIN, origin_str);
+    current_patch_.SetProperty(entity_index, base, "origin", origin_str);
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 
@@ -1388,13 +1457,13 @@ void MainWindow::OnDuplicateEntityRequested(int entity_index) {
     auto props = src->properties;
     bool has_origin = false;
     for (auto& [k, v] : props) {
-        if (k == DEQ_KEY_ORIGIN) {
+        if (k == "origin") {
             v = origin_str;
             has_origin = true;
         }
     }
     if (!has_origin) {
-        props.emplace_back(DEQ_KEY_ORIGIN, origin_str);
+        props.emplace_back("origin", origin_str);
     }
 
     const int new_idx = current_patch_.AddEntity(std::move(props));
@@ -1451,9 +1520,9 @@ void MainWindow::OnAddEntityAtCameraRequested(const QString& classname) {
     const std::string origin_str = FormatQuakeOrigin(pos);
 
     std::vector<std::pair<std::string, std::string>> props = {
-        { DEQ_KEY_CLASSNAME, cls },
-        { DEQ_KEY_ORIGIN,    origin_str },
-        { DEQ_KEY_ANGLE,     FormatQuakeYaw(viewport_->CameraYawDeg()) }
+        { "classname", cls },
+        { "origin",    origin_str },
+        { "angle",     FormatQuakeYaw(viewport_->CameraYawDeg()) }
     };
     const int new_idx = current_patch_.AddEntity(std::move(props));
     patch_dirty_ = true;
@@ -1486,7 +1555,7 @@ void MainWindow::RebuildSpawnPoints() {
     const auto& ents = current_applied_.active_entities;
 
     for (const auto& ent : ents) {
-        if (ent.classname == "info_player_start" && ent.origin && !ent.FindProperty(DEQ_KEY_TARGETNAME)) {
+        if (ent.classname == "info_player_start" && ent.origin && !ent.FindProperty("targetname")) {
             const QString id = patches::MapOverridePatch::IsAddedEntityIndex(ent.index)
             ? QString("+%1").arg(ent.index - patches::kAddedEntityIndexBase)
             : QString("#%1").arg(ent.index);
@@ -1496,7 +1565,7 @@ void MainWindow::RebuildSpawnPoints() {
 
     for (const auto& ent : ents) {
         if (ent.classname == "info_player_start" && ent.origin) {
-            if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME)) {
+            if (const auto tn = ent.FindProperty("targetname")) {
                 spawn_points_.push_back(make_spawn(
                     QString("Return: %1 (#%2)")
                         .arg(QString::fromUtf8(tn->data(), static_cast<qsizetype>(tn->size())))
@@ -1540,19 +1609,20 @@ void MainWindow::ResetCameraToStart() {
 void MainWindow::ResetPanelsLayout() {
     workspace_tabs_->setCurrentIndex(TabMapViewer);
 
-    saved_toolbar_visible_ = true;
-    saved_maps_dock_visible_ = true;
-    saved_inspector_dock_visible_ = true;
+    saved_floating_maps_visible_ = false;
+    saved_floating_inspector_visible_ = false;
 
     viewport_toolbar_->show();
 
     maps_dock_->setFloating(false);
-    addDockWidget(Qt::LeftDockWidgetArea, maps_dock_);
+    map_workspace_->addDockWidget(Qt::LeftDockWidgetArea, maps_dock_);
     maps_dock_->show();
 
     entity_inspector_dock_->setFloating(false);
-    addDockWidget(Qt::RightDockWidgetArea, entity_inspector_dock_);
+    map_workspace_->addDockWidget(Qt::RightDockWidgetArea, entity_inspector_dock_);
     entity_inspector_dock_->show();
+
+    map_workspace_->resizeDocks({ maps_dock_, entity_inspector_dock_ }, { 260, 360 }, Qt::Horizontal);
 }
 
 void MainWindow::ApplyCategoryPreset(const render::EntityCategoryMask& mask) {

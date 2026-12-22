@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <QOpenGLFunctions_4_5_Core>
@@ -24,6 +25,13 @@ struct WorldRenderSettings {
     bool nearest_filtering = false;
 };
 
+struct SkyboxConfig {
+    std::string name = "unit1_";
+    float rotate_deg = 0.0f; // autorotate == true: град/сек; autorotate == false: статический угол (град)
+    bool autorotate = true;  // В Quake II Remaster "skyautorotate" "0" фиксирует небо на углу skyrotate
+    glm::vec3 axis{ 0.0f, 0.0f, 1.0f };
+};
+
 class WorldRenderer : protected QOpenGLFunctions_4_5_Core {
 public:
     WorldRenderer() = default;
@@ -38,9 +46,18 @@ public:
     void UploadGeometry(const bsp::WorldGeometry& geom,
                         const textures::TextureLoader* tex_loader,
                         bool prefer_hd);
+    void SetSkybox(const SkyboxConfig& config,
+                   const textures::TextureLoader* tex_loader,
+                   bool prefer_hd,
+                   bool force_reload = false);
     void ReloadTextures(const textures::TextureLoader* tex_loader, bool prefer_hd);
-    void Render(const glm::mat4& view_proj, const glm::vec3& camera_pos, const WorldRenderSettings& settings);
+    void Render(const glm::mat4& view_proj,
+                const glm::vec3& camera_pos,
+                const WorldRenderSettings& settings,
+                float sky_time_sec = 0.0f);
 
+    bool HasSkybox() const noexcept { return sky_cubemap_ != 0; }
+    bool IsSkyboxRotating() const noexcept;
     std::size_t TriangleCount() const noexcept { return triangle_count_; }
     std::size_t BatchCount() const noexcept { return batches_.size(); }
     const std::string& LastError() const noexcept { return last_error_; }
@@ -56,6 +73,10 @@ private:
         bool is_sky = false;
     };
 
+    void UploadSkybox(const textures::TextureLoader* tex_loader, bool prefer_hd);
+    void ReleaseSkybox();
+    void ApplySkyboxFiltering(bool nearest);
+
     static glm::vec3 ColorFromTextureName(std::string_view name) noexcept;
 
     bool initialized_ = false;
@@ -66,6 +87,13 @@ private:
     GLuint ebo_ = 0;
     std::vector<GpuBatch> batches_;
     std::size_t triangle_count_ = 0;
+
+    GLuint sky_cubemap_ = 0;
+    SkyboxConfig skybox_config_;
+    std::string loaded_sky_name_;
+    bool loaded_sky_prefer_hd_ = true;
+    bool sky_nearest_applied_ = false;
+
     std::string last_error_;
 };
 

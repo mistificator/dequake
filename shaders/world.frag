@@ -5,10 +5,13 @@ in vec3 vNormal;
 in vec2 vUV;
 
 uniform sampler2D uAlbedoTex;
+uniform samplerCube uSkyCube;
 uniform vec3 uCameraPos;
 uniform vec3 uBatchTint;
+uniform mat3 uSkyRotation;
 uniform int uUseTextures;
 uniform int uIsSky;
+uniform int uHasSkyCube;
 uniform int uShowUvGrid;
 uniform float uAlpha;
 
@@ -16,7 +19,15 @@ out vec4 FragColor;
 
 void main() {
     if (uIsSky != 0) {
-        FragColor = vec4(0.32, 0.21, 0.16, 1.0);
+        if (uUseTextures != 0 && uHasSkyCube != 0) {
+            vec3 dir = normalize(vWorldPos - uCameraPos);
+            dir = uSkyRotation * dir;
+            // Точное отображение Z-up системы Quake II на OpenGL cubemap (ft/bk/up/dn/rt/lf)
+            vec3 cubeDir = vec3(-dir.y, dir.z, dir.x);
+            FragColor = vec4(texture(uSkyCube, cubeDir).rgb, 1.0);
+        } else {
+            FragColor = vec4(0.32, 0.21, 0.16, 1.0);
+        }
         return;
     }
 

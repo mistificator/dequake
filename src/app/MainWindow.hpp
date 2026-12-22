@@ -146,14 +146,14 @@ private:
     bool preview_original_ = false;
 
     int last_tab_index_ = TabMapViewer;
-    bool saved_maps_dock_visible_ = true;
-    bool saved_inspector_dock_visible_ = true;
-    bool saved_toolbar_visible_ = true;
+    bool saved_floating_maps_visible_ = false;
+    bool saved_floating_inspector_visible_ = false;
     QString last_map_stats_text_;
     QString last_map_camera_text_;
     QString last_studio_status_text_;
 
     QTabWidget* workspace_tabs_ = nullptr;
+    QMainWindow* map_workspace_ = nullptr;
     ViewportWidget* viewport_ = nullptr;
     ModelStudioWidget* model_studio_ = nullptr;
 

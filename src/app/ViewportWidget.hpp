@@ -38,6 +38,7 @@ public:
     void SetWorldGeometry(bsp::WorldGeometry geometry,
                           std::shared_ptr<textures::TextureLoader> tex_loader,
                           bool prefer_hd);
+    void SetSkybox(const render::SkyboxConfig& config, bool force_reload = false);
     void ReloadTextures(bool prefer_hd);
 
     void SetEntityScene(const vfs::VirtualFileSystem* vfs,
@@ -130,7 +131,10 @@ private:
     bool prefer_hd_ = true;
 
     bool gl_initialized_ = false;
+    bool skybox_needs_reload_ = true;
+    float sky_time_sec_ = 0.0f;
     std::optional<bsp::WorldGeometry> pending_geometry_;
+    std::optional<render::SkyboxConfig> pending_skybox_;
     std::optional<std::vector<config::EntityBox>> pending_boxes_;
     std::unordered_map<int, patches::EntityPatchStatus> pending_patch_statuses_;
     std::optional<bsp::EntityLogicGraph> pending_logic_graph_;

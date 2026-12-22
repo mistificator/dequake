@@ -54,10 +54,13 @@ WorldGeometry BspMeshBuilder::Build(
             }
 
             const auto& ti = map.texinfos[static_cast<std::size_t>(face.texinfo)];
-            if ((ti.flags & (SurfaceFlags::NoDraw | SurfaceFlags::Skip | SurfaceFlags::Hint)) != 0) {
-                continue;
-            }
-            if (options.skip_sky && (ti.flags & SurfaceFlags::Sky) != 0) {
+            const bool is_sky = (ti.flags & SurfaceFlags::Sky) != 0;
+
+            if (is_sky) {
+                if (options.skip_sky) {
+                    continue;
+                }
+            } else if ((ti.flags & (SurfaceFlags::NoDraw | SurfaceFlags::Skip | SurfaceFlags::Hint)) != 0) {
                 continue;
             }
 

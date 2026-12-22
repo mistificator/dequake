@@ -44,6 +44,8 @@ void ViewportWidget::SetWorldGeometry(
     bool prefer_hd) {
     tex_loader_ = std::move(tex_loader);
     prefer_hd_ = prefer_hd;
+    sky_time_sec_ = 0.0f;
+    skybox_needs_reload_ = true;
     world_raycast_mesh_.BuildFromGeometry(geometry);
 
     if (gl_initialized_) {
@@ -53,6 +55,19 @@ void ViewportWidget::SetWorldGeometry(
         update();
     } else {
         pending_geometry_ = std::move(geometry);
+    }
+}
+
+void ViewportWidget::SetSkybox(const render::SkyboxConfig& config, bool force_reload) {
+    if (gl_initialized_) {
+        makeCurrent();
+        world_renderer_.SetSkybox(
+            config, tex_loader_.get(), prefer_hd_, force_reload || skybox_needs_reload_);
+        skybox_needs_reload_ = false;
+        doneCurrent();
+        update();
+    } else {
+        pending_skybox_ = config;
     }
 }
 
@@ -216,7 +231,7 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
     const float horiz_radius = std::max({
         std::abs(mins.x), std::abs(maxs.x), std::abs(mins.y), std::abs(maxs.y), 8.0f
     });
-    const float z_from_floor = -mins.z + 1.0f; // +1 юнит запаса, чтобы Quake II не считал сущность в полу
+    const float z_from_floor = -mins.z + 1.0f;
 
     if (world_raycast_mesh_.Empty()) {
         return cam_pos + cam_fwd * 80.0f;
@@ -225,7 +240,6 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
     const bool cull = render_settings_.backface_culling;
     const render::Ray aim_ray{ cam_pos, cam_fwd };
 
-    // 1. Проверяем, наведена ли камера прямо на пол или ближайшую стену
     if (const auto hit = world_raycast_mesh_.Raycast(aim_ray, 512.0f, cull)) {
         if (hit->distance <= 384.0f && hit->normal.z > 0.5f) {
             out_snapped_to_floor = true;
@@ -233,7 +247,6 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
         }
 
         if (hit->distance <= 224.0f && std::abs(hit->normal.z) <= 0.5f) {
-            // Попали в стену — отступаем от стены на радиус сущности и опускаем на пол
             const glm::vec3 away = hit->point + hit->normal * (horiz_radius + 4.0f);
             if (const auto floor_z = RaycastFloorZ(away + glm::vec3(0.0f, 0.0f, 16.0f))) {
                 out_snapped_to_floor = true;
@@ -242,7 +255,6 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
         }
     }
 
-    // 2. Камера смотрит вдоль коридора / вверх / вдаль: берём точку впереди по горизонтали и ищем пол ниже
     glm::vec3 horiz_fwd(cam_fwd.x, cam_fwd.y, 0.0f);
     if (glm::length(horiz_fwd) < 0.05f) {
         horiz_fwd = glm::vec3(1.0f, 0.0f, 0.0f);
@@ -262,7 +274,6 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
         return glm::vec3(probe.x, probe.y, *floor_z + z_from_floor);
     }
 
-    // 3. Фоллбэк: пол прямо под текущей позицией камеры
     if (const auto floor_z = RaycastFloorZ(cam_pos + glm::vec3(0.0f, 0.0f, 16.0f))) {
         out_snapped_to_floor = true;
         return glm::vec3(cam_pos.x, cam_pos.y, *floor_z + z_from_floor);
@@ -278,7 +289,6 @@ std::optional<glm::vec3> ViewportWidget::SnapPositionToFloor(
     if (world_raycast_mesh_.Empty()) {
         return std::nullopt;
     }
-    // Поднимаем старт луча чуть выше (на случай, если сущность слегка утоплена в пол)
     const float lift = std::max(maxs_z, 32.0f);
     if (const auto floor_z = RaycastFloorZ(current_origin + glm::vec3(0.0f, 0.0f, lift), 2048.0f)) {
         return glm::vec3(current_origin.x, current_origin.y, *floor_z - mins_z + 1.0f);
@@ -389,6 +399,11 @@ void ViewportWidget::initializeGL() {
         world_renderer_.UploadGeometry(*pending_geometry_, tex_loader_.get(), prefer_hd_);
         pending_geometry_.reset();
     }
+    if (pending_skybox_) {
+        world_renderer_.SetSkybox(*pending_skybox_, tex_loader_.get(), prefer_hd_, true);
+        pending_skybox_.reset();
+        skybox_needs_reload_ = false;
+    }
     if (pending_boxes_) {
         auto boxes = std::move(*pending_boxes_);
         auto statuses = std::move(pending_patch_statuses_);
@@ -422,7 +437,7 @@ void ViewportWidget::paintGL() {
         const glm::mat4 vp = camera_.ViewProjectionMatrix();
         const glm::vec3 cam_pos = camera_.Position();
 
-        world_renderer_.Render(vp, cam_pos, render_settings_);
+        world_renderer_.Render(vp, cam_pos, render_settings_, sky_time_sec_);
         map_entity_scene_.Render(vp, cam_pos, entity_settings_, model_render_settings_, selected_entity_index_);
         aabb_renderer_.Render(vp, entity_settings_, selected_entity_index_);
         logic_graph_renderer_.Render(vp, logic_graph_settings_, selected_entity_index_);
@@ -451,9 +466,17 @@ void ViewportWidget::TickFrame() {
     if (pressed_keys_.contains(Qt::Key_E) || pressed_keys_.contains(Qt::Key_Space)) up += 1.0f;
     if (pressed_keys_.contains(Qt::Key_Q) || pressed_keys_.contains(Qt::Key_C)) up -= 1.0f;
 
+    const bool sky_rotating = gl_initialized_ && world_renderer_.IsSkyboxRotating();
+    if (sky_rotating) {
+        sky_time_sec_ += dt;
+    }
+
     const bool boost = pressed_keys_.contains(Qt::Key_Shift);
-    if (fwd != 0.0f || right != 0.0f || up != 0.0f) {
+    const bool moving = (fwd != 0.0f || right != 0.0f || up != 0.0f);
+    if (moving) {
         camera_.Move(fwd, right, up, dt, boost);
+    }
+    if (moving || sky_rotating) {
         update();
     }
 
@@ -550,7 +573,6 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
         return;
     }
 
-    // Не перехватываем Ctrl / Alt / Meta — отдаём их системе горячих клавиш MainWindow (Ctrl+S, Ctrl+B и т.д.)
     const Qt::KeyboardModifiers mods = event->modifiers();
     const int raw_key = event->key();
     if (raw_key == Qt::Key_Control || raw_key == Qt::Key_Alt || raw_key == Qt::Key_Meta ||
