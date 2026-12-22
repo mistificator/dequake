@@ -3,6 +3,7 @@
 #include "bsp/BspTypes.hpp"
 #include "patches/GlobalRemapRules.hpp"
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -23,8 +24,9 @@ class GlobalRemapDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    GlobalRemapDialog(patches::GlobalRemapRules initial_rules,
-                      const std::vector<bsp::Entity>& base_map_entities,
+    GlobalRemapDialog(const patches::GlobalRemapRules& initial_rules,
+                      const std::vector<bsp::Entity>& current_map_entities,
+                      const std::vector<std::string>& known_classnames,
                       std::string current_map_stem,
                       std::filesystem::path save_path,
                       QWidget* parent = nullptr);
@@ -32,19 +34,18 @@ public:
     const patches::GlobalRemapRules& Rules() const noexcept { return rules_; }
 
 signals:
-    void applyPreviewRequested(const dequake::patches::GlobalRemapRules& rules);
+    void applyPreviewRequested(const patches::GlobalRemapRules& rules);
 
 private:
-    void BuildUi();
-    void PopulateClassCombos();
+    void BuildUi(const std::vector<std::string>& known_classnames);
     void RebuildTable(int select_row = -1);
-    void LoadRuleIntoEditor(int row);
-    void CommitEditorToCurrentRule();
     void UpdateRowDisplay(int row);
-    void UpdateSummaryLabel();
+    void PopulateEditorForRow(int row);
+    void CommitEditorToRow(int row);
     void UpdateEditorEnabledState();
-
+    void UpdateSummaryLabel();
     int CountMatchesOnCurrentMap(const patches::RemapRule& rule) const noexcept;
+
     void OnAddRule();
     void OnDuplicateRule();
     void OnRemoveRule();
@@ -53,26 +54,23 @@ private:
     patches::GlobalRemapRules rules_;
     std::string current_map_stem_;
     std::filesystem::path save_path_;
-    std::unordered_map<std::string, int> current_map_class_counts_;
-    std::vector<std::string> current_map_classes_;
+    std::unordered_map<std::string, int> map_class_counts_;
+    std::vector<std::string> sorted_all_classes_;
 
-    int current_row_ = -1;
-    bool syncing_editor_ = false;
+    bool updating_ui_ = false;
+    int selected_row_ = -1;
 
-    QLabel* path_label_ = nullptr;
     QLabel* summary_label_ = nullptr;
     QTableWidget* rules_table_ = nullptr;
-
     QPushButton* add_btn_ = nullptr;
     QPushButton* dup_btn_ = nullptr;
-    QPushButton* up_btn_ = nullptr;
-    QPushButton* down_btn_ = nullptr;
     QPushButton* remove_btn_ = nullptr;
+    QPushButton* move_up_btn_ = nullptr;
+    QPushButton* move_down_btn_ = nullptr;
 
-    QWidget* editor_box_ = nullptr;
+    QWidget* editor_panel_ = nullptr;
     QCheckBox* enabled_check_ = nullptr;
     QComboBox* from_combo_ = nullptr;
-    QLabel* from_hits_label_ = nullptr;
     QComboBox* action_combo_ = nullptr;
     QComboBox* to_combo_ = nullptr;
     QComboBox* disposition_combo_ = nullptr;

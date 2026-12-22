@@ -3,108 +3,72 @@
 #include "bsp/EntityParser.hpp"
 #include "patches/GlobalRemapRules.hpp"
 #include "patches/MapOverridePatch.hpp"
+#include "patches/PatchKeys.h"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <optional>
-#include <system_error>
 
 namespace dequake::patches {
 
 namespace {
 
-std::string ToLowerAscii(std::string_view sv) {
-    std::string out(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool IsTrueFlag(std::string_view sv) noexcept {
-    const std::string lower = ToLowerAscii(sv);
-    return lower == "1" || lower == "true" || lower == "yes";
-}
-
 bool IsCustomRuntimeKey(std::string_view key) noexcept {
-    return EqualsIgnoreCase(key, "dequake_disposition") ||
-           EqualsIgnoreCase(key, "dequake_immortal") ||
-           EqualsIgnoreCase(key, "model2") ||
-           EqualsIgnoreCase(key, "weapon_model") ||
-           EqualsIgnoreCase(key, "player_skin") ||
-           EqualsIgnoreCase(key, "dequake_skin");
+    return util::EqualsIgnoreCase(key, DEQ_KEY_DISPOSITION) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_IMMORTAL) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_MODEL2) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_WEAPON_MODEL) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_PLAYER_SKIN) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_ALT_SKIN);
 }
 
-bool IsExistingRegularFile(const std::filesystem::path& p) noexcept {
-    std::error_code ec;
-    return std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec);
+std::string DefaultSkinStemForPlayerModel(std::string_view model_dir) {
+    // В оригинальном Quake II имена стартовых скинов не совпадают с именем папки модели
+    if (util::EqualsIgnoreCase(model_dir, "male"))   return "grunt";
+    if (util::EqualsIgnoreCase(model_dir, "female")) return "athena";
+    if (util::EqualsIgnoreCase(model_dir, "cyborg")) return "oni911";
+    return std::string(model_dir);
+}
+
+std::string ExtractModelDirFromActorClass(std::string_view classname, bool& out_is_actor) {
+    out_is_actor = false;
+    if (util::EqualsIgnoreCase(classname, DEQ_CLASS_MISC_ACTOR)) {
+        out_is_actor = true;
+        return "male";
+    }
+    const std::string lower = util::ToLowerAscii(classname);
+    const std::string_view prefix(DEQ_CLASS_ACTOR_PREFIX);
+    if (lower.starts_with(prefix) && lower.size() > prefix.size()) {
+        out_is_actor = true;
+        return lower.substr(prefix.size());
+    }
+    return {};
 }
 
 std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::Entity>& entities) {
     std::vector<EntityRuntimeDirective> directives;
     std::size_t actor_auto_id = 1;
 
-    auto set_entity_prop = [](bsp::Entity& ent, std::string_view key, const std::string& val) {
-        for (auto& [k, v] : ent.properties) {
-            if (EqualsIgnoreCase(k, key)) {
-                v = val;
-                return;
-            }
-        }
-        ent.properties.emplace_back(std::string(key), val);
-    };
-
     for (auto& ent : entities) {
-        if (ent.classname.empty() || EqualsIgnoreCase(ent.classname, "worldspawn")) {
+        if (ent.classname.empty() || util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_WORLDSPAWN)) {
             continue;
         }
 
-        // Определяем вариант морпеха (male / female / cyborg)
-        std::string default_player_skin;
-        std::string default_weapon_model;
         bool is_actor_variant = false;
-
-        if (EqualsIgnoreCase(ent.classname, "misc_actor") ||
-            EqualsIgnoreCase(ent.classname, "misc_actor_male")) {
-            is_actor_variant = true;
-            default_player_skin = "male/grunt";
-            default_weapon_model = "players/male/w_machinegun.md2";
-        } else if (EqualsIgnoreCase(ent.classname, "misc_actor_female")) {
-            is_actor_variant = true;
-            default_player_skin = "female/athena";
-            default_weapon_model = "players/female/w_machinegun.md2";
-        } else if (EqualsIgnoreCase(ent.classname, "misc_actor_cyborg")) {
-            is_actor_variant = true;
-            default_player_skin = "cyborg/oni911";
-            default_weapon_model = "players/cyborg/w_machinegun.md2";
-        }
+        std::string actor_model_dir = ExtractModelDirFromActorClass(ent.classname, is_actor_variant);
 
         if (is_actor_variant) {
-            // Quake II знает только базовый класс "misc_actor"
-            if (!EqualsIgnoreCase(ent.classname, "misc_actor")) {
-                ent.classname = "misc_actor";
-                set_entity_prop(ent, "classname", "misc_actor");
+            if (!util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_MISC_ACTOR)) {
+                ent.classname = DEQ_CLASS_MISC_ACTOR;
+                util::UpsertProperty(ent.properties, DEQ_KEY_CLASSNAME, DEQ_CLASS_MISC_ACTOR);
             }
-            // SP_misc_actor удаляет сущность через G_FreeEdict, если нет targetname или target
             const std::string suffix = std::to_string(actor_auto_id++);
-            if (!ent.FindProperty("targetname")) {
-                ent.properties.emplace_back("targetname", "deq_actor_tn_" + suffix);
+            if (!ent.FindProperty(DEQ_KEY_TARGETNAME)) {
+                ent.properties.emplace_back(DEQ_KEY_TARGETNAME, std::string(DEQ_ACTOR_AUTO_TARGETNAME_PREF) + suffix);
             }
-            if (!ent.FindProperty("target")) {
-                ent.properties.emplace_back("target", "deq_actor_tg_" + suffix);
+            if (!ent.FindProperty(DEQ_KEY_TARGET)) {
+                ent.properties.emplace_back(DEQ_KEY_TARGET, std::string(DEQ_ACTOR_AUTO_TARGET_PREF) + suffix);
             }
         }
 
@@ -115,7 +79,7 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::E
             dir.origin = *ent.origin;
         }
 
-        if (const auto disp_prop = ent.FindProperty("dequake_disposition")) {
+        if (const auto disp_prop = ent.FindProperty(DEQ_KEY_DISPOSITION)) {
             const NpcDisposition parsed = ParseNpcDisposition(*disp_prop);
             if (parsed != NpcDisposition::Default) {
                 dir.disposition = parsed;
@@ -123,36 +87,40 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(std::vector<bsp::E
             }
         }
 
-        if (const auto imm_prop = ent.FindProperty("dequake_immortal")) {
-            if (IsTrueFlag(*imm_prop)) {
+        if (const auto imm_prop = ent.FindProperty(DEQ_KEY_IMMORTAL)) {
+            if (util::IsTrueFlag(*imm_prop)) {
                 dir.immortal = true;
                 dir.has_immortal = true;
             }
         }
 
-        if (const auto wep_prop = ent.FindProperty("model2")
-                                      ? ent.FindProperty("model2")
-                                      : ent.FindProperty("weapon_model");
-            wep_prop && !wep_prop->empty()) {
-            const std::string lower = ToLowerAscii(*wep_prop);
-            dir.has_model2 = true;
-            if (lower != "none" && lower != "-") {
-                dir.model2 = std::string(*wep_prop);
-            }
-        } else if (!default_weapon_model.empty()) {
-            dir.has_model2 = true;
-            dir.model2 = default_weapon_model;
-        }
-
-        if (const auto skin_prop = ent.FindProperty("player_skin")
-                                       ? ent.FindProperty("player_skin")
-                                       : ent.FindProperty("dequake_skin");
+        if (const auto skin_prop = ent.FindProperty(DEQ_KEY_PLAYER_SKIN)
+                                       ? ent.FindProperty(DEQ_KEY_PLAYER_SKIN)
+                                       : ent.FindProperty(DEQ_KEY_ALT_SKIN);
             skin_prop && !skin_prop->empty()) {
             dir.has_player_skin = true;
-            dir.player_skin = std::string(*skin_prop);
-        } else if (!default_player_skin.empty()) {
+            dir.player_skin = util::ToLowerTrimmed(*skin_prop);
+
+            // Если на misc_actor явно задан скин другой модели (напр. "female/lotus"), подстраиваем папку оружия
+            if (const std::size_t slash = dir.player_skin.find('/'); slash != std::string::npos && slash > 0) {
+                actor_model_dir = dir.player_skin.substr(0, slash);
+            }
+        } else if (is_actor_variant && !actor_model_dir.empty()) {
             dir.has_player_skin = true;
-            dir.player_skin = default_player_skin;
+            dir.player_skin = actor_model_dir + "/" + DefaultSkinStemForPlayerModel(actor_model_dir);
+        }
+
+        if (const auto wep_prop = ent.FindProperty(DEQ_KEY_MODEL2)
+                                      ? ent.FindProperty(DEQ_KEY_MODEL2)
+                                      : ent.FindProperty(DEQ_KEY_WEAPON_MODEL);
+            wep_prop && !wep_prop->empty()) {
+            dir.has_model2 = true;
+            if (!util::IsNoneSentinel(*wep_prop)) {
+                dir.model2 = util::NormalizeVirtualPath(*wep_prop);
+            }
+        } else if (is_actor_variant && !actor_model_dir.empty()) {
+            dir.has_model2 = true;
+            dir.model2 = "players/" + actor_model_dir + "/w_machinegun.md2";
         }
 
         ent.properties.erase(
@@ -177,12 +145,12 @@ std::filesystem::path EntityPatchRuntime::FindRemapRulesFile(
         if (dir.empty()) {
             continue;
         }
-        const auto direct = dir / "remap_rules.json";
-        if (IsExistingRegularFile(direct)) {
+        const auto direct = dir / DEQ_REMAP_RULES_FILENAME;
+        if (util::IsExistingRegularFile(direct)) {
             return direct;
         }
-        const auto in_config = dir / "config" / "remap_rules.json";
-        if (IsExistingRegularFile(in_config)) {
+        const auto in_config = dir / "config" / DEQ_REMAP_RULES_FILENAME;
+        if (util::IsExistingRegularFile(in_config)) {
             return in_config;
         }
     }
@@ -192,22 +160,22 @@ std::filesystem::path EntityPatchRuntime::FindRemapRulesFile(
 std::filesystem::path EntityPatchRuntime::FindOverridePatchFile(
     std::string_view map_name,
     const std::vector<std::filesystem::path>& search_dirs) {
-    const std::string stem = ToLowerAscii(MapOverridePatch::ExtractMapStem(map_name));
+    const std::string stem = util::ToLowerAscii(MapOverridePatch::ExtractMapStem(map_name));
     if (stem.empty()) {
         return {};
     }
 
-    const std::string filename = stem + ".override.json";
+    const std::string filename = stem + DEQ_OVERRIDE_FILE_SUFFIX;
     for (const auto& dir : search_dirs) {
         if (dir.empty()) {
             continue;
         }
         const auto in_maps = dir / "maps" / filename;
-        if (IsExistingRegularFile(in_maps)) {
+        if (util::IsExistingRegularFile(in_maps)) {
             return in_maps;
         }
         const auto direct = dir / filename;
-        if (IsExistingRegularFile(direct)) {
+        if (util::IsExistingRegularFile(direct)) {
             return direct;
         }
     }

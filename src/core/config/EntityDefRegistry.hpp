@@ -3,6 +3,7 @@
 #include "bsp/BspTypes.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -12,6 +13,14 @@
 #include <vector>
 
 #include <glm/vec3.hpp>
+
+namespace dequake::models {
+class PlayerModelCatalog;
+}
+
+namespace dequake::vfs {
+class VirtualFileSystem;
+}
 
 namespace dequake::config {
 
@@ -46,12 +55,12 @@ struct EntityDef {
     glm::vec3 maxs{  8.0f,  8.0f,  8.0f };
     std::string model_path;
     std::string weapon_model_path;
+    std::string default_player_skin;
     int skin_index = 0;
     float model_scale = 1.0f;
     float model_z_offset = 0.0f;
 };
 
-// Готовый world-space AABB и метаданные модели одной сущности на карте
 struct EntityBox {
     int entity_index = -1;
     EntityCategory category = EntityCategory::Other;
@@ -66,6 +75,7 @@ struct EntityBox {
 
     std::string model_path;
     std::string weapon_model_path;
+    std::string player_skin; // Формат "female/athena", "male/major", "cyborg/ps9000"
     int skin_index = 0;
     float model_scale = 1.0f;
     float model_z_offset = 0.0f;
@@ -82,15 +92,20 @@ public:
 
     static EntityDefRegistry LoadFromFile(const std::filesystem::path& file_path);
 
-    EntityDef Resolve(std::string_view classname, bool is_brush_entity = false) const;
+    // Автоматически регистрирует info_player_* и misc_actor_* из каталога моделей игроков
+    void RegisterPlayerModels(const models::PlayerModelCatalog& catalog);
 
-    // Строит список AABB и привязок моделей для всех отображаемых сущностей карты
-    std::vector<EntityBox> BuildEntityBoxes(const bsp::BspMap& map) const;
-    std::vector<EntityBox> BuildEntityBoxes(
-        const bsp::BspMap& map,
-        std::span<const bsp::Entity> entities) const;
+    // Сканирует VFS на стандартные модели (monster_*, ammo_*, item_armor_*, key_*, item_*)
+    // и дозаполняет модели для частичных исключений из JSON. Возвращает число автообнаруженных классов.
+    std::size_t DiscoverFromVfs(const vfs::VirtualFileSystem& vfs,
+                                const models::PlayerModelCatalog& player_catalog);
 
     std::vector<std::string> KnownClassnames() const;
+    EntityDef Resolve(std::string_view classname, bool is_brush_entity = false) const;
+
+    std::vector<EntityBox> BuildEntityBoxes(const bsp::BspMap& map) const;
+    std::vector<EntityBox> BuildEntityBoxes(const bsp::BspMap& map,
+                                            std::span<const bsp::Entity> entities) const;
 
 private:
     static EntityCategory GuessCategory(std::string_view classname, bool is_brush_entity) noexcept;

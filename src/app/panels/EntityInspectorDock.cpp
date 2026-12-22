@@ -1,8 +1,10 @@
 #include "EntityInspectorDock.hpp"
+#include "patches/PatchKeys.h"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <unordered_set>
 
@@ -24,6 +26,10 @@ namespace dequake::app {
 
 namespace {
 
+using util::IsTrueFlag;
+using util::NaturalLessIgnoreCase;
+using util::ToLowerAscii;
+
 constexpr int kRoleEntityIndex = Qt::UserRole;
 constexpr int kRoleIsDeleted = Qt::UserRole + 1;
 constexpr int kRoleIsRemapped = Qt::UserRole + 2;
@@ -41,61 +47,6 @@ QString ToQString(std::string_view sv) {
     return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
 }
 
-std::string ToLowerAscii(std::string_view sv) {
-    std::string out(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-bool IsTrueFlag(std::string_view sv) noexcept {
-    const std::string lower = ToLowerAscii(sv);
-    return lower == "1" || lower == "true" || lower == "yes";
-}
-
-bool NaturalLessIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    std::size_t ia = 0;
-    std::size_t ib = 0;
-    while (ia < a.size() && ib < b.size()) {
-        const unsigned char ca = static_cast<unsigned char>(a[ia]);
-        const unsigned char cb = static_cast<unsigned char>(b[ib]);
-        if (std::isdigit(ca) && std::isdigit(cb)) {
-            std::size_t ea = ia;
-            while (ea < a.size() && std::isdigit(static_cast<unsigned char>(a[ea]))) ++ea;
-            std::size_t eb = ib;
-            while (eb < b.size() && std::isdigit(static_cast<unsigned char>(b[eb]))) ++eb;
-
-            std::size_t za = ia;
-            while (za + 1 < ea && a[za] == '0') ++za;
-            std::size_t zb = ib;
-            while (zb + 1 < eb && b[zb] == '0') ++zb;
-
-            const std::size_t len_a = ea - za;
-            const std::size_t len_b = eb - zb;
-            if (len_a != len_b) {
-                return len_a < len_b;
-            }
-            for (std::size_t k = 0; k < len_a; ++k) {
-                if (a[za + k] != b[zb + k]) {
-                    return a[za + k] < b[zb + k];
-                }
-            }
-            ia = ea;
-            ib = eb;
-        } else {
-            const int la = std::tolower(ca);
-            const int lb = std::tolower(cb);
-            if (la != lb) {
-                return la < lb;
-            }
-            ++ia;
-            ++ib;
-        }
-    }
-    return a.size() < b.size();
-}
-
 QColor LinkColorQt(bsp::LogicLinkKind kind) {
     switch (kind) {
     case bsp::LogicLinkKind::Target:       return QColor(75, 225, 240);
@@ -109,25 +60,25 @@ QColor LinkColorQt(bsp::LogicLinkKind kind) {
 }
 
 QString LinkKeyDescription(const QString& key) {
-    if (key == "target") {
+    if (key == DEQ_KEY_TARGET) {
         return "Fires all entities whose targetname matches. Pick an existing channel (e.g. t6) or type your own name.";
     }
-    if (key == "targetname") {
+    if (key == DEQ_KEY_TARGETNAME) {
         return "Receiver ID for this entity. Multiple entities can share a targetname to activate together.";
     }
-    if (key == "deathtarget") {
+    if (key == DEQ_KEY_DEATHTARGET) {
         return "Fires matching targetname when this monster dies (often unlocks doors or spawns reinforcements).";
     }
-    if (key == "pathtarget") {
+    if (key == DEQ_KEY_PATHTARGET) {
         return "Patrol path_corner or special action targetname.";
     }
-    if (key == "combattarget") {
+    if (key == DEQ_KEY_COMBATTARGET) {
         return "Point (point_combat) a monster moves to upon spotting the player.";
     }
-    if (key == "killtarget") {
+    if (key == DEQ_KEY_KILLTARGET) {
         return "Removes all entities with matching targetname when activated.";
     }
-    if (key == "team") {
+    if (key == DEQ_KEY_TEAM) {
         return "Groups paired doors/platforms/trains so they move together.";
     }
     return "Channel name (any string without spaces or quotes).";
@@ -145,13 +96,13 @@ QString CleanChannelInput(QString raw) {
 }
 
 bool IsLinkPropertyKey(std::string_view key) noexcept {
-    return key == "target" ||
-           key == "targetname" ||
-           key == "deathtarget" ||
-           key == "pathtarget" ||
-           key == "combattarget" ||
-           key == "killtarget" ||
-           key == "team";
+    return key == DEQ_KEY_TARGET ||
+           key == DEQ_KEY_TARGETNAME ||
+           key == DEQ_KEY_DEATHTARGET ||
+           key == DEQ_KEY_PATHTARGET ||
+           key == DEQ_KEY_COMBATTARGET ||
+           key == DEQ_KEY_KILLTARGET ||
+           key == DEQ_KEY_TEAM;
 }
 
 QString DispositionBadgeTag(patches::NpcDisposition disp) {
@@ -165,57 +116,38 @@ QString DispositionBadgeTag(patches::NpcDisposition disp) {
     }
 }
 
-const std::vector<const char*>& FallbackQ2Classnames() {
-    static const std::vector<const char*> kClasses = {
-        "info_player_start",
-        "monster_soldier_light",
-        "monster_soldier",
-        "monster_soldier_ss",
-        "monster_infantry",
-        "monster_gunner",
-        "monster_berserk",
-        "monster_parasite",
-        "monster_flyer",
-        "monster_hover",
-        "monster_chick",
-        "monster_brain",
-        "monster_medic",
-        "monster_flipper",
-        "monster_floater",
-        "monster_mutant",
-        "monster_gladiator",
-        "monster_tank",
-        "monster_tank_commander",
-        "monster_supertank",
-        "monster_jorg",
-        "monster_makron",
-        "monster_boss2",
-        "misc_actor",
-        "misc_actor_male",
-        "misc_actor_female",
-        "misc_actor_cyborg",
-        "misc_insane",
-        "misc_explobox",
-        "misc_deadsoldier",
-        "weapon_shotgun",
-        "weapon_supershotgun",
-        "weapon_machinegun",
-        "weapon_chaingun",
-        "weapon_grenadelauncher",
-        "weapon_rocketlauncher",
-        "weapon_hyperblaster",
-        "weapon_railgun",
-        "weapon_bfg",
-        "item_health_small",
-        "item_health",
-        "item_health_large",
-        "item_health_mega",
-        "item_armor_jacket",
-        "item_armor_combat",
-        "item_armor_body",
-        "target_speaker"
-    };
-    return kClasses;
+bool ShouldShowActorAppearance(const bsp::Entity* entity) {
+    if (!entity || entity->index <= 0) {
+        return false;
+    }
+    if (entity->brush_model_index.has_value() && *entity->brush_model_index > 0) {
+        return false;
+    }
+    const std::string cls = ToLowerAscii(entity->classname);
+    return cls.starts_with(DEQ_CLASS_MISC_ACTOR) ||
+           cls.starts_with("info_player_") ||
+           entity->FindProperty(DEQ_KEY_PLAYER_SKIN).has_value() ||
+           entity->FindProperty(DEQ_KEY_ALT_SKIN).has_value() ||
+           entity->FindProperty(DEQ_KEY_MODEL2).has_value() ||
+           entity->FindProperty(DEQ_KEY_WEAPON_MODEL).has_value();
+}
+
+std::string InferActorModelDir(const bsp::Entity& entity) {
+    if (const auto ps = entity.FindProperty(DEQ_KEY_PLAYER_SKIN)
+                            ? entity.FindProperty(DEQ_KEY_PLAYER_SKIN)
+                            : entity.FindProperty(DEQ_KEY_ALT_SKIN);
+        ps && !ps->empty()) {
+        const std::size_t slash = ps->find('/');
+        if (slash != std::string_view::npos && slash > 0) {
+            return util::ToLowerTrimmed(ps->substr(0, slash));
+        }
+    }
+    const std::string cls = ToLowerAscii(entity.classname);
+    const std::string_view prefix(DEQ_CLASS_ACTOR_PREFIX);
+    if (cls.starts_with(prefix) && cls.size() > prefix.size()) {
+        return cls.substr(prefix.size());
+    }
+    return "male";
 }
 
 } // namespace
@@ -225,6 +157,12 @@ EntityInspectorDock::EntityInspectorDock(QWidget* parent)
     setObjectName("EntityInspectorDock");
     setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
     BuildUi();
+}
+
+void EntityInspectorDock::SetPlayerModelCatalog(const models::PlayerModelCatalog& catalog) {
+    player_catalog_ = catalog;
+    PopulateClassChoices();
+    PopulateActorAppearanceControls(FindEntityByIndex(selected_entity_index_));
 }
 
 void EntityInspectorDock::BuildUi() {
@@ -314,7 +252,7 @@ void EntityInspectorDock::BuildUi() {
     class_row->addWidget(class_combo_, 1);
     props_layout->addLayout(class_row);
 
-    // Поштучная настройка поведения NPC (перекрывает глобальные правила для выбранной сущности)
+    // Поштучная настройка поведения NPC
     auto* npc_row = new QHBoxLayout();
     npc_row->addWidget(new QLabel("NPC:", props_tab));
 
@@ -333,15 +271,43 @@ void EntityInspectorDock::BuildUi() {
     npc_row->addWidget(npc_immortal_check_);
     props_layout->addLayout(npc_row);
 
+    // Контекстная панель скина и VWeap-оружия (автозаполняется из VFS PlayerModelCatalog)
+    actor_appearance_widget_ = new QWidget(props_tab);
+    auto* app_row = new QHBoxLayout(actor_appearance_widget_);
+    app_row->setContentsMargins(0, 0, 0, 0);
+    app_row->setSpacing(4);
+
+    app_row->addWidget(new QLabel("Skin:", actor_appearance_widget_));
+    actor_skin_combo_ = new QComboBox(actor_appearance_widget_);
+    actor_skin_combo_->setEditable(true);
+    actor_skin_combo_->setInsertPolicy(QComboBox::NoInsert);
+    actor_skin_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    actor_skin_combo_->setMinimumContentsLength(10);
+    actor_skin_combo_->setToolTip("Player model skin (sets player_skin, e.g. female/lotus)");
+    app_row->addWidget(actor_skin_combo_, 1);
+
+    app_row->addWidget(new QLabel("Wep:", actor_appearance_widget_));
+    actor_weapon_combo_ = new QComboBox(actor_appearance_widget_);
+    actor_weapon_combo_->setEditable(true);
+    actor_weapon_combo_->setInsertPolicy(QComboBox::NoInsert);
+    actor_weapon_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    actor_weapon_combo_->setMinimumContentsLength(10);
+    actor_weapon_combo_->setToolTip("VWeap weapon model (sets model2; pick 'none' for unarmed)");
+    app_row->addWidget(actor_weapon_combo_, 1);
+
+    actor_appearance_widget_->setVisible(false);
+    props_layout->addWidget(actor_appearance_widget_);
+
     auto* prop_edit_row = new QHBoxLayout();
     add_key_combo_ = new QComboBox(props_tab);
     add_key_combo_->setEditable(true);
     add_key_combo_->setMinimumWidth(96);
     add_key_combo_->addItems({
-        "classname", "origin", "angle", "angles",
-        "dequake_disposition", "dequake_immortal",
-        "target", "targetname", "deathtarget", "pathtarget", "combattarget", "killtarget",
-        "team", "spawnflags", "model", "skin", "message", "delay", "wait"
+        DEQ_KEY_CLASSNAME, DEQ_KEY_ORIGIN, DEQ_KEY_ANGLE, DEQ_KEY_ANGLES,
+        DEQ_KEY_DISPOSITION, DEQ_KEY_IMMORTAL, DEQ_KEY_PLAYER_SKIN, DEQ_KEY_MODEL2,
+        DEQ_KEY_TARGET, DEQ_KEY_TARGETNAME, DEQ_KEY_DEATHTARGET,
+        DEQ_KEY_PATHTARGET, DEQ_KEY_COMBATTARGET, DEQ_KEY_KILLTARGET,
+        DEQ_KEY_TEAM, "spawnflags", DEQ_KEY_MODEL, DEQ_KEY_SKIN, "message", "delay", "wait"
     });
     prop_edit_row->addWidget(add_key_combo_);
 
@@ -403,12 +369,13 @@ void EntityInspectorDock::BuildUi() {
     helper_key_row->addWidget(new QLabel("Field:", helper_group));
     link_key_combo_ = new QComboBox(helper_group);
     link_key_combo_->addItems({
-        "target", "targetname", "deathtarget", "pathtarget", "combattarget", "killtarget", "team"
+        DEQ_KEY_TARGET, DEQ_KEY_TARGETNAME, DEQ_KEY_DEATHTARGET,
+        DEQ_KEY_PATHTARGET, DEQ_KEY_COMBATTARGET, DEQ_KEY_KILLTARGET, DEQ_KEY_TEAM
     });
     helper_key_row->addWidget(link_key_combo_, 1);
     helper_layout->addLayout(helper_key_row);
 
-    link_role_hint_label_ = new QLabel(LinkKeyDescription("target"), helper_group);
+    link_role_hint_label_ = new QLabel(LinkKeyDescription(DEQ_KEY_TARGET), helper_group);
     link_role_hint_label_->setWordWrap(true);
     link_role_hint_label_->setStyleSheet("color: #a8b0bc; font-size: 11px;");
     helper_layout->addWidget(link_role_hint_label_);
@@ -551,7 +518,7 @@ void EntityInspectorDock::BuildUi() {
             ent && ent->classname == new_cls.toStdString()) {
             return;
         }
-        emit propertySetRequested(selected_entity_index_, "classname", new_cls);
+        emit propertySetRequested(selected_entity_index_, DEQ_KEY_CLASSNAME, new_cls);
     };
     connect(class_combo_, QOverload<int>::of(&QComboBox::activated), this,
             [apply_class_change](int) { apply_class_change(); });
@@ -573,6 +540,60 @@ void EntityInspectorDock::BuildUi() {
         }
         emit npcImmortalChanged(selected_entity_index_, checked);
     });
+
+    // Выбор скина игрока (player_skin)
+    connect(actor_skin_combo_, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
+        if (read_only_ || selected_entity_index_ <= 0 || idx < 0) {
+            return;
+        }
+        const QString skin_val = actor_skin_combo_->itemData(idx).toString();
+        if (skin_val.isEmpty()) {
+            emit propertyRemoveRequested(selected_entity_index_, DEQ_KEY_PLAYER_SKIN);
+        } else {
+            emit propertySetRequested(selected_entity_index_, DEQ_KEY_PLAYER_SKIN, skin_val);
+        }
+    });
+    if (auto* le = actor_skin_combo_->lineEdit()) {
+        connect(le, &QLineEdit::returnPressed, this, [this]() {
+            if (read_only_ || selected_entity_index_ <= 0) {
+                return;
+            }
+            const QString raw = actor_skin_combo_->currentText().trimmed();
+            if (raw.isEmpty() || raw == "<default>") {
+                emit propertyRemoveRequested(selected_entity_index_, DEQ_KEY_PLAYER_SKIN);
+            } else {
+                emit propertySetRequested(selected_entity_index_, DEQ_KEY_PLAYER_SKIN, raw);
+            }
+        });
+    }
+
+    // Выбор VWeap-оружия (model2)
+    connect(actor_weapon_combo_, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
+        if (read_only_ || selected_entity_index_ <= 0 || idx < 0) {
+            return;
+        }
+        const QString wep_val = actor_weapon_combo_->itemData(idx).toString();
+        if (wep_val.isEmpty()) {
+            emit propertyRemoveRequested(selected_entity_index_, DEQ_KEY_MODEL2);
+        } else {
+            emit propertySetRequested(selected_entity_index_, DEQ_KEY_MODEL2, wep_val);
+        }
+    });
+    if (auto* le = actor_weapon_combo_->lineEdit()) {
+        connect(le, &QLineEdit::returnPressed, this, [this]() {
+            if (read_only_ || selected_entity_index_ <= 0) {
+                return;
+            }
+            const QString raw = actor_weapon_combo_->currentText().trimmed();
+            if (raw.isEmpty() || raw == "<default>") {
+                emit propertyRemoveRequested(selected_entity_index_, DEQ_KEY_MODEL2);
+            } else if (raw.startsWith("none", Qt::CaseInsensitive) || raw == "-") {
+                emit propertySetRequested(selected_entity_index_, DEQ_KEY_MODEL2, "none");
+            } else {
+                emit propertySetRequested(selected_entity_index_, DEQ_KEY_MODEL2, raw);
+            }
+        });
+    }
 
     auto apply_quick_prop = [this]() {
         if (read_only_ || selected_entity_index_ < 0) {
@@ -723,7 +744,7 @@ void EntityInspectorDock::PopulateClassChoices() {
 
     auto add_class = [&](std::string_view raw) {
         const std::string lower = ToLowerAscii(raw);
-        if (!lower.empty() && lower != "worldspawn" && seen.insert(lower).second) {
+        if (!lower.empty() && lower != DEQ_CLASS_WORLDSPAWN && seen.insert(lower).second) {
             classes.push_back(lower);
         }
     };
@@ -731,11 +752,14 @@ void EntityInspectorDock::PopulateClassChoices() {
     for (const auto& cls : registry_.KnownClassnames()) {
         add_class(cls);
     }
+    for (const auto& pm : player_catalog_.Models()) {
+        add_class(std::string(DEQ_CLASS_ACTOR_PREFIX) + pm.name);
+    }
+    if (!player_catalog_.Empty()) {
+        add_class(DEQ_CLASS_MISC_ACTOR);
+    }
     for (const auto& ent : entities_) {
         add_class(ent.classname);
-    }
-    for (const char* fb : FallbackQ2Classnames()) {
-        add_class(fb);
     }
 
     std::sort(classes.begin(), classes.end());
@@ -755,7 +779,13 @@ void EntityInspectorDock::PopulateClassChoices() {
     }
 
     class_combo_->setEditText(prev_class);
-    spawn_class_combo_->setEditText(prev_spawn.isEmpty() ? QString("monster_soldier_light") : prev_spawn);
+    if (!prev_spawn.isEmpty()) {
+        spawn_class_combo_->setEditText(prev_spawn);
+    } else if (const int soldier_idx = spawn_class_combo_->findText("monster_soldier_light"); soldier_idx >= 0) {
+        spawn_class_combo_->setCurrentIndex(soldier_idx);
+    } else if (spawn_class_combo_->count() > 0) {
+        spawn_class_combo_->setCurrentIndex(0);
+    }
 }
 
 void EntityInspectorDock::SetSceneState(
@@ -857,17 +887,17 @@ void EntityInspectorDock::RebuildEntityList() {
                                     : QString("#%1").arg(ent.index);
 
         QString label = QString("%1  %2").arg(idx_str, cls);
-        if (const auto tn = ent.FindProperty("targetname")) {
+        if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME)) {
             label += QString("  [tn:%1]").arg(ToQString(*tn));
         }
-        if (const auto tg = ent.FindProperty("target")) {
+        if (const auto tg = ent.FindProperty(DEQ_KEY_TARGET)) {
             label += QString("  -> %1").arg(ToQString(*tg));
         }
 
-        if (const auto disp_prop = ent.FindProperty("dequake_disposition")) {
+        if (const auto disp_prop = ent.FindProperty(DEQ_KEY_DISPOSITION)) {
             label += DispositionBadgeTag(patches::ParseNpcDisposition(*disp_prop));
         }
-        if (const auto imm_prop = ent.FindProperty("dequake_immortal"); imm_prop && IsTrueFlag(*imm_prop)) {
+        if (const auto imm_prop = ent.FindProperty(DEQ_KEY_IMMORTAL); imm_prop && IsTrueFlag(*imm_prop)) {
             label += " [IMM]";
         }
 
@@ -952,6 +982,7 @@ void EntityInspectorDock::RebuildEntityList() {
 void EntityInspectorDock::PopulateSelectedPanels(const bsp::Entity* entity) {
     PopulatePropertiesTable(entity);
     PopulateNpcControls(entity);
+    PopulateActorAppearanceControls(entity);
     PopulateLinksList(entity);
     PopulateLinkHelper(entity);
     UpdateEditButtonsState(entity);
@@ -972,7 +1003,7 @@ void EntityInspectorDock::PopulateNpcControls(const bsp::Entity* entity) {
     class_combo_->setEditText(QString::fromStdString(entity->classname));
 
     patches::NpcDisposition disp = patches::NpcDisposition::Default;
-    if (const auto v = entity->FindProperty("dequake_disposition")) {
+    if (const auto v = entity->FindProperty(DEQ_KEY_DISPOSITION)) {
         disp = patches::ParseNpcDisposition(*v);
     }
     const auto dname = patches::NpcDispositionName(disp);
@@ -980,10 +1011,94 @@ void EntityInspectorDock::PopulateNpcControls(const bsp::Entity* entity) {
     npc_disposition_combo_->setCurrentIndex(idx >= 0 ? idx : 0);
 
     bool immortal = false;
-    if (const auto imm = entity->FindProperty("dequake_immortal")) {
+    if (const auto imm = entity->FindProperty(DEQ_KEY_IMMORTAL)) {
         immortal = IsTrueFlag(*imm);
     }
     npc_immortal_check_->setChecked(immortal);
+}
+
+void EntityInspectorDock::PopulateActorAppearanceControls(const bsp::Entity* entity) {
+    const bool show = ShouldShowActorAppearance(entity);
+    actor_appearance_widget_->setVisible(show);
+    if (!show || !entity) {
+        return;
+    }
+
+    const std::string model_dir = InferActorModelDir(*entity);
+    const auto* primary_pm = player_catalog_.FindByName(model_dir);
+
+    // 1. Список скинов (сначала скины текущей модели, затем остальные модели из VFS)
+    {
+        QSignalBlocker blocker(actor_skin_combo_);
+        actor_skin_combo_->clear();
+        actor_skin_combo_->addItem("<default>", QString{});
+
+        if (primary_pm) {
+            for (const auto& s : primary_pm->skins) {
+                const QString q = QString::fromStdString(s);
+                actor_skin_combo_->addItem(q, q);
+            }
+        }
+        for (const auto& pm : player_catalog_.Models()) {
+            if (primary_pm && pm.name == primary_pm->name) {
+                continue;
+            }
+            for (const auto& s : pm.skins) {
+                const QString q = QString::fromStdString(s);
+                actor_skin_combo_->addItem(q, q);
+            }
+        }
+
+        const auto cur_skin = entity->FindProperty(DEQ_KEY_PLAYER_SKIN)
+                                  ? entity->FindProperty(DEQ_KEY_PLAYER_SKIN)
+                                  : entity->FindProperty(DEQ_KEY_ALT_SKIN);
+        if (cur_skin && !cur_skin->empty()) {
+            const QString qcur = QString::fromStdString(util::ToLowerTrimmed(*cur_skin));
+            const int found = actor_skin_combo_->findData(qcur);
+            if (found >= 0) {
+                actor_skin_combo_->setCurrentIndex(found);
+            } else {
+                actor_skin_combo_->setEditText(qcur);
+            }
+        } else {
+            actor_skin_combo_->setCurrentIndex(0);
+        }
+    }
+
+    // 2. Список VWeap-оружия для текущей папки модели
+    {
+        QSignalBlocker blocker(actor_weapon_combo_);
+        actor_weapon_combo_->clear();
+        actor_weapon_combo_->addItem("<default>", QString{});
+        actor_weapon_combo_->addItem("none (unarmed)", QString("none"));
+
+        if (primary_pm) {
+            for (const auto& w : primary_pm->weapons) {
+                const QString full_path = QString::fromStdString(w);
+                const QString short_name = ToQString(util::FileName(w));
+                actor_weapon_combo_->addItem(short_name, full_path);
+            }
+        }
+
+        const auto cur_wep = entity->FindProperty(DEQ_KEY_MODEL2)
+                                 ? entity->FindProperty(DEQ_KEY_MODEL2)
+                                 : entity->FindProperty(DEQ_KEY_WEAPON_MODEL);
+        if (cur_wep && !cur_wep->empty()) {
+            if (util::IsNoneSentinel(*cur_wep)) {
+                actor_weapon_combo_->setCurrentIndex(1);
+            } else {
+                const QString qcur = QString::fromStdString(util::NormalizeVirtualPath(*cur_wep));
+                const int found = actor_weapon_combo_->findData(qcur);
+                if (found >= 0) {
+                    actor_weapon_combo_->setCurrentIndex(found);
+                } else {
+                    actor_weapon_combo_->setEditText(qcur);
+                }
+            }
+        } else {
+            actor_weapon_combo_->setCurrentIndex(0);
+        }
+    }
 }
 
 QString EntityInspectorDock::BuildChannelTooltip(
@@ -996,9 +1111,9 @@ QString EntityInspectorDock::BuildChannelTooltip(
     const std::string target_lower = ToLowerAscii(channel_name);
     QStringList matched;
 
-    if (prop_key == "team") {
+    if (prop_key == DEQ_KEY_TEAM) {
         for (const auto& ent : entities_) {
-            if (const auto tv = ent.FindProperty("team"); tv && ToLowerAscii(*tv) == target_lower) {
+            if (const auto tv = ent.FindProperty(DEQ_KEY_TEAM); tv && ToLowerAscii(*tv) == target_lower) {
                 matched.push_back(DescribeEntityBrief(ent.index));
             }
         }
@@ -1007,7 +1122,7 @@ QString EntityInspectorDock::BuildChannelTooltip(
                    : QString("Team \"%1\" members:\n%2").arg(ToQString(channel_name), matched.join('\n'));
     }
 
-    if (prop_key == "targetname") {
+    if (prop_key == DEQ_KEY_TARGETNAME) {
         for (const auto& link : graph_.links) {
             if (link.kind != bsp::LogicLinkKind::Team && ToLowerAscii(link.target_name) == target_lower) {
                 const QString entry = QString("%1 (%2)")
@@ -1024,7 +1139,7 @@ QString EntityInspectorDock::BuildChannelTooltip(
     }
 
     for (const auto& ent : entities_) {
-        if (const auto tn = ent.FindProperty("targetname"); tn && ToLowerAscii(*tn) == target_lower) {
+        if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME); tn && ToLowerAscii(*tn) == target_lower) {
             matched.push_back(DescribeEntityBrief(ent.index));
         }
     }
@@ -1113,12 +1228,16 @@ void EntityInspectorDock::PopulatePropertiesTable(const bsp::Entity* entity) {
             const QString tip = BuildChannelTooltip(key, val);
             key_item->setToolTip(tip);
             val_item->setToolTip(tip);
-        } else if (key == "dequake_disposition") {
+        } else if (key == DEQ_KEY_DISPOSITION) {
             const QString tip = "NPC AI behavior: default | hostile | passive | neutral | friendly";
             key_item->setToolTip(tip);
             val_item->setToolTip(tip);
-        } else if (key == "dequake_immortal") {
+        } else if (key == DEQ_KEY_IMMORTAL) {
             const QString tip = "Set to 1 to make this NPC immune to damage";
+            key_item->setToolTip(tip);
+            val_item->setToolTip(tip);
+        } else if (key == DEQ_KEY_PLAYER_SKIN) {
+            const QString tip = "Player skin for misc_actor (format: model/skin, e.g. female/lotus)";
             key_item->setToolTip(tip);
             val_item->setToolTip(tip);
         }
@@ -1219,8 +1338,8 @@ void EntityInspectorDock::PopulateLinksList(const bsp::Entity* entity) {
 
 void EntityInspectorDock::PopulateLinkHelper(const bsp::Entity* entity) {
     const QString active_key = link_key_combo_->currentText();
-    const bool is_team = (active_key == "team");
-    const bool is_receiver = (active_key == "targetname");
+    const bool is_team = (active_key == DEQ_KEY_TEAM);
+    const bool is_receiver = (active_key == DEQ_KEY_TARGETNAME);
 
     struct ChannelInfo {
         std::string canonical_name;
@@ -1230,9 +1349,9 @@ void EntityInspectorDock::PopulateLinkHelper(const bsp::Entity* entity) {
 
     std::unordered_map<std::string, ChannelInfo> channels;
 
-    const char* scan_prop = is_team ? "team" : "targetname";
+    const char* scan_prop = is_team ? DEQ_KEY_TEAM : DEQ_KEY_TARGETNAME;
     for (const auto& ent : entities_) {
-        if (ent.classname.empty() || ent.classname == "worldspawn") {
+        if (ent.classname.empty() || ent.classname == DEQ_CLASS_WORLDSPAWN) {
             continue;
         }
         const auto val = ent.FindProperty(scan_prop);
@@ -1319,7 +1438,8 @@ void EntityInspectorDock::ApplyLinkHelper() {
 void EntityInspectorDock::GenerateUniqueLinkName() {
     std::unordered_set<std::string> used;
     static constexpr std::array<std::string_view, 7> kAllLinkKeys = {
-        "target", "targetname", "deathtarget", "pathtarget", "combattarget", "killtarget", "team"
+        DEQ_KEY_TARGET, DEQ_KEY_TARGETNAME, DEQ_KEY_DEATHTARGET,
+        DEQ_KEY_PATHTARGET, DEQ_KEY_COMBATTARGET, DEQ_KEY_KILLTARGET, DEQ_KEY_TEAM
     };
     for (const auto& ent : entities_) {
         for (const auto key : kAllLinkKeys) {
@@ -1330,7 +1450,7 @@ void EntityInspectorDock::GenerateUniqueLinkName() {
     }
 
     const QString active_key = link_key_combo_->currentText();
-    const std::string base = (active_key == "team") ? "deq_team_" : "deq_link_";
+    const std::string base = (active_key == DEQ_KEY_TEAM) ? "deq_team_" : "deq_link_";
     int n = 1;
     std::string candidate;
     do {
@@ -1423,6 +1543,8 @@ void EntityInspectorDock::UpdateEditButtonsState(const bsp::Entity* entity) {
 
     npc_disposition_combo_->setEnabled(can_edit && non_world && !is_brush);
     npc_immortal_check_->setEnabled(can_edit && non_world && !is_brush);
+    actor_skin_combo_->setEnabled(can_edit && non_world && !is_brush);
+    actor_weapon_combo_->setEnabled(can_edit && non_world && !is_brush);
 
     move_here_btn_->setEnabled(can_edit && non_world && !is_brush);
     snap_floor_btn_->setEnabled(can_edit && non_world && !is_brush && entity->origin.has_value());

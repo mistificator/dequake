@@ -1,7 +1,10 @@
 #include "patches/MapOverridePatch.hpp"
+#include "patches/PatchKeys.h"
+#include "util/ParseUtil.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <locale>
@@ -13,63 +16,6 @@
 namespace dequake::patches {
 
 namespace {
-
-std::string_view TrimAscii(std::string_view sv) noexcept {
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
-
-bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-std::optional<glm::vec3> ParseVec3(std::string_view sv) {
-    std::istringstream iss{ std::string(sv) };
-    iss.imbue(std::locale::classic());
-    glm::vec3 v{ 0.0f };
-    if (iss >> v.x >> v.y >> v.z) {
-        return v;
-    }
-    return std::nullopt;
-}
-
-std::optional<float> ParseFloat(std::string_view sv) {
-    std::istringstream iss{ std::string(sv) };
-    iss.imbue(std::locale::classic());
-    float v = 0.0f;
-    if (iss >> v) {
-        return v;
-    }
-    return std::nullopt;
-}
-
-std::optional<int> ParseBrushModelIndex(std::string_view sv) {
-    sv = TrimAscii(sv);
-    if (sv.size() < 2 || sv.front() != '*') {
-        return std::nullopt;
-    }
-    std::istringstream iss{ std::string(sv.substr(1)) };
-    iss.imbue(std::locale::classic());
-    int idx = -1;
-    if (iss >> idx && idx > 0) {
-        return idx;
-    }
-    return std::nullopt;
-}
 
 std::string SanitizeEntToken(std::string_view raw) {
     std::string out;
@@ -86,28 +32,6 @@ std::string SanitizeEntToken(std::string_view raw) {
     return out;
 }
 
-void UpsertProperty(std::vector<std::pair<std::string, std::string>>& props,
-                    const std::string& key,
-                    const std::string& val) {
-    for (auto& [k, v] : props) {
-        if (EqualsIgnoreCase(k, key)) {
-            k = key;
-            v = val;
-            return;
-        }
-    }
-    props.emplace_back(key, val);
-}
-
-void EraseProperty(std::vector<std::pair<std::string, std::string>>& props,
-                   std::string_view key) {
-    props.erase(
-        std::remove_if(props.begin(), props.end(), [&](const auto& kv) {
-            return EqualsIgnoreCase(kv.first, key);
-        }),
-        props.end());
-}
-
 } // namespace
 
 EntityPatchStatus AppliedEntitySet::StatusOf(int entity_index) const noexcept {
@@ -118,21 +42,11 @@ EntityPatchStatus AppliedEntitySet::StatusOf(int entity_index) const noexcept {
 }
 
 std::string MapOverridePatch::NormalizeKey(std::string_view raw_key) {
-    const std::string_view trimmed = TrimAscii(raw_key);
-    std::string out(trimmed.size(), '\0');
-    std::transform(trimmed.begin(), trimmed.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
+    return util::ToLowerTrimmed(raw_key);
 }
 
 std::string MapOverridePatch::ExtractMapStem(std::string_view virtual_path) {
-    const std::size_t slash = virtual_path.find_last_of("/\\");
-    const std::string_view file = (slash == std::string_view::npos)
-                                      ? virtual_path
-                                      : virtual_path.substr(slash + 1);
-    const std::size_t dot = file.rfind('.');
-    return std::string((dot == std::string_view::npos) ? file : file.substr(0, dot));
+    return util::FileStem(virtual_path);
 }
 
 void MapOverridePatch::RefreshParsedFields(bsp::Entity& ent) {
@@ -141,16 +55,16 @@ void MapOverridePatch::RefreshParsedFields(bsp::Entity& ent) {
     ent.angles.reset();
     ent.brush_model_index.reset();
 
-    if (const auto cls = ent.FindProperty("classname")) {
-        ent.classname = std::string(TrimAscii(*cls));
+    if (const auto cls = ent.FindProperty(DEQ_KEY_CLASSNAME)) {
+        ent.classname = std::string(util::TrimAscii(*cls));
     }
-    if (const auto orig = ent.FindProperty("origin")) {
-        ent.origin = ParseVec3(*orig);
+    if (const auto orig = ent.FindProperty(DEQ_KEY_ORIGIN)) {
+        ent.origin = util::ParseVec3(*orig);
     }
-    if (const auto angs = ent.FindProperty("angles")) {
-        ent.angles = ParseVec3(*angs);
-    } else if (const auto ang = ent.FindProperty("angle")) {
-        if (const auto yaw = ParseFloat(*ang)) {
+    if (const auto angs = ent.FindProperty(DEQ_KEY_ANGLES)) {
+        ent.angles = util::ParseVec3(*angs);
+    } else if (const auto ang = ent.FindProperty(DEQ_KEY_ANGLE)) {
+        if (const auto yaw = util::ParseFloat(*ang)) {
             if (std::abs(*yaw - (-1.0f)) < 1e-3f) {
                 ent.angles = glm::vec3(-90.0f, 0.0f, 0.0f); // Quake II UP
             } else if (std::abs(*yaw - (-2.0f)) < 1e-3f) {
@@ -160,8 +74,8 @@ void MapOverridePatch::RefreshParsedFields(bsp::Entity& ent) {
             }
         }
     }
-    if (const auto model = ent.FindProperty("model")) {
-        ent.brush_model_index = ParseBrushModelIndex(*model);
+    if (const auto model = ent.FindProperty(DEQ_KEY_MODEL)) {
+        ent.brush_model_index = util::ParseBrushModelIndex(*model);
     }
 }
 
@@ -357,10 +271,10 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
                                                                              : std::string_view(source_virtual_path));
 
     for (const auto& orig : base_entities) {
-        // 1. Проверяем удаление в карточном патче (по оригинальному индексу и classname)
+        // 1. Проверяем удаление в карточном патче
         if (const auto dit = deleted_.find(orig.index); dit != deleted_.end()) {
             const auto& del = dit->second;
-            if (!del.match_classname.empty() && !EqualsIgnoreCase(orig.classname, del.match_classname)) {
+            if (!del.match_classname.empty() && !util::EqualsIgnoreCase(orig.classname, del.match_classname)) {
                 if (out_warnings) {
                     out_warnings->push_back(
                         "Skipped delete #" + std::to_string(orig.index) + ": expected '" +
@@ -377,7 +291,7 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
         const EntityModification* map_mod = nullptr;
         if (const auto mit = modified_.find(orig.index); mit != modified_.end()) {
             const auto& mod = mit->second;
-            if (!mod.match_classname.empty() && !EqualsIgnoreCase(orig.classname, mod.match_classname)) {
+            if (!mod.match_classname.empty() && !util::EqualsIgnoreCase(orig.classname, mod.match_classname)) {
                 if (out_warnings) {
                     out_warnings->push_back(
                         "Skipped modify #" + std::to_string(orig.index) + ": expected '" +
@@ -389,15 +303,15 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
         }
 
         const bool map_overrides_classname =
-            map_mod && map_mod->set_properties.contains("classname");
+            map_mod && map_mod->set_properties.contains(DEQ_KEY_CLASSNAME);
 
         bsp::Entity ent = orig;
         bool was_remapped = false;
         bool was_modified = false;
 
-        // 3. Слой 1: Глобальная таблица замен (не перебивает явную замену classname в карточном патче)
+        // 3. Слой 1: Глобальная таблица замен
         if (global_rules && !map_overrides_classname && !orig.classname.empty() &&
-            !EqualsIgnoreCase(orig.classname, "worldspawn")) {
+            !util::EqualsIgnoreCase(orig.classname, DEQ_CLASS_WORLDSPAWN)) {
             if (const RemapRule* rule = global_rules->FindRule(orig.classname, effective_map)) {
                 if (rule->action == RemapAction::Delete) {
                     if (!map_mod) {
@@ -407,24 +321,25 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
                         continue;
                     }
                 } else {
-                    if (!rule->to_classname.empty() && !EqualsIgnoreCase(rule->to_classname, ent.classname)) {
-                        UpsertProperty(ent.properties, "classname", rule->to_classname);
+                    if (!rule->to_classname.empty() && !util::EqualsIgnoreCase(rule->to_classname, ent.classname)) {
+                        util::UpsertProperty(ent.properties, DEQ_KEY_CLASSNAME, rule->to_classname);
                         was_remapped = true;
                     }
                     for (const auto& rk : rule->remove_properties) {
-                        if (!EqualsIgnoreCase(rk, "classname")) {
-                            EraseProperty(ent.properties, rk);
+                        if (!util::EqualsIgnoreCase(rk, DEQ_KEY_CLASSNAME)) {
+                            util::EraseProperty(ent.properties, rk);
                             was_remapped = true;
                         }
                     }
                     for (const auto& [k, v] : rule->set_properties) {
-                        UpsertProperty(ent.properties, k, v);
+                        util::UpsertProperty(ent.properties, k, v);
                         was_remapped = true;
                     }
                     if (rule->disposition != NpcDisposition::Default) {
-                        UpsertProperty(ent.properties,
-                                       "dequake_disposition",
-                                       std::string(NpcDispositionName(rule->disposition)));
+                        util::UpsertProperty(
+                            ent.properties,
+                            DEQ_KEY_DISPOSITION,
+                            NpcDispositionName(rule->disposition));
                         was_remapped = true;
                     }
                     if (was_remapped) {
@@ -437,10 +352,10 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
         // 4. Слой 2: Карточный дельта-патч поверх результата глобальной замены
         if (map_mod) {
             for (const auto& rk : map_mod->remove_properties) {
-                EraseProperty(ent.properties, rk);
+                util::EraseProperty(ent.properties, rk);
             }
             for (const auto& [k, v] : map_mod->set_properties) {
-                UpsertProperty(ent.properties, k, v);
+                util::UpsertProperty(ent.properties, k, v);
             }
             was_modified = true;
         }
@@ -493,7 +408,7 @@ void MapOverridePatch::SetProperty(
         const int id = entity_index - kAddedEntityIndexBase;
         for (auto& spec : added_) {
             if (spec.id == id) {
-                UpsertProperty(spec.properties, nk, std::string(value));
+                util::UpsertProperty(spec.properties, nk, value);
                 return;
             }
         }
@@ -530,7 +445,7 @@ void MapOverridePatch::RemoveProperty(
     const bsp::Entity* base_entity,
     std::string_view key) {
     const std::string nk = NormalizeKey(key);
-    if (nk.empty() || nk == "classname") {
+    if (nk.empty() || nk == DEQ_KEY_CLASSNAME) {
         return;
     }
 
@@ -538,7 +453,7 @@ void MapOverridePatch::RemoveProperty(
         const int id = entity_index - kAddedEntityIndexBase;
         for (auto& spec : added_) {
             if (spec.id == id) {
-                EraseProperty(spec.properties, nk);
+                util::EraseProperty(spec.properties, nk);
                 return;
             }
         }
@@ -604,7 +519,7 @@ int MapOverridePatch::AddEntity(std::vector<std::pair<std::string, std::string>>
     for (auto& [k, v] : properties) {
         const std::string nk = NormalizeKey(k);
         if (!nk.empty()) {
-            UpsertProperty(spec.properties, nk, v);
+            util::UpsertProperty(spec.properties, nk, v);
         }
     }
     const int new_index = kAddedEntityIndexBase + spec.id;

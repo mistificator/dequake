@@ -1,9 +1,8 @@
 #include "GlobalRemapDialog.hpp"
+#include "patches/PatchKeys.h"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cctype>
-#include <sstream>
 #include <unordered_set>
 
 #include <QAbstractItemView>
@@ -21,53 +20,48 @@ namespace dequake::app {
 
 namespace {
 
-std::string ToLowerTrimmed(std::string_view sv) {
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
-        sv.remove_prefix(1);
+using util::ToLowerTrimmed;
+
+QString ToQString(std::string_view sv) {
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+QString PathToQString(const std::filesystem::path& p) {
+    return QString::fromStdU16String(p.u16string());
+}
+
+bool IsImmortalRule(const patches::RemapRule& rule) {
+    if (const auto it = rule.set_properties.find(DEQ_KEY_IMMORTAL); it != rule.set_properties.end()) {
+        return util::IsTrueFlag(it->second);
     }
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
-        sv.remove_suffix(1);
+    return false;
+}
+
+QString FormatStringList(const std::vector<std::string>& items) {
+    QStringList out;
+    out.reserve(static_cast<qsizetype>(items.size()));
+    for (const auto& s : items) {
+        out.push_back(QString::fromStdString(s));
     }
-    std::string out(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
+    return out.join(", ");
 }
 
 std::vector<std::string> ParseCsvList(const QString& text) {
     std::vector<std::string> out;
     const QStringList parts = text.split(',', Qt::SkipEmptyParts);
-    for (const QString& part : parts) {
-        const std::string item = ToLowerTrimmed(part.toStdString());
-        if (!item.empty() && std::find(out.begin(), out.end(), item) == out.end()) {
-            out.push_back(item);
+    for (const QString& raw : parts) {
+        const std::string s = ToLowerTrimmed(raw.toStdString());
+        if (!s.empty() && std::find(out.begin(), out.end(), s) == out.end()) {
+            out.push_back(s);
         }
     }
     return out;
 }
 
-QString FormatCsvList(const std::vector<std::string>& items) {
-    QStringList list;
-    list.reserve(static_cast<qsizetype>(items.size()));
-    for (const auto& s : items) {
-        list.push_back(QString::fromStdString(s));
-    }
-    return list.join(", ");
-}
-
-bool IsImmortalRule(const patches::RemapRule& rule) {
-    if (const auto it = rule.set_properties.find("dequake_immortal"); it != rule.set_properties.end()) {
-        const std::string v = ToLowerTrimmed(it->second);
-        return v == "1" || v == "true" || v == "yes";
-    }
-    return false;
-}
-
 QString FormatExtraPropsForEdit(const patches::RemapRule& rule) {
     QStringList lines;
     for (const auto& [k, v] : rule.set_properties) {
-        if (k == "dequake_immortal") {
+        if (k == DEQ_KEY_IMMORTAL) {
             continue;
         }
         lines.push_back(QString::fromStdString(k + "=" + v));
@@ -91,156 +85,118 @@ void ParseExtraPropsFromEdit(const QString& text,
         if (line.isEmpty() || line.startsWith('#') || line.startsWith("//")) {
             continue;
         }
-
         if (line.startsWith('-')) {
             const std::string rk = ToLowerTrimmed(line.mid(1).toStdString());
-            if (!rk.empty() && rk != "classname" &&
+            if (!rk.empty() && rk != DEQ_KEY_CLASSNAME &&
                 std::find(out_remove.begin(), out_remove.end(), rk) == out_remove.end()) {
                 out_remove.push_back(rk);
             }
             continue;
         }
-
         const qsizetype eq = line.indexOf('=');
         if (eq > 0) {
             const std::string k = ToLowerTrimmed(line.left(eq).toStdString());
             const std::string v = line.mid(eq + 1).trimmed().toStdString();
-            if (!k.empty() && k != "classname" && k != "dequake_disposition") {
+            if (!k.empty() && k != DEQ_KEY_CLASSNAME && k != DEQ_KEY_DISPOSITION) {
                 out_set[k] = v;
             }
         }
     }
 
     if (immortal) {
-        out_set["dequake_immortal"] = "1";
+        out_set[DEQ_KEY_IMMORTAL] = "1";
     }
 }
 
-const std::vector<const char*>& StandardQ2Classnames() {
-    static const std::vector<const char*> kClasses = {
-        "monster_soldier_light",
-        "monster_soldier",
-        "monster_soldier_ss",
-        "monster_infantry",
-        "monster_gunner",
-        "monster_berserk",
-        "monster_parasite",
-        "monster_flyer",
-        "monster_hover",
-        "monster_chick",
-        "monster_brain",
-        "monster_medic",
-        "monster_flipper",
-        "monster_floater",
-        "monster_mutant",
-        "monster_gladiator",
-        "monster_tank",
-        "monster_tank_commander",
-        "monster_supertank",
-        "monster_jorg",
-        "monster_makron",
-        "monster_boss2",
-        "misc_insane",
-        "misc_actor",
-        "misc_actor_male",
-        "misc_actor_female",
-        "misc_actor_cyborg",
-        "misc_explobox",
-        "misc_deadsoldier",
-        "weapon_shotgun",
-        "weapon_supershotgun",
-        "weapon_machinegun",
-        "weapon_chaingun",
-        "weapon_grenadelauncher",
-        "weapon_rocketlauncher",
-        "weapon_hyperblaster",
-        "weapon_railgun",
-        "weapon_bfg",
-        "item_health_small",
-        "item_health",
-        "item_health_large",
-        "item_health_mega",
-        "item_armor_shard",
-        "item_armor_jacket",
-        "item_armor_combat",
-        "item_armor_body",
-        "item_quad",
-        "item_invulnerability",
-        "item_silencer",
-        "item_breather",
-        "item_enviro",
-        "ammo_shells",
-        "ammo_bullets",
-        "ammo_cells",
-        "ammo_grenades",
-        "ammo_rockets",
-        "ammo_slugs"
-    };
-    return kClasses;
+QString FormatScopeSummary(const patches::RemapRule& rule) {
+    QStringList tags;
+    if (IsImmortalRule(rule)) {
+        tags.push_back("IMM");
+    }
+    const std::size_t extra_set = rule.set_properties.size() - (rule.set_properties.contains(DEQ_KEY_IMMORTAL) ? 1U : 0U);
+    if (extra_set > 0 || !rule.remove_properties.empty()) {
+        tags.push_back(QString("+%1/-%2 props").arg(extra_set).arg(rule.remove_properties.size()));
+    }
+    if (!rule.only_maps.empty()) {
+        tags.push_back("only:" + FormatStringList(rule.only_maps));
+    }
+    if (!rule.exclude_maps.empty()) {
+        tags.push_back("excl:" + FormatStringList(rule.exclude_maps));
+    }
+    return tags.isEmpty() ? QString("All maps") : tags.join(" | ");
 }
 
 } // namespace
 
 GlobalRemapDialog::GlobalRemapDialog(
-    patches::GlobalRemapRules initial_rules,
-    const std::vector<bsp::Entity>& base_map_entities,
+    const patches::GlobalRemapRules& initial_rules,
+    const std::vector<bsp::Entity>& current_map_entities,
+    const std::vector<std::string>& known_classnames,
     std::string current_map_stem,
     std::filesystem::path save_path,
     QWidget* parent)
     : QDialog(parent)
-    , rules_(std::move(initial_rules))
+    , rules_(initial_rules)
     , current_map_stem_(std::move(current_map_stem))
     , save_path_(std::move(save_path)) {
-    setWindowTitle("Global Entity Remap Rules (remap_rules.json)");
-    resize(960, 680);
+    setWindowTitle("Global Entity Remap Rules (Layer 1 — remap_rules.json)");
+    resize(1040, 620);
 
-    for (const auto& ent : base_map_entities) {
-        if (ent.classname.empty() || ent.classname == "worldspawn") {
-            continue;
-        }
-        const std::string lower = ToLowerTrimmed(ent.classname);
-        if (!lower.empty()) {
-            ++current_map_class_counts_[lower];
+    for (const auto& ent : current_map_entities) {
+        const std::string cls = ToLowerTrimmed(ent.classname);
+        if (!cls.empty() && cls != DEQ_CLASS_WORLDSPAWN) {
+            ++map_class_counts_[cls];
         }
     }
-    current_map_classes_.reserve(current_map_class_counts_.size());
-    for (const auto& [cls, _] : current_map_class_counts_) {
-        current_map_classes_.push_back(cls);
-    }
-    std::sort(current_map_classes_.begin(), current_map_classes_.end());
 
-    BuildUi();
-    PopulateClassCombos();
+    BuildUi(known_classnames);
     RebuildTable(rules_.Rules().empty() ? -1 : 0);
 }
 
-void GlobalRemapDialog::BuildUi() {
-    auto* root = new QVBoxLayout(this);
-    root->setSpacing(8);
+void GlobalRemapDialog::BuildUi(const std::vector<std::string>& known_classnames) {
+    std::unordered_set<std::string> seen;
+    auto collect_class = [&](std::string_view raw) {
+        const std::string c = ToLowerTrimmed(raw);
+        if (!c.empty() && c != DEQ_CLASS_WORLDSPAWN && seen.insert(c).second) {
+            sorted_all_classes_.push_back(c);
+        }
+    };
 
-    const QString path_str = save_path_.empty()
-        ? QString("<not set>")
-        : QString::fromStdU16String(save_path_.u16string());
-    path_label_ = new QLabel(QString("<b>File:</b> %1").arg(path_str.toHtmlEscaped()), this);
-    path_label_->setWordWrap(true);
-    root->addWidget(path_label_);
+    for (const auto& cls : known_classnames) {
+        collect_class(cls);
+    }
+    for (const auto& [cls, _] : map_class_counts_) {
+        collect_class(cls);
+    }
+    for (const auto& r : rules_.Rules()) {
+        collect_class(r.from_classname);
+        collect_class(r.to_classname);
+    }
+    std::sort(sorted_all_classes_.begin(), sorted_all_classes_.end());
 
-    summary_label_ = new QLabel(this);
-    summary_label_->setWordWrap(true);
-    root->addWidget(summary_label_);
+    auto* root_layout = new QVBoxLayout(this);
+    root_layout->setSpacing(8);
 
-    auto* splitter = new QSplitter(Qt::Vertical, this);
+    auto* path_label = new QLabel(
+        QString("<b>Target file:</b> %1  <span style='color:#9aa4b2;'>(applied globally before per-map overrides)</span>")
+            .arg(PathToQString(save_path_).toHtmlEscaped()),
+        this);
+    path_label->setWordWrap(true);
+    root_layout->addWidget(path_label);
 
-    // --- Верх: таблица правил ---
-    auto* top_panel = new QWidget(splitter);
-    auto* top_layout = new QVBoxLayout(top_panel);
-    top_layout->setContentsMargins(0, 0, 0, 0);
-    top_layout->setSpacing(6);
+    auto* splitter = new QSplitter(Qt::Horizontal, this);
 
-    rules_table_ = new QTableWidget(0, 7, top_panel);
-    rules_table_->setHorizontalHeaderLabels({
-        "On", "From Class", "Action", "To Class", "NPC Behavior", "Scope / Props", "Map Hits"
-    });
+    // --- Левая часть: таблица правил и кнопки списка ---
+    auto* left_panel = new QWidget(splitter);
+    auto* left_layout = new QVBoxLayout(left_panel);
+    left_layout->setContentsMargins(0, 0, 0, 0);
+    left_layout->setSpacing(6);
+
+    summary_label_ = new QLabel(left_panel);
+    left_layout->addWidget(summary_label_);
+
+    rules_table_ = new QTableWidget(0, 7, left_panel);
+    rules_table_->setHorizontalHeaderLabels({ "On", "From Class", "Action", "To Class", "NPC", "Scope / Extra", "Map" });
     rules_table_->verticalHeader()->setVisible(false);
     rules_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     rules_table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -253,273 +209,302 @@ void GlobalRemapDialog::BuildUi() {
     rules_table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     rules_table_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
     rules_table_->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
-    top_layout->addWidget(rules_table_, 1);
+    left_layout->addWidget(rules_table_, 1);
 
-    auto* table_btn_row = new QHBoxLayout();
-    add_btn_ = new QPushButton("+ Add Rule", top_panel);
-    dup_btn_ = new QPushButton("Duplicate", top_panel);
-    up_btn_ = new QPushButton("Move Up", top_panel);
-    down_btn_ = new QPushButton("Move Down", top_panel);
-    remove_btn_ = new QPushButton("Remove", top_panel);
+    auto* list_btn_row = new QHBoxLayout();
+    add_btn_ = new QPushButton("+ Add Rule", left_panel);
+    dup_btn_ = new QPushButton("Duplicate", left_panel);
+    remove_btn_ = new QPushButton("Remove", left_panel);
+    move_up_btn_ = new QPushButton("Up", left_panel);
+    move_down_btn_ = new QPushButton("Down", left_panel);
 
-    table_btn_row->addWidget(add_btn_);
-    table_btn_row->addWidget(dup_btn_);
-    table_btn_row->addWidget(up_btn_);
-    table_btn_row->addWidget(down_btn_);
-    table_btn_row->addStretch(1);
-    table_btn_row->addWidget(remove_btn_);
-    top_layout->addLayout(table_btn_row);
+    list_btn_row->addWidget(add_btn_);
+    list_btn_row->addWidget(dup_btn_);
+    list_btn_row->addWidget(remove_btn_);
+    list_btn_row->addStretch(1);
+    list_btn_row->addWidget(move_up_btn_);
+    list_btn_row->addWidget(move_down_btn_);
+    left_layout->addLayout(list_btn_row);
 
-    // --- Низ: редактор выбранного правила ---
-    auto* editor_group = new QGroupBox("Selected Rule Editor", splitter);
-    editor_box_ = editor_group;
-    auto* form = new QFormLayout(editor_group);
+    // --- Правая часть: редактор выбранного правила ---
+    auto* right_group = new QGroupBox("Selected Rule", splitter);
+    auto* right_outer = new QVBoxLayout(right_group);
+    editor_panel_ = new QWidget(right_group);
+    auto* form = new QFormLayout(editor_panel_);
+    form->setContentsMargins(0, 0, 0, 0);
     form->setSpacing(6);
 
-    auto* from_row = new QHBoxLayout();
-    enabled_check_ = new QCheckBox("Enabled", editor_group);
-    from_combo_ = new QComboBox(editor_group);
+    enabled_check_ = new QCheckBox("Rule enabled", editor_panel_);
+    form->addRow("", enabled_check_);
+
+    from_combo_ = new QComboBox(editor_panel_);
     from_combo_->setEditable(true);
     from_combo_->setInsertPolicy(QComboBox::NoInsert);
-    from_hits_label_ = new QLabel("", editor_group);
-    from_hits_label_->setMinimumWidth(120);
-    from_row->addWidget(enabled_check_);
-    from_row->addWidget(from_combo_, 1);
-    from_row->addWidget(from_hits_label_);
-    form->addRow("From Class:", from_row);
+    // Сначала классы, реально присутствующие на текущей карте (удобнее искать)
+    std::vector<std::string> map_classes;
+    map_classes.reserve(map_class_counts_.size());
+    for (const auto& [cls, _] : map_class_counts_) {
+        map_classes.push_back(cls);
+    }
+    std::sort(map_classes.begin(), map_classes.end());
+    for (const auto& cls : map_classes) {
+        from_combo_->addItem(QString::fromStdString(cls));
+    }
+    for (const auto& cls : sorted_all_classes_) {
+        if (!map_class_counts_.contains(cls)) {
+            from_combo_->addItem(QString::fromStdString(cls));
+        }
+    }
+    form->addRow("From:", from_combo_);
 
-    auto* target_row = new QHBoxLayout();
-    action_combo_ = new QComboBox(editor_group);
+    action_combo_ = new QComboBox(editor_panel_);
     action_combo_->addItem("Replace / Modify", static_cast<int>(patches::RemapAction::Replace));
     action_combo_->addItem("Delete All",       static_cast<int>(patches::RemapAction::Delete));
-    action_combo_->setFixedWidth(150);
+    form->addRow("Action:", action_combo_);
 
-    to_combo_ = new QComboBox(editor_group);
+    to_combo_ = new QComboBox(editor_panel_);
     to_combo_->setEditable(true);
     to_combo_->setInsertPolicy(QComboBox::NoInsert);
-    if (auto* le = to_combo_->lineEdit()) {
-        le->setPlaceholderText("<leave empty to keep original classname>");
+    to_combo_->addItem(""); // Пусто -> оставить исходный classname (менять только NPC/свойства)
+    for (const auto& cls : sorted_all_classes_) {
+        to_combo_->addItem(QString::fromStdString(cls));
     }
-    target_row->addWidget(action_combo_);
-    target_row->addWidget(to_combo_, 1);
-    form->addRow("Action / To:", target_row);
+    if (auto* le = to_combo_->lineEdit()) {
+        le->setPlaceholderText("<keep original class>");
+    }
+    form->addRow("To:", to_combo_);
 
-    auto* npc_row = new QHBoxLayout();
-    disposition_combo_ = new QComboBox(editor_group);
-    disposition_combo_->addItem("Default (vanilla AI)",       static_cast<int>(patches::NpcDisposition::Default));
-    disposition_combo_->addItem("Hostile (enemy)",            static_cast<int>(patches::NpcDisposition::Hostile));
-    disposition_combo_->addItem("Passive (non-aggressive)",   static_cast<int>(patches::NpcDisposition::Passive));
-    disposition_combo_->addItem("Neutral (retaliates)",       static_cast<int>(patches::NpcDisposition::Neutral));
-    disposition_combo_->addItem("Friendly (attacks enemies)", static_cast<int>(patches::NpcDisposition::Friendly));
+    disposition_combo_ = new QComboBox(editor_panel_);
+    disposition_combo_->addItem("Default (vanilla)", static_cast<int>(patches::NpcDisposition::Default));
+    disposition_combo_->addItem("Hostile (enemy)",   static_cast<int>(patches::NpcDisposition::Hostile));
+    disposition_combo_->addItem("Passive (NPC)",     static_cast<int>(patches::NpcDisposition::Passive));
+    disposition_combo_->addItem("Neutral",           static_cast<int>(patches::NpcDisposition::Neutral));
+    disposition_combo_->addItem("Friendly (ally)",   static_cast<int>(patches::NpcDisposition::Friendly));
+    form->addRow("NPC:", disposition_combo_);
 
-    immortal_check_ = new QCheckBox("Immortal (dequake_immortal=1)", editor_group);
-    npc_row->addWidget(disposition_combo_, 1);
-    npc_row->addWidget(immortal_check_);
-    form->addRow("NPC Behavior:", npc_row);
+    immortal_check_ = new QCheckBox("Immortal (dequake_immortal=1)", editor_panel_);
+    form->addRow("", immortal_check_);
 
-    auto* maps_row = new QHBoxLayout();
-    only_maps_edit_ = new QLineEdit(editor_group);
-    only_maps_edit_->setPlaceholderText("Only maps (e.g. base1, base2; empty = all)");
-    exclude_maps_edit_ = new QLineEdit(editor_group);
-    exclude_maps_edit_->setPlaceholderText("Exclude maps (e.g. boss2)");
-    maps_row->addWidget(only_maps_edit_, 1);
-    maps_row->addWidget(exclude_maps_edit_, 1);
-    form->addRow("Map Scope:", maps_row);
+    only_maps_edit_ = new QLineEdit(editor_panel_);
+    only_maps_edit_->setPlaceholderText("All maps (or comma-separated: base1, base2)");
+    form->addRow("Only maps:", only_maps_edit_);
 
-    extra_props_edit_ = new QPlainTextEdit(editor_group);
+    exclude_maps_edit_ = new QLineEdit(editor_panel_);
+    exclude_maps_edit_->setPlaceholderText("None (e.g. boss1, boss2)");
+    form->addRow("Exclude:", exclude_maps_edit_);
+
+    extra_props_edit_ = new QPlainTextEdit(editor_panel_);
     extra_props_edit_->setPlaceholderText(
-        "Optional property overrides, one per line:\n"
-        "  skin=2          (set property)\n"
-        "  -deathtarget    (remove property)");
-    extra_props_edit_->setMaximumHeight(76);
-    form->addRow("Extra Props:", extra_props_edit_);
+        "Extra props per line:\n"
+        "player_skin=female/lotus\n"
+        "model2=players/female/w_shotgun.md2\n"
+        "-target");
+    extra_props_edit_->setMaximumHeight(96);
+    form->addRow("Extra props:", extra_props_edit_);
 
-    note_edit_ = new QLineEdit(editor_group);
-    note_edit_->setPlaceholderText("Optional comment (e.g. Guard NPCs on Outer Base)");
+    note_edit_ = new QLineEdit(editor_panel_);
+    note_edit_->setPlaceholderText("Optional comment...");
     form->addRow("Note:", note_edit_);
 
-    splitter->addWidget(top_panel);
-    splitter->addWidget(editor_group);
+    right_outer->addWidget(editor_panel_);
+    right_outer->addStretch(1);
+
+    splitter->addWidget(left_panel);
+    splitter->addWidget(right_group);
     splitter->setStretchFactor(0, 3);
     splitter->setStretchFactor(1, 2);
-    root->addWidget(splitter, 1);
+    root_layout->addWidget(splitter, 1);
 
-    // --- Нижние кнопки диалога ---
-    auto* footer = new QHBoxLayout();
-    auto* hint = new QLabel(
-        "Priority: Global Remap (Layer 1) runs first; per-map overrides (Layer 2) always take precedence.",
-        this);
-    hint->setStyleSheet("color: #9aa4b2;");
-    footer->addWidget(hint, 1);
-
-    auto* apply_btn = new QPushButton("Apply Preview", this);
+    // --- Нижняя полоса кнопок ---
+    auto* bottom_row = new QHBoxLayout();
+    auto* preview_btn = new QPushButton("Apply Preview", this);
+    preview_btn->setToolTip("Preview current rules on the open map without saving yet");
     auto* save_btn = new QPushButton("Save && Apply", this);
     save_btn->setDefault(true);
     auto* cancel_btn = new QPushButton("Cancel", this);
 
-    footer->addWidget(apply_btn);
-    footer->addWidget(save_btn);
-    footer->addWidget(cancel_btn);
-    root->addLayout(footer);
+    bottom_row->addWidget(preview_btn);
+    bottom_row->addStretch(1);
+    bottom_row->addWidget(save_btn);
+    bottom_row->addWidget(cancel_btn);
+    root_layout->addLayout(bottom_row);
 
     // --- Сигналы ---
     connect(rules_table_, &QTableWidget::currentCellChanged, this,
             [this](int row, int /*col*/, int /*prevRow*/, int /*prevCol*/) {
-                LoadRuleIntoEditor(row);
+                if (updating_ui_) {
+                    return;
+                }
+                selected_row_ = row;
+                PopulateEditorForRow(row);
             });
 
-    connect(rules_table_, &QTableWidget::cellChanged, this, [this](int row, int col) {
-        if (syncing_editor_ || col != 0 || row < 0 ||
-            static_cast<std::size_t>(row) >= rules_.Rules().size()) {
+    connect(rules_table_, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        if (updating_ui_ || col != 0 || row < 0 || static_cast<std::size_t>(row) >= rules_.Rules().size()) {
             return;
         }
-        const auto* item = rules_table_->item(row, 0);
-        if (!item) {
-            return;
-        }
-        rules_.Rules()[static_cast<std::size_t>(row)].enabled = (item->checkState() == Qt::Checked);
-        if (row == current_row_) {
-            QSignalBlocker b(enabled_check_);
-            enabled_check_->setChecked(rules_.Rules()[static_cast<std::size_t>(row)].enabled);
-        }
+        auto& r = rules_.Rules()[static_cast<std::size_t>(row)];
+        r.enabled = !r.enabled;
         UpdateRowDisplay(row);
+        if (row == selected_row_) {
+            QSignalBlocker b(enabled_check_);
+            enabled_check_->setChecked(r.enabled);
+        }
         UpdateSummaryLabel();
     });
+
+    auto on_editor_changed = [this]() {
+        if (!updating_ui_ && selected_row_ >= 0) {
+            CommitEditorToRow(selected_row_);
+        }
+    };
+
+    connect(enabled_check_, &QCheckBox::toggled, this, [on_editor_changed](bool) { on_editor_changed(); });
+    connect(from_combo_, &QComboBox::currentTextChanged, this, [on_editor_changed](const QString&) { on_editor_changed(); });
+    connect(action_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, on_editor_changed](int) {
+                on_editor_changed();
+                UpdateEditorEnabledState();
+            });
+    connect(to_combo_, &QComboBox::currentTextChanged, this, [on_editor_changed](const QString&) { on_editor_changed(); });
+    connect(disposition_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [on_editor_changed](int) { on_editor_changed(); });
+    connect(immortal_check_, &QCheckBox::toggled, this, [on_editor_changed](bool) { on_editor_changed(); });
+    connect(only_maps_edit_, &QLineEdit::textChanged, this, [on_editor_changed](const QString&) { on_editor_changed(); });
+    connect(exclude_maps_edit_, &QLineEdit::textChanged, this, [on_editor_changed](const QString&) { on_editor_changed(); });
+    connect(extra_props_edit_, &QPlainTextEdit::textChanged, this, on_editor_changed);
+    connect(note_edit_, &QLineEdit::textChanged, this, [on_editor_changed](const QString&) { on_editor_changed(); });
 
     connect(add_btn_, &QPushButton::clicked, this, &GlobalRemapDialog::OnAddRule);
     connect(dup_btn_, &QPushButton::clicked, this, &GlobalRemapDialog::OnDuplicateRule);
     connect(remove_btn_, &QPushButton::clicked, this, &GlobalRemapDialog::OnRemoveRule);
-    connect(up_btn_, &QPushButton::clicked, this, [this]() { OnMoveRule(-1); });
-    connect(down_btn_, &QPushButton::clicked, this, [this]() { OnMoveRule(1); });
+    connect(move_up_btn_, &QPushButton::clicked, this, [this]() { OnMoveRule(-1); });
+    connect(move_down_btn_, &QPushButton::clicked, this, [this]() { OnMoveRule(+1); });
 
-    auto bind_commit = [this]() { CommitEditorToCurrentRule(); };
-    connect(enabled_check_, &QCheckBox::toggled, this, [bind_commit](bool) { bind_commit(); });
-    connect(from_combo_, &QComboBox::currentTextChanged, this, [bind_commit](const QString&) { bind_commit(); });
-    connect(action_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [bind_commit](int) { bind_commit(); });
-    connect(to_combo_, &QComboBox::currentTextChanged, this, [bind_commit](const QString&) { bind_commit(); });
-    connect(disposition_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [bind_commit](int) { bind_commit(); });
-    connect(immortal_check_, &QCheckBox::toggled, this, [bind_commit](bool) { bind_commit(); });
-    connect(only_maps_edit_, &QLineEdit::textChanged, this, [bind_commit](const QString&) { bind_commit(); });
-    connect(exclude_maps_edit_, &QLineEdit::textChanged, this, [bind_commit](const QString&) { bind_commit(); });
-    connect(extra_props_edit_, &QPlainTextEdit::textChanged, this, bind_commit);
-    connect(note_edit_, &QLineEdit::textChanged, this, [bind_commit](const QString&) { bind_commit(); });
-
-    connect(apply_btn, &QPushButton::clicked, this, [this]() {
-        CommitEditorToCurrentRule();
+    connect(preview_btn, &QPushButton::clicked, this, [this]() {
+        if (selected_row_ >= 0) {
+            CommitEditorToRow(selected_row_);
+        }
         emit applyPreviewRequested(rules_);
     });
     connect(save_btn, &QPushButton::clicked, this, [this]() {
-        CommitEditorToCurrentRule();
+        if (selected_row_ >= 0) {
+            CommitEditorToRow(selected_row_);
+        }
         accept();
     });
     connect(cancel_btn, &QPushButton::clicked, this, &QDialog::reject);
 }
 
-void GlobalRemapDialog::PopulateClassCombos() {
-    QSignalBlocker b1(from_combo_);
-    QSignalBlocker b2(to_combo_);
-    from_combo_->clear();
-    to_combo_->clear();
-
-    std::unordered_set<std::string> seen;
-    to_combo_->addItem(""); // Пусто = оставить исходный classname (менять только NPC-режим/свойства)
-
-    // Сначала классы, реально присутствующие на текущей карте
-    for (const auto& cls : current_map_classes_) {
-        if (seen.insert(cls).second) {
-            const QString q = QString::fromStdString(cls);
-            from_combo_->addItem(q);
-            to_combo_->addItem(q);
-        }
-    }
-
-    // Затем все стандартные классы Quake II
-    for (const char* std_cls : StandardQ2Classnames()) {
-        if (seen.insert(std_cls).second) {
-            const QString q = QString::fromLatin1(std_cls);
-            from_combo_->addItem(q);
-            to_combo_->addItem(q);
-        }
-    }
-}
-
 void GlobalRemapDialog::RebuildTable(int select_row) {
-    syncing_editor_ = true;
-    const auto& list = rules_.Rules();
-    rules_table_->setRowCount(static_cast<int>(list.size()));
+    updating_ui_ = true;
+    rules_table_->setRowCount(static_cast<int>(rules_.Rules().size()));
 
-    for (int row = 0; row < static_cast<int>(list.size()); ++row) {
-        for (int col = 0; col < 7; ++col) {
-            if (!rules_table_->item(row, col)) {
-                rules_table_->setItem(row, col, new QTableWidgetItem());
-            }
-        }
-        auto* chk = rules_table_->item(row, 0);
-        chk->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
-        UpdateRowDisplay(row);
+    for (std::size_t i = 0; i < rules_.Rules().size(); ++i) {
+        UpdateRowDisplay(static_cast<int>(i));
     }
-    syncing_editor_ = false;
 
-    if (!list.empty()) {
-        const int clamped = std::clamp(select_row < 0 ? 0 : select_row, 0, static_cast<int>(list.size()) - 1);
-        rules_table_->selectRow(clamped);
-        LoadRuleIntoEditor(clamped);
+    if (rules_.Rules().empty()) {
+        selected_row_ = -1;
+        rules_table_->clearSelection();
     } else {
-        current_row_ = -1;
-        LoadRuleIntoEditor(-1);
+        selected_row_ = std::clamp(select_row, 0, static_cast<int>(rules_.Rules().size()) - 1);
+        rules_table_->selectRow(selected_row_);
+        rules_table_->setCurrentCell(selected_row_, 1);
     }
 
+    updating_ui_ = false;
+    PopulateEditorForRow(selected_row_);
     UpdateSummaryLabel();
 }
 
-void GlobalRemapDialog::LoadRuleIntoEditor(int row) {
-    current_row_ = row;
-    const auto& list = rules_.Rules();
-    if (row < 0 || static_cast<std::size_t>(row) >= list.size()) {
-        UpdateEditorEnabledState();
+void GlobalRemapDialog::UpdateRowDisplay(int row) {
+    if (row < 0 || static_cast<std::size_t>(row) >= rules_.Rules().size()) {
         return;
     }
 
-    syncing_editor_ = true;
-    const auto& r = list[static_cast<std::size_t>(row)];
+    const auto& r = rules_.Rules()[static_cast<std::size_t>(row)];
+    const int matches = CountMatchesOnCurrentMap(r);
 
-    enabled_check_->setChecked(r.enabled);
-    from_combo_->setCurrentText(QString::fromStdString(r.from_classname));
+    auto set_cell = [&](int col, const QString& text, Qt::Alignment align = Qt::AlignLeft | Qt::AlignVCenter) {
+        auto* item = rules_table_->item(row, col);
+        if (!item) {
+            item = new QTableWidgetItem();
+            rules_table_->setItem(row, col, item);
+        }
+        item->setText(text);
+        item->setTextAlignment(align);
 
-    const int act_idx = action_combo_->findData(static_cast<int>(r.action));
-    action_combo_->setCurrentIndex(act_idx >= 0 ? act_idx : 0);
+        if (!r.enabled) {
+            item->setForeground(QBrush(QColor(130, 136, 145)));
+        } else if (r.action == patches::RemapAction::Delete) {
+            item->setForeground(QBrush(QColor(235, 105, 105)));
+        } else if (col == 6 && matches > 0) {
+            item->setForeground(QBrush(QColor(95, 205, 245)));
+        } else {
+            item->setForeground(QBrush());
+        }
+    };
 
-    to_combo_->setCurrentText(QString::fromStdString(r.to_classname));
+    set_cell(0, r.enabled ? "[x]" : "[ ]", Qt::AlignCenter);
+    set_cell(1, QString::fromStdString(r.from_classname));
+    set_cell(2, r.action == patches::RemapAction::Delete ? "Delete" : "Replace", Qt::AlignCenter);
+    set_cell(3, r.action == patches::RemapAction::Delete
+                    ? "—"
+                    : (r.to_classname.empty() ? "<keep>" : QString::fromStdString(r.to_classname)));
+    set_cell(4, r.action == patches::RemapAction::Delete
+                    ? "—"
+                    : ToQString(patches::NpcDispositionName(r.disposition)),
+             Qt::AlignCenter);
+    set_cell(5, FormatScopeSummary(r));
+    set_cell(6, current_map_stem_.empty() ? "—" : QString::number(matches), Qt::AlignCenter);
+}
 
-    const int disp_idx = disposition_combo_->findData(static_cast<int>(r.disposition));
-    disposition_combo_->setCurrentIndex(disp_idx >= 0 ? disp_idx : 0);
+void GlobalRemapDialog::PopulateEditorForRow(int row) {
+    updating_ui_ = true;
 
-    immortal_check_->setChecked(IsImmortalRule(r));
-    only_maps_edit_->setText(FormatCsvList(r.only_maps));
-    exclude_maps_edit_->setText(FormatCsvList(r.exclude_maps));
-    extra_props_edit_->setPlainText(FormatExtraPropsForEdit(r));
-    note_edit_->setText(QString::fromStdString(r.note));
+    const bool valid = (row >= 0 && static_cast<std::size_t>(row) < rules_.Rules().size());
+    if (!valid) {
+        enabled_check_->setChecked(false);
+        from_combo_->setEditText("");
+        action_combo_->setCurrentIndex(0);
+        to_combo_->setEditText("");
+        disposition_combo_->setCurrentIndex(0);
+        immortal_check_->setChecked(false);
+        only_maps_edit_->clear();
+        exclude_maps_edit_->clear();
+        extra_props_edit_->clear();
+        note_edit_->clear();
+    } else {
+        const auto& r = rules_.Rules()[static_cast<std::size_t>(row)];
+        enabled_check_->setChecked(r.enabled);
+        from_combo_->setEditText(QString::fromStdString(r.from_classname));
 
-    const int hits = CountMatchesOnCurrentMap(r);
-    from_hits_label_->setText(
-        current_map_stem_.empty()
-            ? QString{}
-            : QString("On %1: %2").arg(QString::fromStdString(current_map_stem_)).arg(hits));
+        const int act_idx = action_combo_->findData(static_cast<int>(r.action));
+        action_combo_->setCurrentIndex(act_idx >= 0 ? act_idx : 0);
 
-    syncing_editor_ = false;
+        to_combo_->setEditText(QString::fromStdString(r.to_classname));
+
+        const int disp_idx = disposition_combo_->findData(static_cast<int>(r.disposition));
+        disposition_combo_->setCurrentIndex(disp_idx >= 0 ? disp_idx : 0);
+
+        immortal_check_->setChecked(IsImmortalRule(r));
+        only_maps_edit_->setText(FormatStringList(r.only_maps));
+        exclude_maps_edit_->setText(FormatStringList(r.exclude_maps));
+        extra_props_edit_->setPlainText(FormatExtraPropsForEdit(r));
+        note_edit_->setText(QString::fromStdString(r.note));
+    }
+
+    updating_ui_ = false;
     UpdateEditorEnabledState();
 }
 
-void GlobalRemapDialog::CommitEditorToCurrentRule() {
-    if (syncing_editor_) {
-        return;
-    }
-    auto& list = rules_.Rules();
-    if (current_row_ < 0 || static_cast<std::size_t>(current_row_) >= list.size()) {
+void GlobalRemapDialog::CommitEditorToRow(int row) {
+    if (row < 0 || static_cast<std::size_t>(row) >= rules_.Rules().size()) {
         return;
     }
 
-    auto& r = list[static_cast<std::size_t>(current_row_)];
+    auto& r = rules_.Rules()[static_cast<std::size_t>(row)];
     r.enabled = enabled_check_->isChecked();
     r.from_classname = ToLowerTrimmed(from_combo_->currentText().toStdString());
     r.action = static_cast<patches::RemapAction>(action_combo_->currentData().toInt());
@@ -534,123 +519,22 @@ void GlobalRemapDialog::CommitEditorToCurrentRule() {
         r.remove_properties);
     r.note = note_edit_->text().trimmed().toStdString();
 
-    const int hits = CountMatchesOnCurrentMap(r);
-    from_hits_label_->setText(
-        current_map_stem_.empty()
-            ? QString{}
-            : QString("On %1: %2").arg(QString::fromStdString(current_map_stem_)).arg(hits));
-
-    syncing_editor_ = true;
-    UpdateRowDisplay(current_row_);
-    syncing_editor_ = false;
-
-    UpdateEditorEnabledState();
+    UpdateRowDisplay(row);
     UpdateSummaryLabel();
 }
 
-void GlobalRemapDialog::UpdateRowDisplay(int row) {
-    const auto& list = rules_.Rules();
-    if (row < 0 || static_cast<std::size_t>(row) >= list.size()) {
-        return;
-    }
-    const auto& r = list[static_cast<std::size_t>(row)];
-
-    rules_table_->item(row, 0)->setCheckState(r.enabled ? Qt::Checked : Qt::Unchecked);
-    rules_table_->item(row, 1)->setText(
-        r.from_classname.empty() ? "<empty>" : QString::fromStdString(r.from_classname));
-
-    const bool is_del = (r.action == patches::RemapAction::Delete);
-    rules_table_->item(row, 2)->setText(is_del ? "DELETE" : "REPLACE");
-    rules_table_->item(row, 3)->setText(
-        is_del ? "-"
-               : (r.to_classname.empty() ? "<keep class>" : QString::fromStdString(r.to_classname)));
-
-    QString disp_txt;
-    if (is_del) {
-        disp_txt = "-";
-    } else {
-        const auto dname = patches::NpcDispositionName(r.disposition);
-        disp_txt = QString::fromUtf8(dname.data(), static_cast<qsizetype>(dname.size()));
-        if (IsImmortalRule(r)) {
-            disp_txt += " [IMM]";
-        }
-    }
-    rules_table_->item(row, 4)->setText(disp_txt);
-
-    QStringList scope_parts;
-    if (!r.only_maps.empty()) {
-        scope_parts.push_back("only:" + FormatCsvList(r.only_maps));
-    }
-    if (!r.exclude_maps.empty()) {
-        scope_parts.push_back("excl:" + FormatCsvList(r.exclude_maps));
-    }
-    std::size_t extra_cnt = r.set_properties.size() + r.remove_properties.size();
-    if (r.set_properties.contains("dequake_immortal") && extra_cnt > 0) {
-        --extra_cnt;
-    }
-    if (extra_cnt > 0) {
-        scope_parts.push_back(QString("%1 prop(s)").arg(extra_cnt));
-    }
-    if (!r.note.empty()) {
-        scope_parts.push_back(QString::fromStdString(r.note));
-    }
-    rules_table_->item(row, 5)->setText(scope_parts.isEmpty() ? "all maps" : scope_parts.join(" | "));
-
-    const int hits = CountMatchesOnCurrentMap(r);
-    rules_table_->item(row, 6)->setText(current_map_stem_.empty() ? "-" : QString::number(hits));
-
-    const QColor fg = !r.enabled
-        ? QColor(125, 130, 140)
-        : (is_del ? QColor(245, 115, 115) : QColor(230, 235, 242));
-    for (int col = 1; col < 7; ++col) {
-        rules_table_->item(row, col)->setForeground(QBrush(fg));
-    }
-}
-
-void GlobalRemapDialog::UpdateSummaryLabel() {
-    std::size_t enabled_cnt = 0;
-    int total_hits = 0;
-    std::unordered_set<std::string> matched_classes;
-
-    for (const auto& r : rules_.Rules()) {
-        if (!r.enabled || r.from_classname.empty()) {
-            continue;
-        }
-        ++enabled_cnt;
-        if (!current_map_stem_.empty() && r.MatchesMap(current_map_stem_) &&
-            matched_classes.insert(r.from_classname).second) {
-            if (const auto it = current_map_class_counts_.find(r.from_classname);
-                it != current_map_class_counts_.end()) {
-                total_hits += it->second;
-            }
-        }
-    }
-
-    if (current_map_stem_.empty()) {
-        summary_label_->setText(
-            QString("Rules: %1 (%2 active)").arg(rules_.Rules().size()).arg(enabled_cnt));
-    } else {
-        summary_label_->setText(
-            QString("Rules: %1 (%2 active) | Entities affected on '%3': <b>%4</b>")
-                .arg(rules_.Rules().size())
-                .arg(enabled_cnt)
-                .arg(QString::fromStdString(current_map_stem_))
-                .arg(total_hits));
-    }
-}
-
 void GlobalRemapDialog::UpdateEditorEnabledState() {
-    const auto& list = rules_.Rules();
-    const bool has_row = (current_row_ >= 0 && static_cast<std::size_t>(current_row_) < list.size());
+    const bool valid = (selected_row_ >= 0 &&
+                        static_cast<std::size_t>(selected_row_) < rules_.Rules().size());
+    editor_panel_->setEnabled(valid);
+    dup_btn_->setEnabled(valid);
+    remove_btn_->setEnabled(valid);
+    move_up_btn_->setEnabled(valid && selected_row_ > 0);
+    move_down_btn_->setEnabled(valid && selected_row_ + 1 < static_cast<int>(rules_.Rules().size()));
 
-    editor_box_->setEnabled(has_row);
-    dup_btn_->setEnabled(has_row);
-    remove_btn_->setEnabled(has_row);
-    up_btn_->setEnabled(has_row && current_row_ > 0);
-    down_btn_->setEnabled(has_row && static_cast<std::size_t>(current_row_ + 1) < list.size());
-
-    if (has_row) {
-        const bool is_replace = (list[static_cast<std::size_t>(current_row_)].action == patches::RemapAction::Replace);
+    if (valid) {
+        const bool is_replace =
+            static_cast<patches::RemapAction>(action_combo_->currentData().toInt()) == patches::RemapAction::Replace;
         to_combo_->setEnabled(is_replace);
         disposition_combo_->setEnabled(is_replace);
         immortal_check_->setEnabled(is_replace);
@@ -658,75 +542,94 @@ void GlobalRemapDialog::UpdateEditorEnabledState() {
     }
 }
 
+void GlobalRemapDialog::UpdateSummaryLabel() {
+    std::size_t active_rules = 0;
+    int affected_on_map = 0;
+    for (const auto& r : rules_.Rules()) {
+        if (r.enabled && !r.from_classname.empty()) {
+            ++active_rules;
+            affected_on_map += CountMatchesOnCurrentMap(r);
+        }
+    }
+
+    if (current_map_stem_.empty()) {
+        summary_label_->setText(
+            QString("Rules: %1 (%2 active)").arg(rules_.Rules().size()).arg(active_rules));
+    } else {
+        summary_label_->setText(
+            QString("Rules: %1 (%2 active) | Current map '%3': ~%4 entities matched")
+                .arg(rules_.Rules().size())
+                .arg(active_rules)
+                .arg(QString::fromStdString(current_map_stem_))
+                .arg(affected_on_map));
+    }
+}
+
 int GlobalRemapDialog::CountMatchesOnCurrentMap(const patches::RemapRule& rule) const noexcept {
-    if (current_map_stem_.empty() || rule.from_classname.empty() || !rule.MatchesMap(current_map_stem_)) {
+    if (!rule.enabled || rule.from_classname.empty() || current_map_stem_.empty()) {
         return 0;
     }
-    if (const auto it = current_map_class_counts_.find(rule.from_classname);
-        it != current_map_class_counts_.end()) {
+    if (!rule.MatchesMap(current_map_stem_)) {
+        return 0;
+    }
+    if (const auto it = map_class_counts_.find(rule.from_classname); it != map_class_counts_.end()) {
         return it->second;
     }
     return 0;
 }
 
 void GlobalRemapDialog::OnAddRule() {
-    CommitEditorToCurrentRule();
-
     patches::RemapRule r;
     r.enabled = true;
     r.action = patches::RemapAction::Replace;
-    // Подбираем первый класс монстра с текущей карты, которого ещё нет в списке правил
-    std::unordered_set<std::string> already;
-    for (const auto& existing : rules_.Rules()) {
-        already.insert(existing.from_classname);
-    }
-    for (const auto& cls : current_map_classes_) {
-        if (cls.starts_with("monster_") && !already.contains(cls)) {
+
+    // Подставляем первый незадействованный класс монстра на текущей карте
+    for (const auto& [cls, _] : map_class_counts_) {
+        if (cls.starts_with("monster_") && !rules_.FindRule(cls, current_map_stem_)) {
             r.from_classname = cls;
             break;
         }
     }
-    if (r.from_classname.empty()) {
-        r.from_classname = "monster_soldier_light";
+    if (r.from_classname.empty() && !sorted_all_classes_.empty()) {
+        r.from_classname = sorted_all_classes_.front();
     }
 
     rules_.Rules().push_back(std::move(r));
     RebuildTable(static_cast<int>(rules_.Rules().size()) - 1);
+    from_combo_->setFocus();
 }
 
 void GlobalRemapDialog::OnDuplicateRule() {
-    CommitEditorToCurrentRule();
-    auto& list = rules_.Rules();
-    if (current_row_ < 0 || static_cast<std::size_t>(current_row_) >= list.size()) {
+    if (selected_row_ < 0 || static_cast<std::size_t>(selected_row_) >= rules_.Rules().size()) {
         return;
     }
-    const auto copy = list[static_cast<std::size_t>(current_row_)];
-    const int insert_at = current_row_ + 1;
-    list.insert(list.begin() + insert_at, copy);
-    RebuildTable(insert_at);
+    CommitEditorToRow(selected_row_);
+    const auto copy = rules_.Rules()[static_cast<std::size_t>(selected_row_)];
+    const int insert_pos = selected_row_ + 1;
+    rules_.Rules().insert(rules_.Rules().begin() + insert_pos, copy);
+    RebuildTable(insert_pos);
 }
 
 void GlobalRemapDialog::OnRemoveRule() {
-    auto& list = rules_.Rules();
-    if (current_row_ < 0 || static_cast<std::size_t>(current_row_) >= list.size()) {
+    if (selected_row_ < 0 || static_cast<std::size_t>(selected_row_) >= rules_.Rules().size()) {
         return;
     }
-    const int next_sel = std::min(current_row_, static_cast<int>(list.size()) - 2);
-    list.erase(list.begin() + current_row_);
-    RebuildTable(next_sel);
+    rules_.Rules().erase(rules_.Rules().begin() + selected_row_);
+    RebuildTable(std::min(selected_row_, static_cast<int>(rules_.Rules().size()) - 1));
 }
 
 void GlobalRemapDialog::OnMoveRule(int delta) {
-    CommitEditorToCurrentRule();
-    auto& list = rules_.Rules();
-    if (current_row_ < 0 || static_cast<std::size_t>(current_row_) >= list.size()) {
+    if (selected_row_ < 0) {
         return;
     }
-    const int target = current_row_ + delta;
-    if (target < 0 || static_cast<std::size_t>(target) >= list.size()) {
+    const int target = selected_row_ + delta;
+    if (target < 0 || static_cast<std::size_t>(target) >= rules_.Rules().size()) {
         return;
     }
-    std::swap(list[static_cast<std::size_t>(current_row_)], list[static_cast<std::size_t>(target)]);
+    CommitEditorToRow(selected_row_);
+    std::swap(
+        rules_.Rules()[static_cast<std::size_t>(selected_row_)],
+        rules_.Rules()[static_cast<std::size_t>(target)]);
     RebuildTable(target);
 }
 

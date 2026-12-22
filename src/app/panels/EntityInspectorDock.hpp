@@ -3,6 +3,7 @@
 #include "bsp/BspTypes.hpp"
 #include "bsp/EntityLogicGraph.hpp"
 #include "config/EntityDefRegistry.hpp"
+#include "models/PlayerModelCatalog.hpp"
 #include "patches/MapOverridePatch.hpp"
 
 #include <string>
@@ -27,6 +28,8 @@ class EntityInspectorDock final : public QDockWidget {
 
 public:
     explicit EntityInspectorDock(QWidget* parent = nullptr);
+
+    void SetPlayerModelCatalog(const models::PlayerModelCatalog& catalog);
 
     void SetSceneState(const patches::AppliedEntitySet& applied,
                        const bsp::EntityLogicGraph& graph,
@@ -64,6 +67,7 @@ private:
     void PopulateSelectedPanels(const bsp::Entity* entity);
     void PopulatePropertiesTable(const bsp::Entity* entity);
     void PopulateNpcControls(const bsp::Entity* entity);
+    void PopulateActorAppearanceControls(const bsp::Entity* entity);
     void PopulateLinksList(const bsp::Entity* entity);
     void PopulateLinkHelper(const bsp::Entity* entity);
     void PopulatePatchSummaryList();
@@ -84,6 +88,7 @@ private:
     std::unordered_map<int, config::EntityBox> boxes_by_entity_;
     bsp::EntityLogicGraph graph_;
     config::EntityDefRegistry registry_;
+    models::PlayerModelCatalog player_catalog_;
     bool read_only_ = false;
     int selected_entity_index_ = -1;
 
@@ -103,11 +108,14 @@ private:
     int links_tab_index_ = -1;
     int patch_tab_index_ = -1;
 
-    // Вкладка 1: Properties + выбор класса + поштучное поведение NPC
+    // Вкладка 1: Properties + выбор класса + NPC + внешний вид актёра (Skin / Wep)
     QTableWidget* properties_table_ = nullptr;
     QComboBox* class_combo_ = nullptr;
     QComboBox* npc_disposition_combo_ = nullptr;
     QCheckBox* npc_immortal_check_ = nullptr;
+    QWidget* actor_appearance_widget_ = nullptr;
+    QComboBox* actor_skin_combo_ = nullptr;
+    QComboBox* actor_weapon_combo_ = nullptr;
     QComboBox* add_key_combo_ = nullptr;
     QLineEdit* add_value_edit_ = nullptr;
     QPushButton* set_prop_btn_ = nullptr;

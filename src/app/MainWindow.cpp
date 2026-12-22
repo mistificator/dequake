@@ -4,10 +4,10 @@
 #include "bsp/EntityLogicGraph.hpp"
 #include "config/ResourceConfig.hpp"
 #include "panels/GlobalRemapDialog.hpp"
+#include "patches/PatchKeys.h"
 #include "textures/TextureLoader.hpp"
+#include "util/StringUtil.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <string>
 
@@ -64,14 +64,6 @@ std::string FormatQuakeYaw(float yaw_deg) {
 
 QString PathToQString(const std::filesystem::path& p) {
     return QString::fromStdU16String(p.u16string());
-}
-
-bool IsTrueString(std::string_view sv) noexcept {
-    std::string lower(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), lower.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return lower == "1" || lower == "true" || lower == "yes";
 }
 
 } // namespace
@@ -376,8 +368,10 @@ void MainWindow::BuildUi() {
             this, "Open Entity Definitions", {}, "JSON Config (*.json);;All Files (*.*)");
         if (!chosen.isEmpty()) {
             try {
-                entity_defs_ = config::EntityDefRegistry::LoadFromFile(
+                base_entity_defs_ = config::EntityDefRegistry::LoadFromFile(
                     std::filesystem::path(chosen.toStdU16String()));
+                entity_defs_ = base_entity_defs_;
+                entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
                 if (current_map_) {
                     RebuildActiveEntities(true);
                 }
@@ -676,24 +670,36 @@ void MainWindow::OnWorkspaceTabChanged(int new_index) {
 void MainWindow::LoadEntityDefinitions(const std::filesystem::path& config_hint) {
     const auto path = FindEntityDefsPath(config_hint);
     if (path.empty()) {
-        entity_defs_ = config::EntityDefRegistry{};
-        return;
+        base_entity_defs_ = config::EntityDefRegistry{};
+    } else {
+        try {
+            base_entity_defs_ = config::EntityDefRegistry::LoadFromFile(path);
+        } catch (const std::exception& ex) {
+            base_entity_defs_ = config::EntityDefRegistry{};
+            statusBar()->showMessage(
+                QString("Using built-in entity defs (%1)").arg(QString::fromUtf8(ex.what())), 5000);
+        }
     }
 
-    try {
-        entity_defs_ = config::EntityDefRegistry::LoadFromFile(path);
-    } catch (const std::exception& ex) {
-        entity_defs_ = config::EntityDefRegistry{};
-        statusBar()->showMessage(
-            QString("Using built-in entity defs (%1)").arg(QString::fromUtf8(ex.what())), 5000);
+    entity_defs_ = base_entity_defs_;
+    entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
+}
+
+std::size_t MainWindow::RefreshVfsCatalogs() {
+    player_catalog_ = models::PlayerModelCatalog::BuildFromVfs(vfs_);
+    entity_defs_ = base_entity_defs_;
+    const std::size_t discovered = entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
+    if (entity_inspector_dock_) {
+        entity_inspector_dock_->SetPlayerModelCatalog(player_catalog_);
     }
+    return discovered;
 }
 
 std::filesystem::path MainWindow::DefaultRemapRulesPath() const {
     if (!workspace_output_dir_.empty()) {
-        return workspace_output_dir_ / "remap_rules.json";
+        return workspace_output_dir_ / DEQ_REMAP_RULES_FILENAME;
     }
-    return std::filesystem::current_path() / "overrides" / "remap_rules.json";
+    return std::filesystem::current_path() / "overrides" / DEQ_REMAP_RULES_FILENAME;
 }
 
 void MainWindow::LoadGlobalRemapRules() {
@@ -728,8 +734,9 @@ void MainWindow::OpenGlobalRemapDialog() {
     const std::vector<bsp::Entity> empty_ents;
     const auto& base_ents = current_map_ ? current_map_->entities : empty_ents;
     const std::string stem = current_map_ ? current_patch_.map_name : std::string{};
+    const auto known_classes = entity_defs_.KnownClassnames();
 
-    GlobalRemapDialog dlg(global_remap_rules_, base_ents, stem, save_path, this);
+    GlobalRemapDialog dlg(global_remap_rules_, base_ents, known_classes, stem, save_path, this);
 
     bool preview_applied = false;
     connect(&dlg, &GlobalRemapDialog::applyPreviewRequested, this,
@@ -762,7 +769,6 @@ void MainWindow::OpenGlobalRemapDialog() {
             QMessageBox::warning(this, "Save Remap Rules Failed", QString::fromUtf8(ex.what()));
         }
     } else if (preview_applied) {
-        // Пользователь нажал Cancel после Apply Preview — возвращаем сохранённое состояние
         global_remap_rules_ = saved_backup;
         if (current_map_) {
             RebuildActiveEntities(true);
@@ -793,15 +799,18 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
 
         model_studio_->SetVfs(nullptr);
         vfs_ = std::move(new_vfs);
+        const std::size_t discovered_classes = RefreshVfsCatalogs();
         model_studio_->SetVfs(&vfs_, workspace_output_dir_);
 
         bsp_entries_ = vfs_.FindByExtension(".bsp");
         PopulateMapList(map_filter_edit_->text());
 
         statusBar()->showMessage(
-            QString("Mounted %1 sources, found %2 BSP maps")
+            QString("Mounted %1 sources | %2 BSP maps | %3 player models | +%4 VFS classes")
                 .arg(report.mounted_sources.size())
-                .arg(bsp_entries_.size()),
+                .arg(bsp_entries_.size())
+                .arg(player_catalog_.Models().size())
+                .arg(discovered_classes),
             5000);
 
         for (const auto& entry : bsp_entries_) {
@@ -833,7 +842,7 @@ void MainWindow::PopulateMapList(const QString& filter) {
 
 std::filesystem::path MainWindow::DefaultPatchPathForMap(std::string_view virtual_path) const {
     const std::string stem = patches::MapOverridePatch::ExtractMapStem(virtual_path);
-    const std::string filename = (stem.empty() ? std::string("map") : stem) + ".override.json";
+    const std::string filename = (stem.empty() ? std::string("map") : stem) + DEQ_OVERRIDE_FILE_SUFFIX;
     if (!workspace_output_dir_.empty()) {
         return workspace_output_dir_ / "maps" / filename;
     }
@@ -1192,7 +1201,7 @@ void MainWindow::OnPropertySetRequested(int entity_index, const QString& key, co
 
     const bsp::Entity* base = FindBaseEntity(entity_index);
     bool keep_identical = false;
-    if (base && key.compare("classname", Qt::CaseInsensitive) == 0 && ActiveGlobalRemapRules()) {
+    if (base && key.compare(QLatin1String(DEQ_KEY_CLASSNAME), Qt::CaseInsensitive) == 0 && ActiveGlobalRemapRules()) {
         if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
             keep_identical = (rule->action == patches::RemapAction::Replace && !rule->to_classname.empty());
         }
@@ -1232,13 +1241,12 @@ void MainWindow::OnNpcDispositionChanged(int entity_index, const QString& dispos
 
     if (disp_str.empty() || disp_str == "default") {
         if (global_sets_disposition) {
-            // Явно перекрываем глобальное правило возвратом к ванильному поведению для этой сущности
-            current_patch_.SetProperty(entity_index, base, "dequake_disposition", "default");
+            current_patch_.SetProperty(entity_index, base, DEQ_KEY_DISPOSITION, "default");
         } else {
-            current_patch_.RemoveProperty(entity_index, base, "dequake_disposition");
+            current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_DISPOSITION);
         }
     } else {
-        current_patch_.SetProperty(entity_index, base, "dequake_disposition", disp_str);
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_DISPOSITION, disp_str);
     }
 
     patch_dirty_ = true;
@@ -1256,21 +1264,20 @@ void MainWindow::OnNpcImmortalChanged(int entity_index, bool immortal) {
     if (base && ActiveGlobalRemapRules()) {
         if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
             if (rule->action == patches::RemapAction::Replace) {
-                if (const auto it = rule->set_properties.find("dequake_immortal");
+                if (const auto it = rule->set_properties.find(DEQ_KEY_IMMORTAL);
                     it != rule->set_properties.end()) {
-                    global_sets_immortal = IsTrueString(it->second);
+                    global_sets_immortal = util::IsTrueFlag(it->second);
                 }
             }
         }
     }
 
     if (immortal) {
-        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "1");
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_IMMORTAL, "1");
     } else if (global_sets_immortal) {
-        // Явно отключаем неуязвимость, заданную глобальным правилом, только для этой сущности
-        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "0");
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_IMMORTAL, "0");
     } else {
-        current_patch_.RemoveProperty(entity_index, base, "dequake_immortal");
+        current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_IMMORTAL);
     }
 
     patch_dirty_ = true;
@@ -1290,9 +1297,9 @@ void MainWindow::OnMoveToCameraRequested(int entity_index) {
     const std::string origin_str = FormatQuakeOrigin(pos);
     const std::string yaw_str = FormatQuakeYaw(viewport_->CameraYawDeg());
 
-    current_patch_.SetProperty(entity_index, base, "origin", origin_str);
-    current_patch_.SetProperty(entity_index, base, "angle", yaw_str);
-    current_patch_.RemoveProperty(entity_index, base, "angles");
+    current_patch_.SetProperty(entity_index, base, DEQ_KEY_ORIGIN, origin_str);
+    current_patch_.SetProperty(entity_index, base, DEQ_KEY_ANGLE, yaw_str);
+    current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_ANGLES);
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 
@@ -1326,7 +1333,7 @@ void MainWindow::OnSnapToFloorRequested(int entity_index) {
 
     const bsp::Entity* base = FindBaseEntity(entity_index);
     const std::string origin_str = FormatQuakeOrigin(*snapped);
-    current_patch_.SetProperty(entity_index, base, "origin", origin_str);
+    current_patch_.SetProperty(entity_index, base, DEQ_KEY_ORIGIN, origin_str);
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 
@@ -1354,13 +1361,13 @@ void MainWindow::OnDuplicateEntityRequested(int entity_index) {
     auto props = src->properties;
     bool has_origin = false;
     for (auto& [k, v] : props) {
-        if (k == "origin") {
+        if (k == DEQ_KEY_ORIGIN) {
             v = origin_str;
             has_origin = true;
         }
     }
     if (!has_origin) {
-        props.emplace_back("origin", origin_str);
+        props.emplace_back(DEQ_KEY_ORIGIN, origin_str);
     }
 
     const int new_idx = current_patch_.AddEntity(std::move(props));
@@ -1417,9 +1424,9 @@ void MainWindow::OnAddEntityAtCameraRequested(const QString& classname) {
     const std::string origin_str = FormatQuakeOrigin(pos);
 
     std::vector<std::pair<std::string, std::string>> props = {
-        { "classname", cls },
-        { "origin",    origin_str },
-        { "angle",     FormatQuakeYaw(viewport_->CameraYawDeg()) }
+        { DEQ_KEY_CLASSNAME, cls },
+        { DEQ_KEY_ORIGIN,    origin_str },
+        { DEQ_KEY_ANGLE,     FormatQuakeYaw(viewport_->CameraYawDeg()) }
     };
     const int new_idx = current_patch_.AddEntity(std::move(props));
     patch_dirty_ = true;
@@ -1452,7 +1459,7 @@ void MainWindow::RebuildSpawnPoints() {
     const auto& ents = current_applied_.active_entities;
 
     for (const auto& ent : ents) {
-        if (ent.classname == "info_player_start" && ent.origin && !ent.FindProperty("targetname")) {
+        if (ent.classname == "info_player_start" && ent.origin && !ent.FindProperty(DEQ_KEY_TARGETNAME)) {
             const QString id = patches::MapOverridePatch::IsAddedEntityIndex(ent.index)
             ? QString("+%1").arg(ent.index - patches::kAddedEntityIndexBase)
             : QString("#%1").arg(ent.index);
@@ -1462,7 +1469,7 @@ void MainWindow::RebuildSpawnPoints() {
 
     for (const auto& ent : ents) {
         if (ent.classname == "info_player_start" && ent.origin) {
-            if (const auto tn = ent.FindProperty("targetname")) {
+            if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME)) {
                 spawn_points_.push_back(make_spawn(
                     QString("Return: %1 (#%2)")
                         .arg(QString::fromUtf8(tn->data(), static_cast<qsizetype>(tn->size())))

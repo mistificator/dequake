@@ -1,9 +1,7 @@
 #include "header/local.h"
-#include "patches/dequake_actor_anim_config.h"
-#include "patches/dequake_patch_bridge.h"
+#include "patches/dequake_game_helpers.h"
 
 #include <float.h>
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,25 +24,8 @@ typedef struct DequakeNpcSlot {
     int immortal;
     int provoked;
     int last_health;
-
     int actor_skin_slot;
-    int is_player_model;
-    int has_saved_engine_frame;
-    int saved_engine_frame;
-    int anim_state;
-    int anim_frame;
-    int anim_end;
-    size_t walk_step_idx;
-    int anim_was_dead;
-    int anim_prev_health;
-    float anim_prev_origin[3];
-    float avg_speed_10hz;
-    float stride_accum;
-    int step_cooldown_ms;
-    int move_hold_ticks;
-    int attack_hold_ticks;
-    int saw_attack_flag;
-    int pain_cycle;
+    DequakeActorAnim anim;
 } DequakeNpcSlot;
 
 static game_import_t s_import;
@@ -53,7 +34,7 @@ static DequakeSpawnEntitiesFn s_orig_spawn_entities = NULL;
 static DequakeRunFrameFn s_orig_run_frame = NULL;
 static cvar_t *s_overrides_cvar = NULL;
 static cvar_t *s_game_cvar = NULL;
-static char s_dll_dir[1024];
+static char s_dll_dir[DEQ_DLL_DIR_BUF_SIZE];
 
 static DequakeNpcSlot s_npc_slots[MAX_EDICTS];
 static int s_has_active_npcs = 0;
@@ -176,277 +157,55 @@ static void CalmMonster(edict_t *ent) {
     }
 }
 
-static int AllocateActorSkinSlot(char skin_table[32][96], int *skin_count, const char *player_skin) {
-    if (!player_skin || player_skin[0] == '\0' || !s_has_import || !s_import.configstring) {
-        return -1;
+static void ApplyActorAnimPostFrame(edict_t *ent, DequakeNpcSlot *slot, int edict_num) {
+    DequakeActorAnimInput in;
+    memset(&in, 0, sizeof(in));
+    in.edict_num = (uint32_t)edict_num;
+    in.anim_tick = s_frame_counter;
+    in.tick_ms = DEQ_CLASSIC_TICK_MS;
+    in.main_loop = 1;
+    in.step_10hz = 1;
+    in.dead = (ent->deadflag != DEAD_NO || ent->health <= 0) ? 1 : 0;
+    in.on_ground = (ent->groundentity != NULL) ? 1 : 0;
+    in.hold_frame_flag = (ent->monsterinfo.aiflags & AI_HOLD_FRAME) ? 1 : 0;
+    in.health = (int32_t)ent->health;
+    in.engine_frame = (int32_t)ent->s.frame;
+    in.origin[0] = ent->s.origin[0];
+    in.origin[1] = ent->s.origin[1];
+    in.origin[2] = ent->s.origin[2];
+    in.velocity[0] = ent->velocity[0];
+    in.velocity[1] = ent->velocity[1];
+    in.velocity[2] = ent->velocity[2];
+
+    DequakeActorAnimOutput out;
+    dequake_actor_anim_update_post_frame(&slot->anim, &in, &out);
+
+    int need_relink = 0;
+    if (out.entered_death) {
+        ent->think = NULL;
+        ent->nextthink = 0;
+        ent->movetype = MOVETYPE_TOSS;
+        ent->svflags |= SVF_DEADMONSTER;
+        ent->maxs[2] = DEQ_CORPSE_MAXS_Z;
+        ent->velocity[0] *= DEQ_CORPSE_VELOCITY_DAMP;
+        ent->velocity[1] *= DEQ_CORPSE_VELOCITY_DAMP;
+        ent->s.modelindex2 = 0;
+        need_relink = 1;
+    } else if (out.stop_corpse_velocity) {
+        ent->velocity[0] = 0.0f;
+        ent->velocity[1] = 0.0f;
     }
 
-    int total_slots = CS_GENERAL - CS_PLAYERSKINS;
-    if (total_slots > 255) {
-        total_slots = 255;
-    }
-    int min_slot = game.maxclients;
-    if (min_slot < 1) {
-        min_slot = 1;
+    if (out.override_origin) {
+        ent->s.origin[0] = out.new_origin[0];
+        ent->s.origin[1] = out.new_origin[1];
+        need_relink = 1;
     }
 
-    for (int i = 0; i < *skin_count; ++i) {
-        if (Q_stricmp(skin_table[i], player_skin) == 0) {
-            return total_slots - 1 - i;
-        }
+    ent->s.frame = out.new_frame;
+    if (need_relink && s_has_import && s_import.linkentity) {
+        s_import.linkentity(ent);
     }
-
-    if (*skin_count >= 32) {
-        return -1;
-    }
-    const int slot = total_slots - 1 - *skin_count;
-    if (slot < min_slot) {
-        return -1;
-    }
-
-    snprintf(skin_table[*skin_count], 96, "%s", player_skin);
-    ++(*skin_count);
-
-    char cs_val[160];
-    snprintf(cs_val, sizeof(cs_val), "Actor\\%s", player_skin);
-    s_import.configstring(CS_PLAYERSKINS + slot, cs_val);
-    return slot;
-}
-
-static void UpdateActorPlayerAnimationPostFrame(edict_t *ent, DequakeNpcSlot *slot, int edict_num) {
-    if (!slot->is_player_model || ent->s.modelindex != 255) {
-        slot->has_saved_engine_frame = 0;
-        return;
-    }
-
-    const int dead = (ent->deadflag != DEAD_NO) || (ent->health <= 0);
-    if (dead) {
-        slot->has_saved_engine_frame = 0;
-        if (!slot->anim_was_dead) {
-            slot->anim_was_dead = 1;
-            slot->anim_state = DEQ_ANIM_DEATH;
-            const unsigned int variant = ((unsigned int)edict_num + s_frame_counter) % 3U;
-            if (variant == 0U) {
-                slot->anim_frame = DEQ_PF_DEATH1_FIRST;
-                slot->anim_end = DEQ_PF_DEATH1_LAST;
-            } else if (variant == 1U) {
-                slot->anim_frame = DEQ_PF_DEATH2_FIRST;
-                slot->anim_end = DEQ_PF_DEATH2_LAST;
-            } else {
-                slot->anim_frame = DEQ_PF_DEATH3_FIRST;
-                slot->anim_end = DEQ_PF_DEATH3_LAST;
-            }
-
-            /* Останавливаем 15-кадровый actor_move_death1/2 с ai_move, чтобы труп не скользил по полу */
-            ent->think = NULL;
-            ent->nextthink = 0;
-            ent->movetype = MOVETYPE_TOSS;
-            ent->svflags |= SVF_DEADMONSTER;
-            ent->maxs[2] = -8.0f;
-            ent->velocity[0] *= 0.2f;
-            ent->velocity[1] *= 0.2f;
-            ent->s.modelindex2 = 0;
-
-            if (s_has_import && s_import.linkentity) {
-                s_import.linkentity(ent);
-            }
-        } else {
-            if (slot->anim_frame < slot->anim_end) {
-                ++slot->anim_frame;
-            }
-            if (ent->groundentity != NULL && slot->anim_frame >= slot->anim_end) {
-                ent->velocity[0] = 0.0f;
-                ent->velocity[1] = 0.0f;
-            }
-        }
-        ent->s.frame = slot->anim_frame;
-        return;
-    }
-
-    slot->saved_engine_frame = ent->s.frame;
-    slot->has_saved_engine_frame = 1;
-
-    if (ent->monsterinfo.aiflags & AI_HOLD_FRAME) {
-        slot->saw_attack_flag = 1;
-    }
-
-    if (ent->health < slot->anim_prev_health) {
-        slot->anim_prev_health = ent->health;
-        if (slot->anim_state != DEQ_ANIM_PAIN && slot->attack_hold_ticks <= 0) {
-            slot->anim_state = DEQ_ANIM_PAIN;
-            const int p = slot->pain_cycle++ % 3;
-            if (p == 0) {
-                slot->anim_frame = DEQ_PF_PAIN1_FIRST;
-                slot->anim_end = DEQ_PF_PAIN1_LAST;
-            } else if (p == 1) {
-                slot->anim_frame = DEQ_PF_PAIN2_FIRST;
-                slot->anim_end = DEQ_PF_PAIN2_LAST;
-            } else {
-                slot->anim_frame = DEQ_PF_PAIN3_FIRST;
-                slot->anim_end = DEQ_PF_PAIN3_LAST;
-            }
-        }
-    } else if (ent->health > slot->anim_prev_health) {
-        slot->anim_prev_health = ent->health;
-    }
-
-    /* 1. Сырой сдвиг движка за 10 Гц тик (100 мс) до масштабирования скорости ходьбы */
-    const float prev_x = slot->anim_prev_origin[0];
-    const float prev_y = slot->anim_prev_origin[1];
-    const float prev_z = slot->anim_prev_origin[2];
-    const float raw_dx = ent->s.origin[0] - prev_x;
-    const float raw_dy = ent->s.origin[1] - prev_y;
-    const float raw_dz = ent->s.origin[2] - prev_z;
-    const float raw_dist = sqrtf(raw_dx * raw_dx + raw_dy * raw_dy);
-    const float dist_10hz = (raw_dist > 0.05f && raw_dist < 64.0f) ? raw_dist : 0.0f;
-
-    slot->step_cooldown_ms -= 100;
-    if (slot->step_cooldown_ms < -100) {
-        slot->step_cooldown_ms = -100;
-    }
-
-    /* 2. Обновляем конечный автомат состояний (Stand / Walk / Run / Attack / Pain) */
-    slot->avg_speed_10hz = slot->avg_speed_10hz * 0.5f + dist_10hz * 0.5f;
-
-    if (dist_10hz > DEQ_MOVE_DETECT_UNITS_PER_10HZ) {
-        slot->move_hold_ticks = DEQ_MOVE_HOLD_TICKS_10HZ;
-    } else if (slot->move_hold_ticks > 0) {
-        --slot->move_hold_ticks;
-        if (slot->move_hold_ticks == 0) {
-            slot->avg_speed_10hz = 0.0f;
-        }
-    }
-
-    if (slot->saw_attack_flag) {
-        slot->attack_hold_ticks = DEQ_ATTACK_HOLD_TICKS_10HZ;
-        slot->saw_attack_flag = 0;
-    } else if (slot->attack_hold_ticks > 0) {
-        --slot->attack_hold_ticks;
-    }
-
-    if (slot->anim_state == DEQ_ANIM_PAIN) {
-        if (slot->anim_frame < slot->anim_end) {
-            ++slot->anim_frame;
-        } else {
-            slot->anim_state = DEQ_ANIM_STAND;
-            slot->anim_frame = DEQ_PF_STAND_FIRST;
-            slot->anim_end = DEQ_PF_STAND_LAST;
-        }
-    }
-
-    if (slot->anim_state != DEQ_ANIM_PAIN) {
-        if (slot->attack_hold_ticks > 0 && slot->move_hold_ticks <= 0) {
-            slot->stride_accum = 0.0f;
-            slot->step_cooldown_ms = 0;
-            if (slot->anim_state != DEQ_ANIM_ATTACK) {
-                slot->anim_state = DEQ_ANIM_ATTACK;
-                slot->anim_frame = DEQ_PF_ATTACK_FIRST;
-                slot->anim_end = DEQ_PF_ATTACK_LAST;
-            } else {
-                ++slot->anim_frame;
-                if (slot->anim_frame > DEQ_PF_ATTACK_LAST) {
-                    slot->anim_frame = DEQ_PF_ATTACK_FIRST;
-                }
-            }
-        } else if (slot->move_hold_ticks > 0) {
-            const int want_run = (slot->anim_state == DEQ_ANIM_RUN)
-                ? (slot->avg_speed_10hz >= DEQ_RUN_SPEED_UNITS_PER_10HZ * DEQ_RUN_DROP_HYSTERESIS)
-                : (slot->avg_speed_10hz >= DEQ_RUN_SPEED_UNITS_PER_10HZ);
-
-            if (want_run) {
-                if (slot->anim_state != DEQ_ANIM_RUN) {
-                    slot->anim_state = DEQ_ANIM_RUN;
-                    slot->anim_frame = DEQ_PF_RUN_FIRST;
-                    slot->anim_end = DEQ_PF_RUN_LAST;
-                    slot->stride_accum = 0.0f;
-                    slot->step_cooldown_ms = DEQ_MIN_RUN_STEP_MS;
-                }
-            } else {
-                if (slot->anim_state != DEQ_ANIM_WALK) {
-                    slot->anim_state = DEQ_ANIM_WALK;
-                    slot->walk_step_idx = 0;
-                    slot->anim_frame = k_deq_walk_frames[0];
-                    slot->anim_end = k_deq_walk_frames[DEQ_WALK_FRAME_COUNT - 1];
-                    slot->stride_accum = 0.0f;
-                    slot->step_cooldown_ms = DEQ_MIN_WALK_STEP_MS;
-                }
-            }
-        } else {
-            slot->stride_accum = 0.0f;
-            slot->step_cooldown_ms = 0;
-            if (slot->anim_state != DEQ_ANIM_STAND) {
-                slot->anim_state = DEQ_ANIM_STAND;
-                slot->anim_frame = DEQ_PF_STAND_FIRST;
-                slot->anim_end = DEQ_PF_STAND_LAST;
-            } else {
-                ++slot->anim_frame;
-                if (slot->anim_frame > DEQ_PF_STAND_LAST) {
-                    slot->anim_frame = DEQ_PF_STAND_FIRST;
-                }
-            }
-        }
-    }
-
-    /* 3. При ходьбе уменьшаем физическое смещение на 2/3 (оставляем DEQ_WALK_SPEED_SCALE) */
-    float actual_dist = dist_10hz;
-    const float horiz_vel_sq =
-        ent->velocity[0] * ent->velocity[0] + ent->velocity[1] * ent->velocity[1];
-
-    if (slot->anim_state == DEQ_ANIM_WALK &&
-        actual_dist > 0.0f &&
-        ent->groundentity != NULL &&
-        fabsf(raw_dz) <= 2.0f &&
-        horiz_vel_sq < 25.0f) {
-        ent->s.origin[0] = prev_x + raw_dx * DEQ_WALK_SPEED_SCALE;
-        ent->s.origin[1] = prev_y + raw_dy * DEQ_WALK_SPEED_SCALE;
-        if (s_has_import && s_import.linkentity) {
-            s_import.linkentity(ent);
-        }
-        actual_dist *= DEQ_WALK_SPEED_SCALE;
-    }
-
-    slot->anim_prev_origin[0] = ent->s.origin[0];
-    slot->anim_prev_origin[1] = ent->s.origin[1];
-    slot->anim_prev_origin[2] = ent->s.origin[2];
-
-    if (actual_dist > 0.0f) {
-        slot->stride_accum += actual_dist;
-    }
-
-    /* 4. Переключаем кадры по фактической дистанции и таймеру в мс (сохраняя остаток 50 мс для точных 4 FPS) */
-    if (slot->step_cooldown_ms <= 0) {
-        if (slot->anim_state == DEQ_ANIM_WALK) {
-            if (slot->stride_accum >= DEQ_UNITS_PER_WALK_FRAME) {
-                slot->stride_accum -= DEQ_UNITS_PER_WALK_FRAME;
-                if (slot->stride_accum > DEQ_UNITS_PER_WALK_FRAME) {
-                    slot->stride_accum = DEQ_UNITS_PER_WALK_FRAME;
-                }
-                slot->walk_step_idx = (slot->walk_step_idx + 1U) % DEQ_WALK_FRAME_COUNT;
-                slot->anim_frame = k_deq_walk_frames[slot->walk_step_idx];
-                slot->step_cooldown_ms += DEQ_MIN_WALK_STEP_MS;
-            } else {
-                slot->step_cooldown_ms = 0;
-            }
-        } else if (slot->anim_state == DEQ_ANIM_RUN) {
-            if (slot->stride_accum >= DEQ_UNITS_PER_RUN_FRAME) {
-                slot->stride_accum -= DEQ_UNITS_PER_RUN_FRAME;
-                if (slot->stride_accum > DEQ_UNITS_PER_RUN_FRAME) {
-                    slot->stride_accum = DEQ_UNITS_PER_RUN_FRAME;
-                }
-                ++slot->anim_frame;
-                if (slot->anim_frame > DEQ_PF_RUN_LAST) {
-                    slot->anim_frame = DEQ_PF_RUN_FIRST;
-                }
-                slot->step_cooldown_ms += DEQ_MIN_RUN_STEP_MS;
-            } else {
-                slot->step_cooldown_ms = 0;
-            }
-        } else {
-            slot->step_cooldown_ms = 0;
-        }
-    }
-
-    ent->s.frame = slot->anim_frame;
 }
 
 static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
@@ -466,9 +225,8 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
     unsigned char consumed[MAX_EDICTS];
     memset(consumed, 0, sizeof(consumed));
 
-    char actor_skin_table[32][96];
-    memset(actor_skin_table, 0, sizeof(actor_skin_table));
-    int actor_skin_count = 0;
+    DequakeSkinPool skin_pool;
+    dequake_skin_pool_init(&skin_pool, CS_PLAYERSKINS, CS_GENERAL, game.maxclients);
 
     size_t matched_count = 0;
     const int start_idx = game.maxclients + 1;
@@ -490,22 +248,17 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
             if (!ent->inuse || !ent->classname || Q_stricmp(ent->classname, dir->classname) != 0) {
                 continue;
             }
-
-            if (dir->has_origin) {
-                const float dx = ent->s.origin[0] - dir->origin[0];
-                const float dy = ent->s.origin[1] - dir->origin[1];
-                const float dz = ent->s.origin[2] - dir->origin[2];
-                if (dx * dx + dy * dy > 25.0f || fabsf(dz) > 300.0f) {
-                    continue;
-                }
-                const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < best_dist2) {
-                    best_dist2 = d2;
-                    best_idx = i;
-                }
-            } else {
+            float d2 = 0.0f;
+            if (!dequake_directive_match_origin(ent->s.origin, dir, &d2)) {
+                continue;
+            }
+            if (!dir->has_origin) {
                 best_idx = i;
                 break;
+            }
+            if (d2 < best_dist2) {
+                best_dist2 = d2;
+                best_idx = i;
             }
         }
 
@@ -517,12 +270,12 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
         edict_t *ent = &g_edicts[best_idx];
         ++matched_count;
 
-        const int is_actor = (ent->classname && Q_stricmp(ent->classname, "misc_actor") == 0) ? 1 : 0;
+        const int is_actor = (ent->classname && Q_stricmp(ent->classname, DEQ_CLASS_MISC_ACTOR) == 0) ? 1 : 0;
         if (is_actor) {
-            if (ent->target && strncmp(ent->target, "deq_actor_tg_", 13) == 0) {
+            if (dequake_is_auto_actor_target(ent->target)) {
                 ent->target = NULL;
             }
-            if (ent->targetname && strncmp(ent->targetname, "deq_actor_tn_", 13) == 0) {
+            if (dequake_is_auto_actor_targetname(ent->targetname)) {
                 ent->targetname = NULL;
             }
             ent->use = NULL;
@@ -531,24 +284,25 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
         int need_relink = 0;
         int assigned_skin_slot = -1;
 
-        /* 0. Модель и скин игрока (male / female / cyborg) через свободный слот CS_PLAYERSKINS */
-        if (dir->has_player_skin && dir->player_skin[0] != '\0') {
-            const int slot = AllocateActorSkinSlot(actor_skin_table, &actor_skin_count, dir->player_skin);
+        if (dir->has_player_skin && dir->player_skin[0] != '\0' && s_has_import && s_import.configstring) {
+            int cs_idx = 0;
+            int is_new = 0;
+            char cs_val[DEQ_CONFIGSTRING_BUF_SIZE];
+            const int slot = dequake_skin_pool_acquire(
+                &skin_pool, dir->player_skin, &cs_idx, cs_val, sizeof(cs_val), &is_new);
             if (slot >= 0) {
-                ent->s.modelindex = 255;
+                if (is_new) {
+                    s_import.configstring(cs_idx, cs_val);
+                }
+                ent->s.modelindex = DEQ_PLAYER_MODEL_INDEX;
                 ent->s.skinnum = slot;
                 assigned_skin_slot = slot;
                 need_relink = 1;
             }
         }
 
-        /* 1. Привязанное оружие (VWeap / model2) */
         if (dir->has_model2 && s_has_import && s_import.modelindex) {
-            if (dir->model2[0] != '\0') {
-                ent->s.modelindex2 = s_import.modelindex(dir->model2);
-            } else {
-                ent->s.modelindex2 = 0;
-            }
+            ent->s.modelindex2 = (dir->model2[0] != '\0') ? s_import.modelindex(dir->model2) : 0;
             need_relink = 1;
         }
 
@@ -556,8 +310,7 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
             s_import.linkentity(ent);
         }
 
-        /* 2. Поведение NPC, бессмертие, защита скина и транслятор анимаций */
-        const int track_player_anim = (is_actor && ent->s.modelindex == 255) ? 1 : 0;
+        const int track_player_anim = (is_actor && ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) ? 1 : 0;
         if (dir->has_disposition || dir->has_immortal || assigned_skin_slot >= 0 || track_player_anim) {
             DequakeNpcSlot *slot = &s_npc_slots[best_idx];
             slot->active = 1;
@@ -565,7 +318,6 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
             slot->immortal = (dir->has_immortal && dir->immortal != 0) ? 1 : 0;
             slot->provoked = 0;
             slot->actor_skin_slot = assigned_skin_slot;
-            slot->is_player_model = track_player_anim;
             s_has_active_npcs = 1;
 
             const int is_monster = (ent->svflags & SVF_MONSTER) ? 1 : 0;
@@ -591,7 +343,9 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
 
             if (slot->immortal) {
                 if (slot->disposition == DEQUAKE_DISP_NEUTRAL) {
-                    const int buf_hp = (ent->health > 10000) ? ent->health : 10000;
+                    const int buf_hp = (ent->health > DEQ_NEUTRAL_IMMORTAL_HP_BUF)
+                        ? ent->health
+                        : DEQ_NEUTRAL_IMMORTAL_HP_BUF;
                     ent->health = buf_hp;
                     ent->max_health = buf_hp;
                 } else {
@@ -600,18 +354,11 @@ static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
             }
 
             slot->last_health = ent->health;
-            slot->anim_prev_health = ent->health;
-            slot->anim_prev_origin[0] = ent->s.origin[0];
-            slot->anim_prev_origin[1] = ent->s.origin[1];
-            slot->anim_prev_origin[2] = ent->s.origin[2];
 
-            if (slot->is_player_model) {
-                slot->saved_engine_frame = ent->s.frame;
-                slot->has_saved_engine_frame = 1;
-                slot->anim_state = DEQ_ANIM_STAND;
-                slot->anim_frame = best_idx % 40;
-                slot->anim_end = DEQ_PF_STAND_LAST;
-                ent->s.frame = slot->anim_frame;
+            if (track_player_anim) {
+                dequake_actor_anim_init(
+                    &slot->anim, (uint32_t)best_idx, (int32_t)ent->s.frame, (int32_t)ent->health, ent->s.origin);
+                ent->s.frame = slot->anim.frame;
             }
         }
     }
@@ -648,12 +395,15 @@ static void UpdateNpcDirectives(int post_frame) {
             continue;
         }
 
-        if (!post_frame && slot->is_player_model && !slot->anim_was_dead &&
-            slot->has_saved_engine_frame && ent->s.modelindex == 255) {
-            ent->s.frame = slot->saved_engine_frame;
+        if (!post_frame && slot->anim.enabled && ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+            int32_t frame = (int32_t)ent->s.frame;
+            dequake_actor_anim_restore_pre_frame(&slot->anim, &frame);
+            ent->s.frame = frame;
         }
 
-        if (slot->actor_skin_slot >= 0 && ent->s.modelindex == 255 && ent->s.skinnum != slot->actor_skin_slot) {
+        if (slot->actor_skin_slot >= 0 &&
+            ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX &&
+            ent->s.skinnum != slot->actor_skin_slot) {
             ent->s.skinnum = slot->actor_skin_slot;
         }
 
@@ -708,8 +458,9 @@ static void UpdateNpcDirectives(int post_frame) {
                     CalmMonster(ent);
                 }
 
-                if (!post_frame && !ent->enemy && (((s_frame_counter + (unsigned int)i) % 5U) == 0U)) {
-                    edict_t *target = FindNearestHostileMonster(ent, 1024.0f);
+                if (!post_frame && !ent->enemy &&
+                    (((s_frame_counter + (unsigned int)i) % DEQ_FRIENDLY_SCAN_INTERVAL) == 0U)) {
+                    edict_t *target = FindNearestHostileMonster(ent, DEQ_FRIENDLY_SEARCH_RANGE);
                     if (target) {
                         ent->enemy = target;
                         FoundTarget(ent);
@@ -720,8 +471,12 @@ static void UpdateNpcDirectives(int post_frame) {
             }
         }
 
-        if (post_frame && slot->is_player_model) {
-            UpdateActorPlayerAnimationPostFrame(ent, slot, i);
+        if (post_frame && slot->anim.enabled) {
+            if (ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+                ApplyActorAnimPostFrame(ent, slot, i);
+            } else {
+                slot->anim.has_saved_engine_frame = 0;
+            }
         }
     }
 
@@ -744,18 +499,12 @@ static void Dequake_SpawnEntities(const char *mapname, char *entstring, const ch
         return;
     }
 
-    const char *search_dirs[4] = { NULL, NULL, NULL, NULL };
-    int dir_count = 0;
-
-    if (s_overrides_cvar && s_overrides_cvar->string && s_overrides_cvar->string[0] != '\0') {
-        search_dirs[dir_count++] = s_overrides_cvar->string;
-    }
-    if (s_dll_dir[0] != '\0') {
-        search_dirs[dir_count++] = s_dll_dir;
-    }
-    if (s_game_cvar && s_game_cvar->string && s_game_cvar->string[0] != '\0') {
-        search_dirs[dir_count++] = s_game_cvar->string;
-    }
+    const char *search_dirs[DEQ_MAX_SEARCH_DIRS];
+    const int dir_count = dequake_collect_search_dirs(
+        s_overrides_cvar ? s_overrides_cvar->string : NULL,
+        s_dll_dir,
+        s_game_cvar ? s_game_cvar->string : NULL,
+        search_dirs);
 
     DequakePatchResult res;
     const int applied = dequake_patch_entities(mapname, entstring, search_dirs, dir_count, &res);
@@ -803,8 +552,8 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     }
 
     if (s_import.cvar) {
-        s_overrides_cvar = s_import.cvar("dequake_overrides", "", 0);
-        s_game_cvar = s_import.cvar("game", "", 0);
+        s_overrides_cvar = s_import.cvar(DEQ_CVAR_OVERRIDES, "", 0);
+        s_game_cvar = s_import.cvar(DEQ_CVAR_GAME, "", 0);
     }
 
     if (ge->SpawnEntities && ge->SpawnEntities != &Dequake_SpawnEntities) {
@@ -816,6 +565,6 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
         ge->RunFrame = &Dequake_RunFrame;
     }
 
-    DequakePrint("[Dequake] Classic gamex86_64.dll hook initialized (cvar: dequake_overrides)\n");
+    DequakePrint("[Dequake] Classic gamex86_64.dll hook initialized (cvar: " DEQ_CVAR_OVERRIDES ")\n");
     return ge;
 }

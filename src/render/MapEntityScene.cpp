@@ -1,8 +1,11 @@
 #include "MapEntityScene.hpp"
 #include "models/ModelLoader.hpp"
+#include "models/PlayerModelCatalog.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
-#include <algorithm>
-#include <cctype>
+#include <cmath>
+#include <stdexcept>
 #include <unordered_map>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -12,28 +15,9 @@ namespace dequake::render {
 
 namespace {
 
-std::string EnsureTrailingSlash(std::string_view p) {
-    std::string s = vfs::VirtualFileSystem::NormalizePath(p);
-    if (!s.empty()) {
-        s.push_back('/');
-    }
-    return s;
-}
-
-std::string ToLowerAscii(std::string_view sv) {
-    std::string out(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-std::string ParentDir(std::string_view path) {
-    const std::size_t slash = path.rfind('/');
-    if (slash == std::string_view::npos) {
-        return {};
-    }
-    return std::string(path.substr(0, slash + 1));
+std::string_view ExtractSkinStem(std::string_view player_skin) noexcept {
+    const std::size_t slash = player_skin.rfind('/');
+    return (slash == std::string_view::npos) ? player_skin : player_skin.substr(slash + 1U);
 }
 
 } // namespace
@@ -70,12 +54,12 @@ std::string MapEntityScene::ResolveModelInVfs(
     const vfs::VirtualFileSystem& vfs,
     std::string_view map_prefix,
     std::string_view raw_model_path) {
-    const std::string norm = vfs::VirtualFileSystem::NormalizePath(raw_model_path);
+    const std::string norm = util::NormalizeVirtualPath(raw_model_path);
     if (norm.empty()) {
         return {};
     }
 
-    const std::string pref = EnsureTrailingSlash(map_prefix);
+    const std::string pref = util::EnsureTrailingSlash(map_prefix);
     if (!pref.empty() && !norm.starts_with(pref)) {
         const std::string local = pref + norm;
         if (vfs.Exists(local)) {
@@ -110,7 +94,7 @@ glm::mat4 MapEntityScene::BuildEntityTransform(const config::EntityBox& box) noe
 
 EvaluatedPose MapEntityScene::BuildInitialPose(const models::ModelAsset& asset) {
     for (std::size_t i = 0; i < asset.animations.size(); ++i) {
-        const std::string lower = ToLowerAscii(asset.animations[i].name);
+        const std::string lower = util::ToLowerAscii(asset.animations[i].name);
         if (lower == "stand" || lower == "idle" || lower == "legs_idle" || lower == "torso_stand") {
             return ModelAnimator::Evaluate(asset, static_cast<int>(i), 0.0, true);
         }
@@ -131,14 +115,14 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
         return summary;
     }
 
-    const std::string norm_map_prefix = EnsureTrailingSlash(map_prefix);
+    const std::string norm_map_prefix = util::EnsureTrailingSlash(map_prefix);
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> loader_by_prefix;
     if (map_tex_loader) {
         loader_by_prefix[norm_map_prefix] = std::move(map_tex_loader);
     }
 
     auto get_loader = [&](const std::string& pref) -> std::shared_ptr<textures::TextureLoader> {
-        const std::string key = EnsureTrailingSlash(pref);
+        const std::string key = util::EnsureTrailingSlash(pref);
         if (const auto it = loader_by_prefix.find(key); it != loader_by_prefix.end()) {
             return it->second;
         }
@@ -150,8 +134,16 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
     std::unordered_map<std::string, int> cache_lookup;
     std::unordered_map<std::string, std::string> error_by_key;
 
-    auto load_cached_model = [&](const std::string& resolved_path, int skin_index) -> int {
-        const std::string cache_key = resolved_path + "#" + std::to_string(skin_index);
+    auto make_cache_key = [](const std::string& resolved_path,
+                             int skin_index,
+                             const std::string& player_skin) {
+        return resolved_path + "#" + std::to_string(skin_index) + "#" + player_skin;
+    };
+
+    auto load_cached_model = [&](const std::string& resolved_path,
+                                 int skin_index,
+                                 const std::string& player_skin) -> int {
+        const std::string cache_key = make_cache_key(resolved_path, skin_index, player_skin);
         if (const auto it = cache_lookup.find(cache_key); it != cache_lookup.end()) {
             return it->second;
         }
@@ -165,9 +157,21 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
             auto asset = std::make_shared<models::ModelAsset>(
                 models::ModelLoader::LoadFromVfs(vfs, resolved_path, opts));
 
-            if (skin_index > 0 &&
+            if (!player_skin.empty() &&
                 asset->format == models::ModelFormat::Md2 &&
-                static_cast<std::size_t>(skin_index) < asset->materials.size()) {
+                !asset->materials.empty()) {
+                const std::string_view skin_stem = ExtractSkinStem(player_skin);
+                const std::string skin_tex =
+                    models::PlayerModelCatalog::FindSkinTexturePath(vfs, resolved_path, skin_stem);
+                if (!skin_tex.empty()) {
+                    asset->materials[0].diffuse_texture_path = skin_tex;
+                    for (auto& mesh : asset->meshes) {
+                        mesh.material_index = 0;
+                    }
+                }
+            } else if (skin_index > 0 &&
+                       asset->format == models::ModelFormat::Md2 &&
+                       static_cast<std::size_t>(skin_index) < asset->materials.size()) {
                 for (auto& mesh : asset->meshes) {
                     mesh.material_index = static_cast<std::uint32_t>(skin_index);
                 }
@@ -224,9 +228,9 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
             continue;
         }
 
-        const int cache_idx = load_cached_model(resolved_path, box.skin_index);
+        const int cache_idx = load_cached_model(resolved_path, box.skin_index, box.player_skin);
         if (cache_idx < 0) {
-            const std::string cache_key = resolved_path + "#" + std::to_string(box.skin_index);
+            const std::string cache_key = make_cache_key(resolved_path, box.skin_index, box.player_skin);
             box.model_state = config::EntityModelState::Missing;
             const auto err_it = error_by_key.find(cache_key);
             box.model_status_note = "Load error: " + (err_it != error_by_key.end() ? err_it->second : resolved_path);
@@ -234,17 +238,15 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
             continue;
         }
 
-        // Привязанное оружие в руках (VWeap для players/male/tris.md2 и т.д.)
         std::optional<std::size_t> weapon_idx;
         if (!box.weapon_model_path.empty()) {
             std::string resolved_wep = ResolveModelInVfs(vfs, norm_map_prefix, box.weapon_model_path);
             if (resolved_wep.empty()) {
-                // Фоллбэк на базовый weapon.md2 в папке модели (если в старом pak0 нет w_*.md2)
-                const std::string fallback = ParentDir(box.model_path) + "weapon.md2";
+                const std::string fallback = util::ParentDir(box.model_path) + "weapon.md2";
                 resolved_wep = ResolveModelInVfs(vfs, norm_map_prefix, fallback);
             }
             if (!resolved_wep.empty()) {
-                const int w_idx = load_cached_model(resolved_wep, 0);
+                const int w_idx = load_cached_model(resolved_wep, 0, {});
                 if (w_idx >= 0) {
                     weapon_idx = static_cast<std::size_t>(w_idx);
                 }
@@ -254,6 +256,9 @@ MapEntityLoadSummary MapEntityScene::LoadForEntities(
         const auto& cached = cached_models_[static_cast<std::size_t>(cache_idx)];
         box.model_state = config::EntityModelState::Loaded;
         box.model_status_note = "Loaded: " + cached.resolved_path;
+        if (!box.player_skin.empty()) {
+            box.model_status_note += " [" + box.player_skin + "]";
+        }
         if (weapon_idx) {
             box.model_status_note += " + " + cached_models_[*weapon_idx].resolved_path;
         }

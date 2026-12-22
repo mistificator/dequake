@@ -2,7 +2,9 @@
 #include "models/AssimpModelLoader.hpp"
 #include "models/Md2Loader.hpp"
 #include "models/Md3Loader.hpp"
+#include "models/PlayerModelCatalog.hpp"
 #include "models/Q3AnimConfig.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,20 +15,8 @@ namespace dequake::models {
 
 namespace {
 
-std::string ParentDir(std::string_view path) {
-    const std::size_t slash = path.rfind('/');
-    if (slash == std::string_view::npos) {
-        return {};
-    }
-    return std::string(path.substr(0, slash + 1));
-}
-
-std::string FileStem(std::string_view path) {
-    const std::size_t slash = path.rfind('/');
-    const std::string_view file = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
-    const std::size_t dot = file.rfind('.');
-    return std::string((dot == std::string_view::npos) ? file : file.substr(0, dot));
-}
+using util::ParentDir;
+using util::FileStem;
 
 // Для Q2 моделей игроков (players/male/tris.md2) список скинов в заголовке MD2 часто пуст —
 // подбираем первый скин в той же папке (пропуская иконки HUD *_i.pcx)
@@ -40,39 +30,9 @@ void TryAssignFallbackMd2Skin(const vfs::VirtualFileSystem& vfs, ModelAsset& ass
         }
     }
 
-    const std::string dir = ParentDir(asset.source_virtual_path);
-    if (dir.empty()) {
-        return;
-    }
-
-    static constexpr std::array<std::string_view, 4> kSkinExts = { ".pcx", ".png", ".tga", ".jpg" };
-    static constexpr std::array<std::string_view, 3> kPreferredStems = { "grunt", "athena", "oni911" };
-
-    std::string first_candidate;
-    for (const auto ext : kSkinExts) {
-        for (const auto& entry : vfs.FindByExtension(ext)) {
-            const std::string& p = entry.virtual_path;
-            if (!p.starts_with(dir) || p.find('/', dir.size()) != std::string::npos) {
-                continue;
-            }
-            const std::string stem = FileStem(p);
-            if (stem.ends_with("_i") || stem == "weapon" || stem.starts_with("w_")) {
-                continue;
-            }
-            for (const auto pref : kPreferredStems) {
-                if (stem == pref) {
-                    asset.materials[0].diffuse_texture_path = p;
-                    return;
-                }
-            }
-            if (first_candidate.empty() && !stem.starts_with("ctf_")) {
-                first_candidate = p;
-            }
-        }
-    }
-
-    if (!first_candidate.empty()) {
-        asset.materials[0].diffuse_texture_path = first_candidate;
+    const std::string skin = PlayerModelCatalog::FindSkinTexturePath(vfs, asset.source_virtual_path);
+    if (!skin.empty()) {
+        asset.materials[0].diffuse_texture_path = skin;
     }
 }
 

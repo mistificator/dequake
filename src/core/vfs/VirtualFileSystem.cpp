@@ -2,6 +2,7 @@
 #include "vfs/DirArchive.hpp"
 #include "vfs/PakArchive.hpp"
 #include "vfs/ZipArchive.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -23,27 +24,7 @@ std::string ToLowerAscii(std::string_view sv) {
 } // namespace
 
 std::string VirtualFileSystem::NormalizePath(std::string_view raw_path) {
-    std::string out;
-    out.reserve(raw_path.size());
-
-    bool prev_slash = false;
-    for (unsigned char ch : raw_path) {
-        char c = (ch == '\\') ? '/' : static_cast<char>(std::tolower(ch));
-        if (c == '/') {
-            if (out.empty() || prev_slash) {
-                continue;
-            }
-            prev_slash = true;
-        } else {
-            prev_slash = false;
-        }
-        out.push_back(c);
-    }
-
-    while (!out.empty() && out.back() == '/') {
-        out.pop_back();
-    }
-    return out;
+    return util::NormalizeVirtualPath(raw_path);
 }
 
 std::string VirtualFileSystem::NormalizePrefix(std::string_view raw_prefix) {

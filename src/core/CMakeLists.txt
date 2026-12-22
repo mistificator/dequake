@@ -1,8 +1,15 @@
-# Лёгкий рантайм патчей (без Qt, Assimp, miniz, stb) — общий для Dequake Studio и игровой DLL Quake II
 add_library(dequake_patch_runtime STATIC
+    util/StringUtil.hpp
+    util/PathUtil.hpp
+    util/ParseUtil.hpp
     bsp/BspTypes.hpp
     bsp/EntityParser.hpp
     bsp/EntityParser.cpp
+    patches/PatchKeys.h
+    patches/dequake_actor_anim_config.h
+    patches/dequake_runtime_config.h
+    patches/dequake_game_helpers.h
+    patches/dequake_game_helpers.cpp
     patches/GlobalRemapRules.hpp
     patches/GlobalRemapRules.cpp
     patches/MapOverridePatch.hpp
@@ -72,6 +79,8 @@ add_library(dequake_core STATIC
     models/AssimpVfsIOSystem.cpp
     models/AssimpModelLoader.hpp
     models/AssimpModelLoader.cpp
+    models/PlayerModelCatalog.hpp
+    models/PlayerModelCatalog.cpp
     models/Q3SkinParser.hpp
     models/Q3SkinParser.cpp
     models/Q3AnimConfig.hpp

@@ -1,5 +1,6 @@
 #include "patches/dequake_patch_bridge.h"
 #include "patches/EntityPatchRuntime.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -50,10 +51,7 @@ int MapDispositionToC(dequake::patches::NpcDisposition d) noexcept {
     }
 }
 
-std::string PathToUtf8(const std::filesystem::path& p) {
-    const auto u8 = p.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-}
+using dequake::util::PathToUtf8;
 
 } // namespace
 

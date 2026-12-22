@@ -3,6 +3,7 @@
 #include "ViewportWidget.hpp"
 #include "bsp/BspTypes.hpp"
 #include "config/EntityDefRegistry.hpp"
+#include "models/PlayerModelCatalog.hpp"
 #include "panels/EntityInspectorDock.hpp"
 #include "panels/ModelStudioWidget.hpp"
 #include "patches/GlobalRemapRules.hpp"
@@ -61,6 +62,7 @@ private:
 
     void BuildUi();
     void LoadEntityDefinitions(const std::filesystem::path& config_hint = {});
+    std::size_t RefreshVfsCatalogs();
     void LoadConfig(const std::filesystem::path& config_path);
     void PopulateMapList(const QString& filter = {});
     void OpenMap(const std::string& virtual_path);
@@ -114,7 +116,9 @@ private:
 
     vfs::VirtualFileSystem vfs_;
     std::filesystem::path workspace_output_dir_;
+    config::EntityDefRegistry base_entity_defs_;
     config::EntityDefRegistry entity_defs_;
+    models::PlayerModelCatalog player_catalog_;
     std::vector<vfs::FileEntry> bsp_entries_;
     std::optional<bsp::BspMap> current_map_;
     glm::vec3 current_bounds_min_{ 0.0f };
