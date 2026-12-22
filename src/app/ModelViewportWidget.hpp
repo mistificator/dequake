@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <QElapsedTimer>
@@ -23,9 +24,9 @@
 namespace dequake::app {
 
 enum class ModelSlot : std::size_t {
-    Primary = 0, // Основная модель (или lower.md3 для Q3 / тело .md5mesh для Q4)
+    Primary = 0, // Основная модель (lower.md3 для Q3 / body.mds для RTCW / тело .md5mesh для Q4)
     Upper,       // Крепится к tag_torso модели Primary
-    Head,        // Крепится к tag_head (Q3) или кости head_joint (Q4)
+    Head,        // Крепится к tag_head (Q3/RTCW) или кости head_joint (Q4)
     Weapon,      // Крепится к tag_weapon модели Upper (или Primary)
     Count
 };
@@ -46,7 +47,7 @@ struct PlaybackInfo {
     bool playing = true;
     double time_sec = 0.0;
     double duration_sec = 0.0;
-    int current_frame = 0;       // Абсолютный кадр (для MD2/MD3) или тик (для скелетной)
+    int current_frame = 0;       // Абсолютный кадр (для MD2/MD3/MDC) или тик (для скелетной)
     int clip_start_frame = 0;
     int clip_frame_count = 0;
     bool is_morph = false;
@@ -77,6 +78,8 @@ public:
     void ReloadAllTextures(bool prefer_hd);
 
     std::shared_ptr<models::ModelAsset> SlotAsset(ModelSlot slot) const noexcept;
+    SlotAttachment SlotAttachmentOf(ModelSlot slot) const noexcept;
+    bool ComputeAssembledLocalBounds(glm::vec3& out_min, glm::vec3& out_max) const noexcept;
     std::vector<SlotMaterialDiagnostic> CollectMaterialDiagnostics() const;
 
     // Управление анимацией
@@ -107,6 +110,7 @@ public:
     void SetShowQ2RefBox(bool enabled);
     void SetModelScale(float scale);
     void SetModelZOffset(float z_offset);
+    void SetModelYawOffset(float yaw_deg);
     void AutoAdjustFloorForPrimary();
     void FrameCameraToScene();
 
@@ -116,6 +120,8 @@ public:
     bool ShowTags() const noexcept { return show_tags_; }
     float ModelScale() const noexcept { return model_scale_; }
     float ModelZOffset() const noexcept { return model_z_offset_; }
+    float ModelYawOffset() const noexcept { return model_yaw_offset_deg_; }
+    float FloorZ() const noexcept { return helper_settings_.floor_z; }
 
 signals:
     void playbackUpdated(const PlaybackInfo& info);
@@ -170,6 +176,7 @@ private:
     bool show_tags_ = true;
     float model_scale_ = 1.0f;
     float model_z_offset_ = 0.0f;
+    float model_yaw_offset_deg_ = 0.0f;
 
     bool playing_ = true;
     bool looping_ = true;

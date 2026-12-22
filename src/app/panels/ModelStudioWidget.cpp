@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -96,6 +98,10 @@ QString ToQString(std::string_view sv) {
     return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
 }
 
+QString PathToQString(const std::filesystem::path& p) {
+    return QString::fromStdU16String(p.u16string());
+}
+
 } // namespace
 
 ModelStudioWidget::ModelStudioWidget(QWidget* parent)
@@ -126,8 +132,8 @@ void ModelStudioWidget::BuildUi() {
     format_filter_combo_->addItem("All", "");
     format_filter_combo_->addItem("MD2", ".md2");
     format_filter_combo_->addItem("MD3", ".md3");
-    format_filter_combo_->addItem("MDC (RTCW)", ".mdc");
     format_filter_combo_->addItem("MDS (RTCW)", ".mds");
+    format_filter_combo_->addItem("MDC (RTCW)", ".mdc");
     format_filter_combo_->addItem("MD5", ".md5mesh");
     format_filter_combo_->addItem("glTF/GLB", "gltf");
     format_filter_combo_->addItem("FBX/OBJ", "fbxobj");
@@ -147,7 +153,7 @@ void ModelStudioWidget::BuildUi() {
     auto_assemble_check_ = new QCheckBox("Auto-Assemble", left_panel);
     auto_assemble_check_->setChecked(true);
     auto_assemble_check_->setToolTip(
-        "Automatically assemble Q3 (lower+upper+head), Q4 (body+def_head) and RTCW (body.mds+head.md3)");
+        "Automatically assemble Q3 (lower+upper+head), Q4 (body+def_head) and RTCW (body.mds+head.mdc)");
     count_row->addWidget(auto_assemble_check_);
     left_layout->addLayout(count_row);
 
@@ -221,7 +227,7 @@ void ModelStudioWidget::BuildUi() {
 
     center_layout->addWidget(timeline_bar);
 
-    // === 3. ПРАВАЯ ПАНЕЛЬ: Assembly | Animations | Materials ===
+    // === 3. ПРАВАЯ ПАНЕЛЬ: Assembly | Animations | Materials | Bake / Export ===
     right_tabs_ = new QTabWidget(main_splitter);
 
     // --- Вкладка 1: Assembly & Calibration ---
@@ -316,8 +322,22 @@ void ModelStudioWidget::BuildUi() {
     z_offset_spin_->setValue(0.0);
     calib_form->addRow("Z Offset:", z_offset_spin_);
 
-    auto* reset_xform_btn = new QPushButton("Reset Scale / Z", calib_group);
-    calib_form->addRow(reset_xform_btn);
+    yaw_spin_ = new QDoubleSpinBox(calib_group);
+    yaw_spin_->setRange(-180.0, 180.0);
+    yaw_spin_->setSingleStep(15.0);
+    yaw_spin_->setDecimals(1);
+    yaw_spin_->setSuffix(QString::fromUtf8("°"));
+    yaw_spin_->setValue(0.0);
+    yaw_spin_->setToolTip("Rotate model around Z so character faces +X (red axis)");
+    calib_form->addRow("Yaw (Z):", yaw_spin_);
+
+    auto* calib_btn_row = new QHBoxLayout();
+    auto* auto_fit_asm_btn = new QPushButton("Auto-Fit Q2", calib_group);
+    auto* reset_xform_btn = new QPushButton("Reset", calib_group);
+    calib_btn_row->addWidget(auto_fit_asm_btn);
+    calib_btn_row->addWidget(reset_xform_btn);
+    calib_form->addRow(calib_btn_row);
+
     asm_layout->addWidget(calib_group);
     asm_layout->addStretch(1);
 
@@ -418,7 +438,11 @@ void ModelStudioWidget::BuildUi() {
 
     materials_tab_index_ = right_tabs_->addTab(mat_widget, "Materials");
 
-    main_splitter->setSizes({ 300, 860, 360 });
+    // --- Вкладка 4: Bake / Export ---
+    bake_panel_ = new ActorBakePanel(right_tabs_);
+    right_tabs_->addTab(bake_panel_, "Bake / Export");
+
+    main_splitter->setSizes({ 300, 820, 400 });
     main_splitter->setStretchFactor(0, 0);
     main_splitter->setStretchFactor(1, 1);
     main_splitter->setStretchFactor(2, 0);
@@ -524,9 +548,14 @@ void ModelStudioWidget::BuildUi() {
     connect(z_offset_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
         viewport_->SetModelZOffset(static_cast<float>(v));
     });
+    connect(yaw_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        viewport_->SetModelYawOffset(static_cast<float>(v));
+    });
+    connect(auto_fit_asm_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnAutoFitQ2Box);
     connect(reset_xform_btn, &QPushButton::clicked, this, [this]() {
         scale_spin_->setValue(1.0);
         z_offset_spin_->setValue(0.0);
+        yaw_spin_->setValue(0.0);
     });
 
     // Анимации и маркеры
@@ -571,6 +600,15 @@ void ModelStudioWidget::BuildUi() {
     connect(show_missing_only_check_, &QCheckBox::toggled,
             this, [this](bool) { RefreshMaterialDiagnostics(); });
     connect(copy_missing_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnCopyMissingShaders);
+
+    // Bake / Export
+    connect(bake_panel_, &ActorBakePanel::autoFitQ2BoxRequested, this, &ModelStudioWidget::OnAutoFitQ2Box);
+    connect(bake_panel_, &ActorBakePanel::autoFillClipsRequested, this, &ModelStudioWidget::OnAutoFillBakeClips);
+    connect(bake_panel_, &ActorBakePanel::previewSlotRequested, this, &ModelStudioWidget::OnPreviewBakeSlot);
+    connect(bake_panel_, &ActorBakePanel::useCurrentFrameForFireRequested,
+            this, &ModelStudioWidget::OnUseCurrentFrameForFire);
+    connect(bake_panel_, &ActorBakePanel::saveRecipeRequested, this, &ModelStudioWidget::OnSaveBakeRecipe);
+    connect(bake_panel_, &ActorBakePanel::loadRecipeRequested, this, &ModelStudioWidget::OnLoadBakeRecipe);
 }
 
 void ModelStudioWidget::SetVfs(
@@ -592,6 +630,7 @@ void ModelStudioWidget::SetVfs(
     RefreshAnimationControls();
     RefreshExternalMd5List();
     RefreshMaterialDiagnostics();
+    SyncBakePanel(true);
 }
 
 std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(
@@ -653,10 +692,55 @@ std::string ModelStudioWidget::SelectedBrowserModelPath() const {
     return {};
 }
 
+std::string ModelStudioWidget::CurrentSlotSkinPath(ModelSlot slot) const {
+    const auto& ui = slot_ui_[SlotIdx(slot)];
+    const int idx = ui.skin_combo ? ui.skin_combo->currentIndex() : -1;
+    if (idx >= 0 && static_cast<std::size_t>(idx) < ui.skin_options.size()) {
+        return ui.skin_options[static_cast<std::size_t>(idx)].virtual_path;
+    }
+    return {};
+}
+
+void ModelStudioWidget::SelectSlotSkinByPath(ModelSlot slot, std::string_view skin_virtual_path) {
+    if (skin_virtual_path.empty()) {
+        return;
+    }
+    const auto& ui = slot_ui_[SlotIdx(slot)];
+    const std::string norm = util::NormalizeVirtualPath(skin_virtual_path);
+    for (std::size_t i = 0; i < ui.skin_options.size(); ++i) {
+        if (util::EqualsIgnoreCase(ui.skin_options[i].virtual_path, norm)) {
+            ui.skin_combo->setCurrentIndex(static_cast<int>(i));
+            return;
+        }
+    }
+    // Если .skin не в стандартном списке (нестандартное имя), применяем напрямую
+    if (vfs_) {
+        if (auto asset = viewport_->SlotAsset(slot)) {
+            if (const auto skin_map = models::Q3SkinParser::LoadFromVfs(*vfs_, norm)) {
+                models::ModelLoader::ApplyQ3Skin(*asset, *skin_map);
+                viewport_->RefreshSlotMaterials(slot, prefer_hd_textures_);
+            }
+        }
+    }
+}
+
 void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
     if (!vfs_) {
         return;
     }
+
+    // При смене основной модели сбрасываем калибровку к нейтральной
+    {
+        QSignalBlocker b1(scale_spin_);
+        QSignalBlocker b2(z_offset_spin_);
+        QSignalBlocker b3(yaw_spin_);
+        scale_spin_->setValue(1.0);
+        z_offset_spin_->setValue(0.0);
+        yaw_spin_->setValue(0.0);
+    }
+    viewport_->SetModelScale(1.0f);
+    viewport_->SetModelZOffset(0.0f);
+    viewport_->SetModelYawOffset(0.0f);
 
     if (auto_assemble_check_ && auto_assemble_check_->isChecked()) {
         if (models::RtcwAssemblyResolver::IsRtcwCharacterPath(*vfs_, virtual_path)) {
@@ -710,7 +794,6 @@ bool ModelStudioWidget::LoadModelIntoSlot(
         viewport_->SetSlotModel(
             slot, asset, std::move(tex_loader), prefer_hd_textures_, reset_camera, attachment);
 
-        // Заполняем список доступных .skin для MD3 и RTCW MDS
         auto& ui = slot_ui_[SlotIdx(slot)];
         ui.skin_options.clear();
         {
@@ -733,6 +816,7 @@ bool ModelStudioWidget::LoadModelIntoSlot(
             if (slot == ModelSlot::Primary) {
                 RefreshExternalMd5List();
             }
+            SyncBakePanel(slot == ModelSlot::Primary);
         }
 
         emit statusMessageRequested(
@@ -787,7 +871,6 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
     RefreshAnimationControls();
     RefreshExternalMd5List();
 
-    // Выбираем естественные стартовые позы вместо BOTH_DEATH1
     if (auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
         int legs_clip = FindClipIndexByName(*primary, "LEGS_IDLE");
         if (legs_clip < 0) legs_clip = FindClipIndexByName(*primary, "LEGS_RUN");
@@ -809,6 +892,7 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
         }
     }
 
+    SyncBakePanel(true);
     emit statusMessageRequested(QString("Assembled Q3 model from %1").arg(QString::fromStdString(dir)));
 }
 
@@ -851,6 +935,7 @@ void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
     RefreshSlotInfoUi();
     RefreshAnimationControls();
     RefreshExternalMd5List();
+    SyncBakePanel(true);
 
     if (body_ok && !head_variant_options_.empty()) {
         emit statusMessageRequested(
@@ -904,7 +989,6 @@ void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
         }
     }
 
-    // Ставим естественный idle-клип из wolfanim.cfg вместо 0-го клипа смерти
     int idle_clip = -1;
     if (body_ok) {
         if (const auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
@@ -928,6 +1012,8 @@ void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
             primary_clip_combo_->setCurrentIndex(combo_idx);
         }
     }
+
+    SyncBakePanel(true);
 
     if (body_ok) {
         emit statusMessageRequested(
@@ -1017,6 +1103,7 @@ void ModelStudioWidget::OnClearSlot(ModelSlot slot) {
     if (slot == ModelSlot::Primary) {
         RefreshExternalMd5List();
     }
+    SyncBakePanel(slot == ModelSlot::Primary);
 }
 
 void ModelStudioWidget::RefreshSlotInfoUi() {
@@ -1197,6 +1284,374 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
     RefreshSlotInfoUi();
 }
 
+void ModelStudioWidget::SyncBakePanel(bool reset_recipe) {
+    if (!bake_panel_) {
+        return;
+    }
+
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    const auto upper = viewport_->SlotAsset(ModelSlot::Upper);
+    const auto head = viewport_->SlotAsset(ModelSlot::Head);
+    const auto weapon = viewport_->SlotAsset(ModelSlot::Weapon);
+
+    BakeSceneStats stats;
+    stats.has_primary = (primary != nullptr);
+    stats.has_upper = (upper != nullptr);
+    stats.has_weapon = (weapon != nullptr);
+
+    auto add_body = [&](const std::shared_ptr<models::ModelAsset>& a) {
+        if (a) {
+            stats.body_vertices += a->TotalVertexCount();
+            stats.body_triangles += a->TotalTriangleCount();
+        }
+    };
+    add_body(primary);
+    add_body(upper);
+    add_body(head);
+
+    if (weapon) {
+        stats.weapon_vertices = weapon->TotalVertexCount();
+        stats.weapon_triangles = weapon->TotalTriangleCount();
+    }
+
+    if (reset_recipe && primary) {
+        models::ActorBakeRecipe rec;
+        rec.actor_id = models::ActorBakeRecipe::SuggestActorId(primary->source_virtual_path);
+        rec.display_name = rec.actor_id;
+        rec.AutoFillAnimations(*primary, upper.get());
+        bake_panel_->UpdateSceneContext(primary.get(), upper.get(), stats, &rec);
+    } else {
+        bake_panel_->UpdateSceneContext(primary.get(), upper.get(), stats, nullptr);
+    }
+}
+
+models::ActorBakeRecipe ModelStudioWidget::BuildRecipeFromCurrentScene() const {
+    models::ActorBakeRecipe rec;
+
+    if (const auto a = viewport_->SlotAsset(ModelSlot::Primary)) {
+        rec.primary_path = a->source_virtual_path;
+        rec.actor_id = models::ActorBakeRecipe::SuggestActorId(a->source_virtual_path);
+    }
+    if (const auto a = viewport_->SlotAsset(ModelSlot::Upper))  rec.upper_path  = a->source_virtual_path;
+    if (const auto a = viewport_->SlotAsset(ModelSlot::Head))   rec.head_path   = a->source_virtual_path;
+    if (const auto a = viewport_->SlotAsset(ModelSlot::Weapon)) rec.weapon_path = a->source_virtual_path;
+
+    rec.primary_skin_path = CurrentSlotSkinPath(ModelSlot::Primary);
+    rec.upper_skin_path   = CurrentSlotSkinPath(ModelSlot::Upper);
+    rec.head_skin_path    = CurrentSlotSkinPath(ModelSlot::Head);
+    rec.weapon_skin_path  = CurrentSlotSkinPath(ModelSlot::Weapon);
+
+    const auto head_att = viewport_->SlotAttachmentOf(ModelSlot::Head);
+    rec.head_joint = head_att.joint_name;
+    rec.head_offset = head_att.local_offset;
+
+    const auto wep_att = viewport_->SlotAttachmentOf(ModelSlot::Weapon);
+    rec.weapon_joint = wep_att.joint_name;
+    rec.weapon_offset = wep_att.local_offset;
+
+    rec.scale = viewport_->ModelScale();
+    rec.z_offset = viewport_->ModelZOffset();
+    rec.yaw_offset_deg = viewport_->ModelYawOffset();
+    rec.studio_floor_z = viewport_->FloorZ();
+
+    if (bake_panel_) {
+        bake_panel_->FillRecipeFromUi(rec);
+    }
+    if (rec.actor_id.empty()) {
+        rec.actor_id = "custom_actor";
+    }
+    return rec;
+}
+
+void ModelStudioWidget::OnAutoFitQ2Box() {
+    glm::vec3 bmin(0.0f);
+    glm::vec3 bmax(0.0f);
+    if (!viewport_->ComputeAssembledLocalBounds(bmin, bmax)) {
+        return;
+    }
+
+    const auto est = models::ActorBakeRecipe::EstimateQ2Calibration(bmin, bmax, viewport_->FloorZ());
+    scale_spin_->setValue(est.scale);
+    z_offset_spin_->setValue(est.z_offset);
+    viewport_->FrameCameraToScene();
+
+    emit statusMessageRequested(
+        QString("Auto-Fit Q2 Box: scale=%1, z_offset=%2")
+            .arg(est.scale, 0, 'f', 3)
+            .arg(est.z_offset, 0, 'f', 1));
+}
+
+void ModelStudioWidget::OnAutoFillBakeClips() {
+    auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return;
+    }
+    const auto upper = viewport_->SlotAsset(ModelSlot::Upper);
+
+    // Для Quake 4 (.md5mesh) автоматически находим и догружаем нужные внешние .md5anim
+    int loaded_md5_count = 0;
+    if (vfs_ && primary->format == models::ModelFormat::Md5) {
+        const auto all_anims = models::ModelLoader::FindExternalMd5Animations(*vfs_, primary->source_virtual_path);
+        if (!all_anims.empty()) {
+            const std::string prefix = vfs_->FindMountPrefix(primary->source_virtual_path);
+            std::vector<std::string> used_pain;
+            std::vector<std::string> used_death;
+            std::unordered_set<std::string> loaded_stems;
+            for (const auto& c : primary->animations) {
+                loaded_stems.insert(util::ToLowerAscii(c.name));
+            }
+
+            for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
+                const auto slot = static_cast<models::ActorAnimSlot>(i);
+                const auto& avoid = (slot == models::ActorAnimSlot::Pain1 || slot == models::ActorAnimSlot::Pain2)
+                                        ? used_pain
+                                        : ((slot == models::ActorAnimSlot::Death1 || slot == models::ActorAnimSlot::Death2)
+                                               ? used_death
+                                               : std::vector<std::string>{});
+
+                const std::string chosen =
+                    models::ActorBakeRecipe::PickBestExternalMd5Anim(slot, all_anims, avoid);
+                if (chosen.empty()) {
+                    continue;
+                }
+                if (slot == models::ActorAnimSlot::Pain1 || slot == models::ActorAnimSlot::Pain2) {
+                    used_pain.push_back(chosen);
+                } else if (slot == models::ActorAnimSlot::Death1 || slot == models::ActorAnimSlot::Death2) {
+                    used_death.push_back(chosen);
+                }
+
+                const std::string stem_lower = util::ToLowerAscii(util::FileStem(chosen));
+                if (!loaded_stems.insert(stem_lower).second) {
+                    continue;
+                }
+
+                try {
+                    if (auto clip = models::ModelLoader::LoadExternalMd5Animation(
+                            *vfs_, primary->source_virtual_path, chosen, prefix)) {
+                        primary->animations.push_back(std::move(*clip));
+                        ++loaded_md5_count;
+                    }
+                } catch (...) {
+                    // Пропускаем несовместимый .md5anim (например, от другого скелета в той же папке)
+                }
+            }
+
+            if (loaded_md5_count > 0) {
+                RefreshAnimationControls();
+            }
+        }
+    }
+
+    auto rec = BuildRecipeFromCurrentScene();
+    rec.AutoFillAnimations(*primary, upper.get());
+    SyncBakePanel(false);
+    bake_panel_->ApplyRecipeToUi(rec);
+
+    if (loaded_md5_count > 0) {
+        emit statusMessageRequested(
+            QString("Auto-filled 8 animation states (loaded %1 external .md5anim clip(s))").arg(loaded_md5_count));
+    } else {
+        emit statusMessageRequested("Auto-filled 8 animation states from loaded clips");
+    }
+}
+
+void ModelStudioWidget::OnPreviewBakeSlot(models::ActorAnimSlot slot) {
+    if (!bake_panel_) {
+        return;
+    }
+
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return;
+    }
+
+    const auto mapping = bake_panel_->MappingForSlot(slot);
+    if (mapping.primary_clip.empty()) {
+        emit statusMessageRequested(
+            QString("No clip assigned for %1").arg(ToQString(models::ActorAnimSlotLabel(slot))));
+        return;
+    }
+
+    const int p_idx = FindClipIndexByName(*primary, mapping.primary_clip);
+    if (p_idx >= 0) {
+        const int combo_idx = primary_clip_combo_->findData(p_idx);
+        if (combo_idx >= 0) {
+            QSignalBlocker b(primary_clip_combo_);
+            primary_clip_combo_->setCurrentIndex(combo_idx);
+        }
+        viewport_->SetSlotClip(ModelSlot::Primary, p_idx);
+    }
+
+    if (const auto upper = viewport_->SlotAsset(ModelSlot::Upper); upper && !mapping.upper_clip.empty()) {
+        const int u_idx = FindClipIndexByName(*upper, mapping.upper_clip);
+        if (u_idx >= 0) {
+            const int combo_idx = upper_clip_combo_->findData(u_idx);
+            if (combo_idx >= 0) {
+                QSignalBlocker b(upper_clip_combo_);
+                upper_clip_combo_->setCurrentIndex(combo_idx);
+            }
+            viewport_->SetSlotClip(ModelSlot::Upper, u_idx);
+        }
+    }
+
+    {
+        QSignalBlocker bl(loop_check_);
+        loop_check_->setChecked(mapping.loop);
+    }
+    viewport_->SetLooping(mapping.loop);
+    viewport_->SetPlaying(true);
+
+    emit statusMessageRequested(
+        QString("Previewing %1: %2%3")
+            .arg(ToQString(models::ActorAnimSlotLabel(slot)))
+            .arg(QString::fromStdString(mapping.primary_clip))
+            .arg(mapping.upper_clip.empty() ? QString{} : QString(" + " + QString::fromStdString(mapping.upper_clip))));
+}
+
+void ModelStudioWidget::OnUseCurrentFrameForFire() {
+    if (!bake_panel_) {
+        return;
+    }
+    const auto info = viewport_->CurrentPlaybackInfo();
+    const auto atk = bake_panel_->MappingForSlot(models::ActorAnimSlot::Attack);
+    if (info.clip_frame_count <= 1 || atk.target_frames <= 1) {
+        bake_panel_->SetAttackFireFrame(0);
+        return;
+    }
+
+    const int local = std::max(0, info.current_frame - info.clip_start_frame);
+    const double t = static_cast<double>(local) / static_cast<double>(info.clip_frame_count - 1);
+    const int mapped = static_cast<int>(std::lround(t * static_cast<double>(atk.target_frames - 1)));
+    bake_panel_->SetAttackFireFrame(mapped);
+
+    emit statusMessageRequested(QString("Set Attack fire frame to %1 / %2").arg(mapped).arg(atk.target_frames - 1));
+}
+
+void ModelStudioWidget::OnSaveBakeRecipe() {
+    if (!viewport_->SlotAsset(ModelSlot::Primary)) {
+        return;
+    }
+
+    const auto recipe = BuildRecipeFromCurrentScene();
+    const std::filesystem::path base_dir = workspace_output_dir_.empty()
+                                               ? (std::filesystem::current_path() / "recipes")
+                                               : (workspace_output_dir_ / "recipes");
+    std::error_code ec;
+    std::filesystem::create_directories(base_dir, ec);
+
+    const auto suggested = base_dir / (recipe.actor_id + ".dqrecipe.json");
+    const QString chosen = QFileDialog::getSaveFileName(
+        this,
+        "Save Actor Bake Recipe",
+        PathToQString(suggested),
+        "Dequake Actor Recipe (*.dqrecipe.json *.json)");
+    if (chosen.isEmpty()) {
+        return;
+    }
+
+    try {
+        recipe.SaveToFile(std::filesystem::path(chosen.toStdU16String()));
+        emit statusMessageRequested("Saved bake recipe: " + chosen, 5000);
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "Save Recipe Failed", QString::fromUtf8(ex.what()));
+    }
+}
+
+void ModelStudioWidget::OnLoadBakeRecipe() {
+    if (!vfs_) {
+        return;
+    }
+
+    const std::filesystem::path start_dir = workspace_output_dir_.empty()
+                                                ? (std::filesystem::current_path() / "recipes")
+                                                : (workspace_output_dir_ / "recipes");
+    const QString chosen = QFileDialog::getOpenFileName(
+        this,
+        "Load Actor Bake Recipe",
+        std::filesystem::exists(start_dir) ? PathToQString(start_dir) : QString{},
+        "Dequake Actor Recipe (*.dqrecipe.json *.json);;All Files (*.*)");
+    if (chosen.isEmpty()) {
+        return;
+    }
+
+    try {
+        const auto recipe = models::ActorBakeRecipe::LoadFromFile(std::filesystem::path(chosen.toStdU16String()));
+        if (recipe.primary_path.empty()) {
+            QMessageBox::warning(this, "Invalid Recipe", "Recipe has no primary model path.");
+            return;
+        }
+
+        ClearHeadVariantCombo();
+        markers_.clear();
+        RebuildMarkersTable();
+
+        viewport_->BeginBatchUpdate();
+        viewport_->ClearAllSlots();
+
+        const bool ok = LoadModelIntoSlot(ModelSlot::Primary, recipe.primary_path, false, {}, true);
+        if (ok) {
+            if (!recipe.upper_path.empty() && vfs_->Exists(recipe.upper_path)) {
+                LoadModelIntoSlot(ModelSlot::Upper, recipe.upper_path, false, {}, true);
+            }
+            if (!recipe.head_path.empty() && vfs_->Exists(recipe.head_path)) {
+                LoadModelIntoSlot(ModelSlot::Head, recipe.head_path, false,
+                                  SlotAttachment{ recipe.head_joint, recipe.head_offset }, true);
+            }
+            if (!recipe.weapon_path.empty() && vfs_->Exists(recipe.weapon_path)) {
+                LoadModelIntoSlot(ModelSlot::Weapon, recipe.weapon_path, false,
+                                  SlotAttachment{ recipe.weapon_joint, recipe.weapon_offset }, true);
+            }
+
+            // Для Quake 4 догружаем внешние .md5anim, упомянутые в рецепте
+            if (auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+                primary && primary->format == models::ModelFormat::Md5) {
+                const auto all_anims = models::ModelLoader::FindExternalMd5Animations(*vfs_, primary->source_virtual_path);
+                const std::string prefix = vfs_->FindMountPrefix(primary->source_virtual_path);
+                for (const auto& m : recipe.anims) {
+                    if (m.primary_clip.empty() || FindClipIndexByName(*primary, m.primary_clip) >= 0) {
+                        continue;
+                    }
+                    for (const auto& ap : all_anims) {
+                        if (util::EqualsIgnoreCase(util::FileStem(ap), m.primary_clip)) {
+                            try {
+                                if (auto clip = models::ModelLoader::LoadExternalMd5Animation(
+                                        *vfs_, primary->source_virtual_path, ap, prefix)) {
+                                    primary->animations.push_back(std::move(*clip));
+                                }
+                            } catch (...) {}
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        viewport_->EndBatchUpdate(true);
+
+        if (ok) {
+            SelectSlotSkinByPath(ModelSlot::Primary, recipe.primary_skin_path);
+            SelectSlotSkinByPath(ModelSlot::Upper, recipe.upper_skin_path);
+            SelectSlotSkinByPath(ModelSlot::Head, recipe.head_skin_path);
+            SelectSlotSkinByPath(ModelSlot::Weapon, recipe.weapon_skin_path);
+
+            scale_spin_->setValue(recipe.scale);
+            z_offset_spin_->setValue(recipe.z_offset);
+            yaw_spin_->setValue(recipe.yaw_offset_deg);
+
+            RefreshSlotInfoUi();
+            RefreshAnimationControls();
+            RefreshExternalMd5List();
+            SyncBakePanel(false);
+            bake_panel_->ApplyRecipeToUi(recipe);
+            OnPreviewBakeSlot(models::ActorAnimSlot::Stand);
+
+            emit statusMessageRequested("Loaded bake recipe: " + chosen, 5000);
+        }
+    } catch (const std::exception& ex) {
+        QMessageBox::warning(this, "Load Recipe Failed", QString::fromUtf8(ex.what()));
+    }
+}
+
 void ModelStudioWidget::OnCopyMissingShaders() {
     const auto all_diags = viewport_->CollectMaterialDiagnostics();
     QStringList missing;
@@ -1246,6 +1701,7 @@ void ModelStudioWidget::OnLoadExternalMd5Anim() {
         const int new_idx = static_cast<int>(primary->animations.size());
         primary->animations.push_back(std::move(*clip));
         RefreshAnimationControls();
+        SyncBakePanel(false);
 
         const int combo_idx = primary_clip_combo_->findData(new_idx);
         if (combo_idx >= 0) {
@@ -1345,7 +1801,7 @@ void ModelStudioWidget::ExportMarkersJson() {
 
     const QString default_dir = workspace_output_dir_.empty()
                                     ? QString{}
-                                    : QString::fromStdU16String(workspace_output_dir_.u16string());
+                                    : PathToQString(workspace_output_dir_);
     const QString path = QFileDialog::getSaveFileName(
         this, "Export Animation Table (JSON)", default_dir, "JSON Files (*.json)");
     if (path.isEmpty()) {
@@ -1357,7 +1813,8 @@ void ModelStudioWidget::ExportMarkersJson() {
     root["format"] = FormatDisplayName(primary->format);
     root["calibration"] = {
         { "scale", viewport_->ModelScale() },
-        { "z_offset", viewport_->ModelZOffset() }
+        { "z_offset", viewport_->ModelZOffset() },
+        { "yaw_offset_deg", viewport_->ModelYawOffset() }
     };
 
     nlohmann::json clips_arr = nlohmann::json::array();
@@ -1401,7 +1858,7 @@ void ModelStudioWidget::ExportMarkersCppHeader() {
 
     const QString default_dir = workspace_output_dir_.empty()
                                     ? QString{}
-                                    : QString::fromStdU16String(workspace_output_dir_.u16string());
+                                    : PathToQString(workspace_output_dir_);
     const QString path = QFileDialog::getSaveFileName(
         this, "Export Quake II C++ Animation Header", default_dir, "C++ Headers (*.hpp *.h)");
     if (path.isEmpty()) {
@@ -1414,7 +1871,8 @@ void ModelStudioWidget::ExportMarkersCppHeader() {
     ss << "// Generated by Dequake Studio\n"
        << "// Source model: " << primary->source_virtual_path << "\n"
        << "// Calibration: scale=" << viewport_->ModelScale()
-       << ", z_offset=" << viewport_->ModelZOffset() << "\n\n"
+       << ", z_offset=" << viewport_->ModelZOffset()
+       << ", yaw=" << viewport_->ModelYawOffset() << "\n\n"
        << "#pragma once\n\n";
 
     for (const auto& c : primary->animations) {
@@ -1462,7 +1920,7 @@ int ModelStudioWidget::FindClipIndexByName(
     const models::ModelAsset& asset,
     std::string_view name) noexcept {
     for (std::size_t i = 0; i < asset.animations.size(); ++i) {
-        if (asset.animations[i].name == name) {
+        if (util::EqualsIgnoreCase(asset.animations[i].name, name)) {
             return static_cast<int>(i);
         }
     }

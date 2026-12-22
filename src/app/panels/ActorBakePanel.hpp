@@ -1,0 +1,100 @@
+#pragma once
+
+#include "models/ActorBakeRecipe.hpp"
+#include "models/ModelTypes.hpp"
+
+#include <array>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QWidget>
+
+namespace dequake::app {
+
+struct BakeSceneStats {
+    std::size_t body_vertices = 0;
+    std::size_t body_triangles = 0;
+    std::size_t weapon_vertices = 0;
+    std::size_t weapon_triangles = 0;
+    bool has_primary = false;
+    bool has_upper = false;
+    bool has_weapon = false;
+};
+
+class ActorBakePanel final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit ActorBakePanel(QWidget* parent = nullptr);
+
+    // Обновляет списки клипов, статистику геометрии и (опционально) заполняет таблицу рецептом
+    void UpdateSceneContext(
+        const models::ModelAsset* primary,
+        const models::ModelAsset* upper,
+        const BakeSceneStats& stats,
+        const models::ActorBakeRecipe* recipe_override = nullptr);
+
+    // Применяет готовый рецепт (после Auto-Fill или загрузки *.dqrecipe.json)
+    void ApplyRecipeToUi(const models::ActorBakeRecipe& recipe);
+
+    // Переносит значения UI (actor_id, настройки экспорта, 8 строк анимаций) поверх базового рецепта
+    void FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) const;
+
+    models::BakedSlotMapping MappingForSlot(models::ActorAnimSlot slot) const;
+    void SetAttackFireFrame(int relative_frame);
+
+signals:
+    void autoFitQ2BoxRequested();
+    void autoFillClipsRequested();
+    void previewSlotRequested(models::ActorAnimSlot slot);
+    void useCurrentFrameForFireRequested();
+    void loadRecipeRequested();
+    void saveRecipeRequested();
+    void bakeMd2Requested();
+
+private:
+    struct RowUi {
+        QComboBox* primary_clip = nullptr;
+        QComboBox* upper_clip = nullptr;
+        QSpinBox* frames_spin = nullptr;
+        QPushButton* preview_btn = nullptr;
+    };
+
+    void BuildUi();
+    void PopulateClipCombos(const models::ModelAsset* primary, const models::ModelAsset* upper);
+    void RefreshBudgetSummary();
+
+    BakeSceneStats stats_;
+    std::vector<std::string> primary_clip_names_;
+    std::vector<std::string> upper_clip_names_;
+
+    QLineEdit* actor_id_edit_ = nullptr;
+    QLineEdit* display_name_edit_ = nullptr;
+
+    QComboBox* weapon_mode_combo_ = nullptr;
+    QComboBox* atlas_size_combo_ = nullptr;
+    QSpinBox* max_verts_spin_ = nullptr;
+    QLabel* budget_label_ = nullptr;
+
+    QPushButton* auto_fit_btn_ = nullptr;
+    QPushButton* auto_fill_btn_ = nullptr;
+
+    QTableWidget* anim_table_ = nullptr;
+    std::array<RowUi, models::kActorAnimSlotCount> rows_{};
+
+    QSpinBox* attack_fire_frame_spin_ = nullptr;
+    QPushButton* use_current_frame_btn_ = nullptr;
+
+    QPushButton* load_recipe_btn_ = nullptr;
+    QPushButton* save_recipe_btn_ = nullptr;
+    QPushButton* bake_md2_btn_ = nullptr;
+};
+
+} // namespace dequake::app

@@ -1,0 +1,447 @@
+#include "ActorBakePanel.hpp"
+#include "util/StringUtil.hpp"
+
+#include <algorithm>
+
+#include <QAbstractItemView>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QVBoxLayout>
+
+namespace dequake::app {
+
+namespace {
+
+QString ToQString(std::string_view sv) {
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+void SelectComboByClipName(QComboBox* combo, std::string_view clip_name) {
+    if (!combo) {
+        return;
+    }
+    QSignalBlocker blocker(combo);
+    if (clip_name.empty()) {
+        combo->setCurrentIndex(0);
+        return;
+    }
+    for (int i = 1; i < combo->count(); ++i) {
+        if (util::EqualsIgnoreCase(combo->itemData(i).toString().toStdString(), clip_name)) {
+            combo->setCurrentIndex(i);
+            return;
+        }
+    }
+    // Если клип из загруженного рецепта отсутствует в текущем списке — добавляем его явно
+    const QString q = ToQString(clip_name);
+    combo->addItem(q + " (missing)", q);
+    combo->setCurrentIndex(combo->count() - 1);
+}
+
+} // namespace
+
+ActorBakePanel::ActorBakePanel(QWidget* parent)
+    : QWidget(parent) {
+    BuildUi();
+    RefreshBudgetSummary();
+}
+
+void ActorBakePanel::BuildUi() {
+    auto* outer_layout = new QVBoxLayout(this);
+    outer_layout->setContentsMargins(0, 0, 0, 0);
+
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    outer_layout->addWidget(scroll);
+
+    auto* content = new QWidget(scroll);
+    auto* layout = new QVBoxLayout(content);
+    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setSpacing(8);
+
+    // --- 1. Идентификация актёра ---
+    auto* id_group = new QGroupBox("Actor Identity (misc_actor_<id>)", content);
+    auto* id_form = new QFormLayout(id_group);
+    id_form->setSpacing(4);
+
+    actor_id_edit_ = new QLineEdit(id_group);
+    actor_id_edit_->setPlaceholderText("e.g. rtcw_deathshead1, q3_sarge, q4_marine");
+    id_form->addRow("Actor ID:", actor_id_edit_);
+
+    display_name_edit_ = new QLineEdit(id_group);
+    display_name_edit_->setPlaceholderText("Optional display name...");
+    id_form->addRow("Name:", display_name_edit_);
+    layout->addWidget(id_group);
+
+    // --- 2. Настройки запекания и бюджет MD2 ---
+    auto* cfg_group = new QGroupBox("MD2 Export & Budget", content);
+    auto* cfg_layout = new QVBoxLayout(cfg_group);
+    cfg_layout->setSpacing(6);
+
+    auto* cfg_form = new QFormLayout();
+    cfg_form->setSpacing(4);
+
+    weapon_mode_combo_ = new QComboBox(cfg_group);
+    weapon_mode_combo_->addItem("Bake into body", static_cast<int>(models::ActorWeaponExportMode::BakeIntoBody));
+    weapon_mode_combo_->addItem("Separate VWeap (model2)", static_cast<int>(models::ActorWeaponExportMode::SeparateVWeap));
+    weapon_mode_combo_->addItem("None (unarmed)", static_cast<int>(models::ActorWeaponExportMode::None));
+    cfg_form->addRow("Weapon:", weapon_mode_combo_);
+
+    auto* tex_row = new QHBoxLayout();
+    atlas_size_combo_ = new QComboBox(cfg_group);
+    atlas_size_combo_->addItem("512 x 512", 512);
+    atlas_size_combo_->addItem("1024 x 1024", 1024);
+    atlas_size_combo_->addItem("2048 x 2048", 2048);
+    atlas_size_combo_->setCurrentIndex(1);
+    tex_row->addWidget(atlas_size_combo_, 1);
+
+    tex_row->addWidget(new QLabel("Max V:", cfg_group));
+    max_verts_spin_ = new QSpinBox(cfg_group);
+    max_verts_spin_->setRange(256, models::ActorBakeRecipe::kMd2MaxVertices);
+    max_verts_spin_->setSingleStep(128);
+    max_verts_spin_->setValue(models::ActorBakeRecipe::kMd2MaxVertices);
+    max_verts_spin_->setToolTip("Classic MD2 hard limit is 2048 vertices (higher meshes will be decimated on bake)");
+    tex_row->addWidget(max_verts_spin_);
+    cfg_form->addRow("Atlas:", tex_row);
+    cfg_layout->addLayout(cfg_form);
+
+    budget_label_ = new QLabel("Load a model to inspect MD2 budget", cfg_group);
+    budget_label_->setWordWrap(true);
+    cfg_layout->addWidget(budget_label_);
+
+    auto* quick_row = new QHBoxLayout();
+    auto_fit_btn_ = new QPushButton("Auto-Fit Q2 Box", cfg_group);
+    auto_fit_btn_->setToolTip("Compute scale and Z offset so assembled character fits Q2 32x32x56 hitbox");
+    auto_fill_btn_ = new QPushButton("Auto-Fill Clips", cfg_group);
+    auto_fill_btn_->setToolTip("Automatically map 8 states for Q3 / RTCW / Q4 (loads .md5anim if needed) / Q2");
+    quick_row->addWidget(auto_fit_btn_);
+    quick_row->addWidget(auto_fill_btn_);
+    cfg_layout->addLayout(quick_row);
+    layout->addWidget(cfg_group);
+
+    // --- 3. Таблица 8 состояний анимации ---
+    auto* anim_group = new QGroupBox("Baked Animation States (8 Slots)", content);
+    auto* anim_layout = new QVBoxLayout(anim_group);
+    anim_layout->setSpacing(6);
+
+    anim_table_ = new QTableWidget(static_cast<int>(models::kActorAnimSlotCount), 5, anim_group);
+    anim_table_->setHorizontalHeaderLabels({ "State", "Primary Clip", "Upper Clip", "Fr", "" });
+    anim_table_->verticalHeader()->setVisible(false);
+    anim_table_->setSelectionMode(QAbstractItemView::NoSelection);
+    anim_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    anim_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    anim_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    anim_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    anim_table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    anim_table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
+    anim_table_->setColumnWidth(4, 30);
+    anim_table_->setMinimumHeight(248);
+
+    for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
+        const auto slot = static_cast<models::ActorAnimSlot>(i);
+        const int r = static_cast<int>(i);
+        anim_table_->setRowHeight(r, 28);
+
+        auto* state_item = new QTableWidgetItem(ToQString(models::ActorAnimSlotLabel(slot)));
+        anim_table_->setItem(r, 0, state_item);
+
+        auto* prim_cb = new QComboBox(anim_table_);
+        prim_cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        prim_cb->setMinimumContentsLength(8);
+        anim_table_->setCellWidget(r, 1, prim_cb);
+
+        auto* upper_cb = new QComboBox(anim_table_);
+        upper_cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        upper_cb->setMinimumContentsLength(8);
+        anim_table_->setCellWidget(r, 2, upper_cb);
+
+        auto* frames_sp = new QSpinBox(anim_table_);
+        frames_sp->setRange(0, 64);
+        frames_sp->setValue(models::DefaultFrameCountForSlot(slot));
+        frames_sp->setFixedWidth(48);
+        anim_table_->setCellWidget(r, 3, frames_sp);
+
+        auto* prev_btn = new QPushButton(QString::fromUtf8("▶"), anim_table_);
+        prev_btn->setFixedSize(26, 22);
+        prev_btn->setToolTip("Preview this animation state in 3D viewport");
+        anim_table_->setCellWidget(r, 4, prev_btn);
+
+        rows_[i] = RowUi{ prim_cb, upper_cb, frames_sp, prev_btn };
+
+        connect(prim_cb, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
+        connect(frames_sp, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
+            const int atk_frames = rows_[static_cast<std::size_t>(models::ActorAnimSlot::Attack)].frames_spin->value();
+            if (attack_fire_frame_spin_) {
+                attack_fire_frame_spin_->setMaximum(std::max(0, atk_frames - 1));
+            }
+            RefreshBudgetSummary();
+        });
+        connect(prev_btn, &QPushButton::clicked, this, [this, slot]() {
+            emit previewSlotRequested(slot);
+        });
+    }
+    anim_layout->addWidget(anim_table_);
+
+    auto* fire_row = new QHBoxLayout();
+    fire_row->addWidget(new QLabel("Attack fire frame:", anim_group));
+    attack_fire_frame_spin_ = new QSpinBox(anim_group);
+    attack_fire_frame_spin_->setRange(0, 63);
+    attack_fire_frame_spin_->setValue(2);
+    attack_fire_frame_spin_->setToolTip("Relative frame index inside Attack clip where weapon fires");
+    fire_row->addWidget(attack_fire_frame_spin_);
+
+    use_current_frame_btn_ = new QPushButton("Use Current Frame", anim_group);
+    use_current_frame_btn_->setToolTip("Map current viewport playback position to Attack fire frame");
+    fire_row->addWidget(use_current_frame_btn_, 1);
+    anim_layout->addLayout(fire_row);
+    layout->addWidget(anim_group);
+
+    // --- 4. Сохранение рецепта и запекание ---
+    auto* io_row = new QHBoxLayout();
+    load_recipe_btn_ = new QPushButton("Load Recipe...", content);
+    save_recipe_btn_ = new QPushButton("Save Recipe...", content);
+    io_row->addWidget(load_recipe_btn_);
+    io_row->addWidget(save_recipe_btn_);
+    layout->addLayout(io_row);
+
+    bake_md2_btn_ = new QPushButton("Bake to MD2... (Stage M3)", content);
+    bake_md2_btn_->setEnabled(false);
+    bake_md2_btn_->setToolTip("MD2 ModelBaker & TextureAtlasPacker will be wired in Stage M3");
+    layout->addWidget(bake_md2_btn_);
+    layout->addStretch(1);
+
+    scroll->setWidget(content);
+
+    // --- Сигналы ---
+    connect(weapon_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
+    connect(max_verts_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { RefreshBudgetSummary(); });
+
+    connect(auto_fit_btn_, &QPushButton::clicked, this, &ActorBakePanel::autoFitQ2BoxRequested);
+    connect(auto_fill_btn_, &QPushButton::clicked, this, &ActorBakePanel::autoFillClipsRequested);
+    connect(use_current_frame_btn_, &QPushButton::clicked, this, &ActorBakePanel::useCurrentFrameForFireRequested);
+    connect(load_recipe_btn_, &QPushButton::clicked, this, &ActorBakePanel::loadRecipeRequested);
+    connect(save_recipe_btn_, &QPushButton::clicked, this, &ActorBakePanel::saveRecipeRequested);
+    connect(bake_md2_btn_, &QPushButton::clicked, this, &ActorBakePanel::bakeMd2Requested);
+}
+
+void ActorBakePanel::PopulateClipCombos(
+    const models::ModelAsset* primary,
+    const models::ModelAsset* upper) {
+    primary_clip_names_.clear();
+    upper_clip_names_.clear();
+
+    if (primary) {
+        primary_clip_names_.reserve(primary->animations.size());
+        for (const auto& c : primary->animations) {
+            primary_clip_names_.push_back(c.name);
+        }
+    }
+    if (upper) {
+        upper_clip_names_.reserve(upper->animations.size());
+        for (const auto& c : upper->animations) {
+            upper_clip_names_.push_back(c.name);
+        }
+    }
+
+    const bool has_upper = (upper != nullptr);
+    anim_table_->setColumnHidden(2, !has_upper);
+
+    for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
+        auto& row = rows_[i];
+        const QString prev_prim = row.primary_clip->currentData().toString();
+        const QString prev_upper = row.upper_clip->currentData().toString();
+
+        {
+            QSignalBlocker b(row.primary_clip);
+            row.primary_clip->clear();
+            row.primary_clip->addItem("<none>", QString{});
+            for (const auto& name : primary_clip_names_) {
+                const QString q = QString::fromStdString(name);
+                row.primary_clip->addItem(q, q);
+            }
+            row.primary_clip->setEnabled(primary != nullptr);
+        }
+
+        {
+            QSignalBlocker b(row.upper_clip);
+            row.upper_clip->clear();
+            row.upper_clip->addItem("<none>", QString{});
+            for (const auto& name : upper_clip_names_) {
+                const QString q = QString::fromStdString(name);
+                row.upper_clip->addItem(q, q);
+            }
+            row.upper_clip->setEnabled(has_upper);
+        }
+
+        if (!prev_prim.isEmpty()) {
+            SelectComboByClipName(row.primary_clip, prev_prim.toStdString());
+        }
+        if (has_upper && !prev_upper.isEmpty()) {
+            SelectComboByClipName(row.upper_clip, prev_upper.toStdString());
+        }
+        row.preview_btn->setEnabled(primary != nullptr);
+    }
+}
+
+void ActorBakePanel::UpdateSceneContext(
+    const models::ModelAsset* primary,
+    const models::ModelAsset* upper,
+    const BakeSceneStats& stats,
+    const models::ActorBakeRecipe* recipe_override) {
+    stats_ = stats;
+    PopulateClipCombos(primary, upper);
+
+    if (recipe_override) {
+        ApplyRecipeToUi(*recipe_override);
+    } else if (!primary) {
+        actor_id_edit_->clear();
+        display_name_edit_->clear();
+    }
+
+    const bool has_model = (primary != nullptr);
+    auto_fit_btn_->setEnabled(has_model);
+    auto_fill_btn_->setEnabled(has_model);
+    use_current_frame_btn_->setEnabled(has_model);
+    save_recipe_btn_->setEnabled(has_model);
+
+    RefreshBudgetSummary();
+}
+
+void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
+    actor_id_edit_->setText(QString::fromStdString(recipe.actor_id));
+    display_name_edit_->setText(QString::fromStdString(recipe.display_name));
+
+    {
+        QSignalBlocker b1(weapon_mode_combo_);
+        const int widx = weapon_mode_combo_->findData(static_cast<int>(recipe.weapon_mode));
+        if (widx >= 0) {
+            weapon_mode_combo_->setCurrentIndex(widx);
+        }
+    }
+    {
+        QSignalBlocker b2(atlas_size_combo_);
+        const int aidx = atlas_size_combo_->findData(recipe.atlas_size);
+        if (aidx >= 0) {
+            atlas_size_combo_->setCurrentIndex(aidx);
+        }
+    }
+    {
+        QSignalBlocker b3(max_verts_spin_);
+        max_verts_spin_->setValue(std::clamp(recipe.max_vertices, 256, models::ActorBakeRecipe::kMd2MaxVertices));
+    }
+
+    for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
+        const auto& m = recipe.anims[i];
+        SelectComboByClipName(rows_[i].primary_clip, m.primary_clip);
+        SelectComboByClipName(rows_[i].upper_clip, m.upper_clip);
+        {
+            QSignalBlocker bf(rows_[i].frames_spin);
+            rows_[i].frames_spin->setValue(std::clamp(m.target_frames, 0, 64));
+        }
+    }
+
+    const auto& atk = recipe.anims[static_cast<std::size_t>(models::ActorAnimSlot::Attack)];
+    {
+        QSignalBlocker bf(attack_fire_frame_spin_);
+        attack_fire_frame_spin_->setMaximum(std::max(0, atk.target_frames - 1));
+        attack_fire_frame_spin_->setValue(std::clamp(atk.fire_frame, 0, std::max(0, atk.target_frames - 1)));
+    }
+
+    RefreshBudgetSummary();
+}
+
+void ActorBakePanel::FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) const {
+    in_out_recipe.actor_id = actor_id_edit_->text().trimmed().toStdString();
+    in_out_recipe.display_name = display_name_edit_->text().trimmed().toStdString();
+    in_out_recipe.weapon_mode =
+        static_cast<models::ActorWeaponExportMode>(weapon_mode_combo_->currentData().toInt());
+    in_out_recipe.atlas_size = atlas_size_combo_->currentData().toInt();
+    in_out_recipe.max_vertices = max_verts_spin_->value();
+
+    for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
+        const auto slot = static_cast<models::ActorAnimSlot>(i);
+        auto& dst = in_out_recipe.anims[i];
+        dst.primary_clip = rows_[i].primary_clip->currentData().toString().toStdString();
+        dst.upper_clip = rows_[i].upper_clip->currentData().toString().toStdString();
+        dst.target_frames = rows_[i].frames_spin->value();
+        dst.fps = 10;
+        dst.loop = models::DefaultLoopForSlot(slot);
+        dst.fire_frame = (slot == models::ActorAnimSlot::Attack) ? attack_fire_frame_spin_->value() : -1;
+    }
+}
+
+models::BakedSlotMapping ActorBakePanel::MappingForSlot(models::ActorAnimSlot slot) const {
+    const auto idx = static_cast<std::size_t>(slot);
+    models::BakedSlotMapping m;
+    if (idx < models::kActorAnimSlotCount) {
+        m.primary_clip = rows_[idx].primary_clip->currentData().toString().toStdString();
+        m.upper_clip = rows_[idx].upper_clip->currentData().toString().toStdString();
+        m.target_frames = rows_[idx].frames_spin->value();
+        m.fps = 10;
+        m.loop = models::DefaultLoopForSlot(slot);
+        m.fire_frame = (slot == models::ActorAnimSlot::Attack) ? attack_fire_frame_spin_->value() : -1;
+    }
+    return m;
+}
+
+void ActorBakePanel::SetAttackFireFrame(int relative_frame) {
+    const int max_f = std::max(0, rows_[static_cast<std::size_t>(models::ActorAnimSlot::Attack)].frames_spin->value() - 1);
+    attack_fire_frame_spin_->setMaximum(max_f);
+    attack_fire_frame_spin_->setValue(std::clamp(relative_frame, 0, max_f));
+}
+
+void ActorBakePanel::RefreshBudgetSummary() {
+    if (!stats_.has_primary) {
+        budget_label_->setText("<span style='color:#9aa4b2;'>No primary model loaded</span>");
+        return;
+    }
+
+    const auto wmode = static_cast<models::ActorWeaponExportMode>(weapon_mode_combo_->currentData().toInt());
+    const bool include_wep = stats_.has_weapon && (wmode == models::ActorWeaponExportMode::BakeIntoBody);
+
+    const std::size_t verts = stats_.body_vertices + (include_wep ? stats_.weapon_vertices : 0U);
+    const std::size_t tris = stats_.body_triangles + (include_wep ? stats_.weapon_triangles : 0U);
+
+    int total_frames = 0;
+    int mapped_slots = 0;
+    for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
+        const bool has_clip = !rows_[i].primary_clip->currentData().toString().isEmpty();
+        const int f = rows_[i].frames_spin->value();
+        if (has_clip && f > 0) {
+            total_frames += f;
+            ++mapped_slots;
+        }
+    }
+
+    const std::size_t limit_v = static_cast<std::size_t>(max_verts_spin_->value());
+    const bool over_verts = (verts > limit_v);
+    const bool over_tris = (tris > static_cast<std::size_t>(models::ActorBakeRecipe::kMd2MaxTriangles));
+
+    QString status;
+    if (over_verts || over_tris) {
+        status = QString("<span style='color:#ffb84d;'><b>OVER MD2 LIMIT</b> (auto-decimate on bake)</span>");
+    } else {
+        status = QString("<span style='color:#4ec970;'><b>MD2 LIMIT OK</b></span>");
+    }
+
+    QString wep_note;
+    if (stats_.has_weapon && wmode == models::ActorWeaponExportMode::SeparateVWeap) {
+        wep_note = QString(" | VWeap: %1v/%2t").arg(stats_.weapon_vertices).arg(stats_.weapon_triangles);
+    }
+
+    budget_label_->setText(
+        QString("Mesh: <b>%1</b> verts / <b>%2</b> tris%3<br>"
+                "States: %4/8 mapped | Baked frames: <b>%5</b> | %6")
+            .arg(verts)
+            .arg(tris)
+            .arg(wep_note)
+            .arg(mapped_slots)
+            .arg(total_frames)
+            .arg(status));
+}
+
+} // namespace dequake::app

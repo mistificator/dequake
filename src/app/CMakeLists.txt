@@ -9,6 +9,8 @@ add_executable(dequake_studio
     ViewportWidget.cpp
     ModelViewportWidget.hpp
     ModelViewportWidget.cpp
+    panels/ActorBakePanel.hpp
+    panels/ActorBakePanel.cpp
     panels/EntityInspectorDock.hpp
     panels/EntityInspectorDock.cpp
     panels/GlobalRemapDialog.hpp

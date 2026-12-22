@@ -1,8 +1,8 @@
 #include "ModelViewportWidget.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <limits>
 
@@ -14,6 +14,8 @@
 
 #include <glm/common.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/matrix.hpp>
+#include <glm/trigonometric.hpp>
 
 namespace dequake::app {
 
@@ -21,19 +23,6 @@ namespace {
 
 constexpr std::size_t SlotIdx(ModelSlot s) noexcept {
     return static_cast<std::size_t>(s);
-}
-
-bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
 }
 
 void ExpandBoundsTransformed(
@@ -260,6 +249,41 @@ std::shared_ptr<models::ModelAsset> ModelViewportWidget::SlotAsset(ModelSlot slo
     return slots_[SlotIdx(slot)].asset;
 }
 
+SlotAttachment ModelViewportWidget::SlotAttachmentOf(ModelSlot slot) const noexcept {
+    return slots_[SlotIdx(slot)].attachment;
+}
+
+bool ModelViewportWidget::ComputeAssembledLocalBounds(glm::vec3& out_min, glm::vec3& out_max) const noexcept {
+    const auto& primary = slots_[SlotIdx(ModelSlot::Primary)];
+    if (!primary.asset) {
+        return false;
+    }
+
+    const glm::mat4 inv_root = glm::inverse(primary.world_transform);
+    glm::vec3 bmin(std::numeric_limits<float>::max());
+    glm::vec3 bmax(std::numeric_limits<float>::lowest());
+    bool has_any = false;
+
+    // Учитываем тело, торс и голову (без оружия, чтобы длинный ствол не занижал рост бойца)
+    static constexpr std::array<ModelSlot, 3> kBodySlots = {
+        ModelSlot::Primary, ModelSlot::Upper, ModelSlot::Head
+    };
+    for (const auto s : kBodySlots) {
+        const auto& st = slots_[SlotIdx(s)];
+        if (!st.asset) {
+            continue;
+        }
+        const glm::mat4 local_xform = inv_root * st.world_transform;
+        ExpandBoundsTransformed(st.asset->bounds_min, st.asset->bounds_max, local_xform, bmin, bmax, has_any);
+    }
+
+    if (has_any) {
+        out_min = bmin;
+        out_max = bmax;
+    }
+    return has_any;
+}
+
 std::vector<SlotMaterialDiagnostic> ModelViewportWidget::CollectMaterialDiagnostics() const {
     std::vector<SlotMaterialDiagnostic> out;
     if (!gl_initialized_) {
@@ -468,6 +492,12 @@ void ModelViewportWidget::SetModelZOffset(float z_offset) {
     update();
 }
 
+void ModelViewportWidget::SetModelYawOffset(float yaw_deg) {
+    model_yaw_offset_deg_ = std::clamp(yaw_deg, -180.0f, 180.0f);
+    UpdateSlotTransforms();
+    update();
+}
+
 void ModelViewportWidget::AutoAdjustFloorForPrimary() {
     const auto& primary = slots_[SlotIdx(ModelSlot::Primary)];
     if (!primary.asset) {
@@ -598,7 +628,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
         return exact_tag;
     }
     for (const auto& [tname, mat] : parent_slot.pose.tag_transforms) {
-        if (EqualsIgnoreCase(tname, joint_or_tag_name)) {
+        if (util::EqualsIgnoreCase(tname, joint_or_tag_name)) {
             return mat;
         }
     }
@@ -607,7 +637,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
     const auto& xforms = parent_slot.pose.node_model_transforms;
     if (nodes.size() == xforms.size()) {
         for (std::size_t i = 0; i < nodes.size(); ++i) {
-            if (EqualsIgnoreCase(nodes[i].name, joint_or_tag_name)) {
+            if (util::EqualsIgnoreCase(nodes[i].name, joint_or_tag_name)) {
                 return xforms[i];
             }
         }
@@ -619,6 +649,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
 void ModelViewportWidget::UpdateSlotTransforms() {
     const glm::mat4 root =
         glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, model_z_offset_)) *
+        glm::rotate(glm::mat4(1.0f), glm::radians(model_yaw_offset_deg_), glm::vec3(0.0f, 0.0f, 1.0f)) *
         glm::scale(glm::mat4(1.0f), glm::vec3(model_scale_));
 
     auto& primary = slots_[SlotIdx(ModelSlot::Primary)];

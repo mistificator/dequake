@@ -75,6 +75,8 @@ add_library(dequake_core STATIC
     textures/TextureLoader.hpp
     textures/TextureLoader.cpp
     models/ModelTypes.hpp
+    models/ActorBakeRecipe.hpp
+    models/ActorBakeRecipe.cpp
     models/AssimpVfsIOSystem.hpp
     models/AssimpVfsIOSystem.cpp
     models/AssimpModelLoader.hpp

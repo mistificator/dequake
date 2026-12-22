@@ -1,9 +1,11 @@
 #pragma once
 
 #include "ModelViewportWidget.hpp"
+#include "models/ActorBakeRecipe.hpp"
 #include "models/Q3AnimConfig.hpp"
 #include "models/Q3SkinParser.hpp"
 #include "models/Q4AssemblyResolver.hpp"
+#include "panels/ActorBakePanel.hpp"
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
@@ -65,6 +67,8 @@ private:
     void BuildUi();
     void PopulateModelList();
     std::string SelectedBrowserModelPath() const;
+    std::string CurrentSlotSkinPath(ModelSlot slot) const;
+    void SelectSlotSkinByPath(ModelSlot slot, std::string_view skin_virtual_path);
 
     std::shared_ptr<textures::TextureLoader> GetOrCreateTextureLoader(const std::string& prefix);
     std::shared_ptr<models::Q4AssemblyResolver> GetOrCreateQ4Resolver(const std::string& prefix);
@@ -88,6 +92,15 @@ private:
     void RefreshAnimationControls();
     void RefreshExternalMd5List();
     void RefreshMaterialDiagnostics();
+    void SyncBakePanel(bool reset_recipe);
+    models::ActorBakeRecipe BuildRecipeFromCurrentScene() const;
+
+    void OnAutoFitQ2Box();
+    void OnAutoFillBakeClips();
+    void OnPreviewBakeSlot(models::ActorAnimSlot slot);
+    void OnUseCurrentFrameForFire();
+    void OnSaveBakeRecipe();
+    void OnLoadBakeRecipe();
     void OnCopyMissingShaders();
     void OnLoadExternalMd5Anim();
 
@@ -105,7 +118,7 @@ private:
     std::vector<vfs::FileEntry> all_models_;
     bool prefer_hd_textures_ = true;
 
-    // Кэш загрузчиков на сессию VFS (чтобы не перепарсивать .mtr / .def / .shader / colormap.pcx)
+    // Кэш загрузчиков на сессию VFS
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> tex_loader_cache_;
     std::unordered_map<std::string, std::shared_ptr<models::Q4AssemblyResolver>> q4_resolver_cache_;
 
@@ -137,6 +150,7 @@ private:
     std::vector<HeadVariantOption> head_variant_options_;
     QDoubleSpinBox* scale_spin_ = nullptr;
     QDoubleSpinBox* z_offset_spin_ = nullptr;
+    QDoubleSpinBox* yaw_spin_ = nullptr;
 
     // Вкладка 2: Animations & Markers
     QComboBox* primary_clip_combo_ = nullptr;
@@ -151,6 +165,9 @@ private:
     QCheckBox* show_missing_only_check_ = nullptr;
     QTableWidget* materials_table_ = nullptr;
     std::size_t last_missing_material_count_ = 0;
+
+    // Вкладка 4: Bake / Export
+    ActorBakePanel* bake_panel_ = nullptr;
 };
 
 } // namespace dequake::app
