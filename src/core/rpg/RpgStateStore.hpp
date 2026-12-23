@@ -146,8 +146,8 @@ public:
         const std::filesystem::path& base_save_path,
         std::string& out_payload_json);
 
-    // Генерация окна журнала Quake II (SVC_LAYOUT): page 0 = Quest Log, page 1 = Inventory & Stats
-    std::string BuildQuake2JournalLayout(int page) const;
+    // bg_kind: 0 = inventory (фоллбэк), 1 = полноэкранный из dlg_panel, 2 = выделенный dequake/journal_bg
+    std::string BuildQuake2JournalLayout(int page, int bg_kind = 1) const;
 
     std::string FormatStatusReport() const;
 

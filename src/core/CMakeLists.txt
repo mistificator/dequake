@@ -27,6 +27,8 @@ add_library(dequake_patch_runtime STATIC
     rpg/dequake_rpg_bridge.cpp
     rpg/dequake_dialogue_bridge.h
     rpg/dequake_dialogue_bridge.cpp
+    rpg/dequake_game_runtime.h
+    rpg/dequake_game_runtime.cpp
 )
 
 add_library(dequake::patch_runtime ALIAS dequake_patch_runtime)

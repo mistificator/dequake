@@ -418,14 +418,14 @@ int dequake_rpg_journal_page_count(void) {
     return dequake::rpg::RpgStateStore::kJournalPageCount;
 }
 
-size_t dequake_rpg_build_journal_layout(int page, char* out_buf, size_t out_buf_size) {
+size_t dequake_rpg_build_journal_layout(int page, int bg_kind, char* out_buf, size_t out_buf_size) {
     if (!out_buf || out_buf_size == 0) {
         return 0;
     }
     out_buf[0] = '\0';
     try {
         const std::string layout =
-            dequake::rpg::RpgStateStore::Global().BuildQuake2JournalLayout(page);
+            dequake::rpg::RpgStateStore::Global().BuildQuake2JournalLayout(page, bg_kind);
         if (layout.empty()) {
             return 0;
         }

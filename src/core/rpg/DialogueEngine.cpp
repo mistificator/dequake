@@ -546,6 +546,39 @@ std::vector<std::string> DialogueEngine::ValidateAsset(const DialogueAsset& asse
     return issues;
 }
 
+std::string DialogueEngine::ResolveSpeakerName(
+    std::string_view dialogue_id,
+    std::string_view start_node_override,
+    std::string_view npc_id,
+    const std::vector<std::filesystem::path>& search_dirs,
+    const RpgStateStore& store) {
+    const auto file_path = FindDialogueFile(dialogue_id, search_dirs);
+    if (file_path.empty()) {
+        return {};
+    }
+
+    const auto loaded = LoadFromFile(file_path, dialogue_id);
+    if (!loaded) {
+        return {};
+    }
+
+    std::string node_id = util::ToLowerTrimmed(start_node_override);
+    if (node_id.empty() && !npc_id.empty()) {
+        if (const auto* st = store.FindNpc(npc_id); st && !st->dialogue_node.empty()) {
+            node_id = util::ToLowerTrimmed(st->dialogue_node);
+        }
+    }
+    if (node_id.empty() || !loaded->nodes.contains(node_id)) {
+        node_id = loaded->start_node;
+    }
+
+    if (const auto it = loaded->nodes.find(node_id);
+        it != loaded->nodes.end() && !it->second.speaker.empty()) {
+        return it->second.speaker;
+    }
+    return loaded->default_speaker;
+}
+
 void DialogueEngine::ExecuteActions(
     const std::vector<DialogueAction>& actions,
     const DialogueSession& session,

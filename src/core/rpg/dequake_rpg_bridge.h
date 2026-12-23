@@ -93,7 +93,7 @@ int dequake_rpg_load_level_file(const char* base_save_filename);
 
 /* Генератор SVC_LAYOUT для внутриигрового журнала квестов (F1 / journal) */
 int    dequake_rpg_journal_page_count(void);
-size_t dequake_rpg_build_journal_layout(int page, char* out_buf, size_t out_buf_size);
+size_t dequake_rpg_build_journal_layout(int page, int bg_kind, char* out_buf, size_t out_buf_size);
 
 /* Текстовая сводка для консольной команды dq_rpg status */
 char* dequake_rpg_format_status(void);

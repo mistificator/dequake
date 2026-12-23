@@ -762,11 +762,11 @@ bool RpgStateStore::LoadSidecarFile(
     return !out_payload_json.empty();
 }
 
-std::string RpgStateStore::BuildQuake2JournalLayout(int page) const {
+std::string RpgStateStore::BuildQuake2JournalLayout(int page, int bg_kind) const {
     const int p = ((page % kJournalPageCount) + kJournalPageCount) % kJournalPageCount;
 
     std::string layout;
-    layout.reserve(768U);
+    layout.reserve(896U);
 
     auto append_checked = [&](const std::string& chunk) {
         if (layout.size() + chunk.size() < kMaxSafeLayoutBytes) {
@@ -774,17 +774,46 @@ std::string RpgStateStore::BuildQuake2JournalLayout(int page) const {
         }
     };
 
-    // Стандартная панель Quake II 256x192 (внутреннее поле: x 44..276, y 24..170)
-    append_checked("xv 32 yv 8 picn inventory ");
+    auto center_xv = [](std::size_t chars) noexcept -> int {
+        return 160 - static_cast<int>(chars) * 4;
+    };
 
+    // 1. Полноэкранная подложка (перекрывает 4:3, 16:9 и 21:9)
+    if (bg_kind == 2) {
+        append_checked("xv -160 yv 0 picn dequake/journal_bg ");
+    } else if (bg_kind == 1) {
+        // Три перекрывающиеся полосы 640x112 закрывают всю высоту 0..240 без зазоров
+        append_checked("xv -160 yv 0 picn dequake/dlg_panel ");
+        append_checked("xv -160 yv 108 picn dequake/dlg_panel ");
+        append_checked("xv -160 yv 128 picn dequake/dlg_panel ");
+    } else {
+        append_checked("xv 32 yv 8 picn inventory ");
+    }
+
+    // 2. Шапка вкладок
     if (p == 0) {
-        // --- Страница 1/2: Журнал квестов ---
-        std::string hdr = "QUEST LOG (1/2)";
-        if (!current_map_.empty()) {
-            hdr += " [" + SanitizeLayoutText(current_map_, 10U) + "]";
-        }
-        append_checked("xv 44 yv 24 string2 \"" + SanitizeLayoutText(hdr, 28U) + "\" ");
+        append_checked("xv 20 yv 12 string2 \"[1] QUEST LOG\" ");
+        append_checked("xv 144 yv 12 string \"[2] INVENTORY & STATS\" ");
+    } else {
+        append_checked("xv 20 yv 12 string \"[1] QUEST LOG\" ");
+        append_checked("xv 144 yv 12 string2 \"[2] INVENTORY & STATS\" ");
+    }
 
+    int active_cnt = 0;
+    int done_cnt = 0;
+    for (const auto& [_, q] : quests_) {
+        if (q.status == RpgQuestStatus::Active) ++active_cnt;
+        else if (q.status == RpgQuestStatus::Completed) ++done_cnt;
+    }
+
+    std::string sub_hdr = "LOCATION: " +
+                          (current_map_.empty() ? std::string("unknown") : SanitizeLayoutText(current_map_, 12U)) +
+                          "   ACTIVE: " + std::to_string(active_cnt) +
+                          "   DONE: " + std::to_string(done_cnt);
+    append_checked("xv 20 yv 24 string \"" + SanitizeLayoutText(sub_hdr, 38U) + "\" ");
+
+    // 3. Основная рабочая область (yv 42 .. yv 212)
+    if (p == 0) {
         std::vector<const RpgQuestEntry*> sorted_quests;
         sorted_quests.reserve(quests_.size());
         for (const auto& [_, q] : quests_) {
@@ -792,93 +821,110 @@ std::string RpgStateStore::BuildQuake2JournalLayout(int page) const {
                 sorted_quests.push_back(&q);
             }
         }
-        std::sort(sorted_quests.begin(), sorted_quests.end(), [](const RpgQuestEntry* a, const RpgQuestEntry* b) {
-            const int oa = QuestStatusSortOrder(a->status);
-            const int ob = QuestStatusSortOrder(b->status);
-            if (oa != ob) return oa < ob;
-            return a->id < b->id;
-        });
+        std::sort(sorted_quests.begin(), sorted_quests.end(),
+                  [](const RpgQuestEntry* a, const RpgQuestEntry* b) {
+                      const int oa = QuestStatusSortOrder(a->status);
+                      const int ob = QuestStatusSortOrder(b->status);
+                      if (oa != ob) return oa < ob;
+                      return a->id < b->id;
+                  });
 
-        int y = 40;
+        int y = 44;
         if (sorted_quests.empty()) {
-            append_checked("xv 44 yv 48 string \"No active quests yet.\" ");
-            append_checked("xv 44 yv 62 string \"Talk to NPCs on the map.\" ");
+            const std::string empty1 = "No active quests recorded yet.";
+            const std::string empty2 = "Talk to NPCs on the map to receive tasks.";
+            append_checked("xv " + std::to_string(center_xv(empty1.size())) +
+                           " yv 96 string2 \"" + empty1 + "\" ");
+            append_checked("xv " + std::to_string(center_xv(empty2.size())) +
+                           " yv 112 string \"" + empty2 + "\" ");
         } else {
             for (const RpgQuestEntry* q : sorted_quests) {
-                if (y > 152) {
+                if (y > 198) {
                     break;
                 }
                 const char* cmd = (q->status == RpgQuestStatus::Active) ? "string2" : "string";
-                const std::string line =
-                    std::string(QuestStatusTag(q->status)) + " " +
-                    SanitizeLayoutText(q->title.empty() ? q->id : q->title, 22U);
-                append_checked("xv 44 yv " + std::to_string(y) + " " + cmd + " \"" + line + "\" ");
+                std::string title_line = std::string(QuestStatusTag(q->status)) + " " +
+                                         SanitizeLayoutText(q->title.empty() ? q->id : q->title, 28U);
+                if (q->stage > 0) {
+                    title_line += " #" + std::to_string(q->stage);
+                }
+                append_checked("xv 20 yv " + std::to_string(y) + " " + cmd + " \"" +
+                               SanitizeLayoutText(title_line, 38U) + "\" ");
                 y += 10;
 
-                if (!q->summary.empty() && y <= 156) {
-                    const std::string sub = "  " + SanitizeLayoutText(q->summary, 26U);
-                    append_checked("xv 44 yv " + std::to_string(y) + " string \"" + sub + "\" ");
-                    y += 10;
+                if (!q->summary.empty() && y <= 204) {
+                    const std::string clean_sum = SanitizeLayoutText(q->summary, 70U);
+                    constexpr std::size_t kLineW = 35U;
+                    if (clean_sum.size() <= kLineW) {
+                        append_checked("xv 28 yv " + std::to_string(y) +
+                                       " string \"" + clean_sum + "\" ");
+                        y += 10;
+                    } else {
+                        std::size_t split = clean_sum.rfind(' ', kLineW);
+                        if (split == std::string::npos || split < 12U) {
+                            split = kLineW;
+                        }
+                        const std::string l1 = clean_sum.substr(0, split);
+                        std::string l2 = clean_sum.substr(split);
+                        while (!l2.empty() && l2.front() == ' ') {
+                            l2.erase(l2.begin());
+                        }
+                        if (l2.size() > kLineW) {
+                            l2.resize(kLineW - 3U);
+                            l2 += "...";
+                        }
+                        append_checked("xv 28 yv " + std::to_string(y) + " string \"" + l1 + "\" ");
+                        y += 9;
+                        if (!l2.empty() && y <= 206) {
+                            append_checked("xv 28 yv " + std::to_string(y) + " string \"" + l2 + "\" ");
+                            y += 10;
+                        }
+                    }
                 }
-                y += 3;
+                y += 5;
             }
         }
     } else {
-        // --- Страница 2/2: RPG-инвентарь и переменные ---
-        append_checked("xv 44 yv 24 string2 \"RPG INVENTORY & STATS (2/2)\" ");
-
+        // Страница 2: Инвентарь (левая колонка) и Статы / Репутация (правая колонка)
         std::vector<std::pair<std::string, std::int32_t>> items(inventory_.begin(), inventory_.end());
-        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
-        });
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        int y = 40;
-        append_checked("xv 44 yv " + std::to_string(y) + " string2 \"Items:\" ");
-        y += 11;
-
+        append_checked("xv 20 yv 44 string2 \"RPG ITEMS:\" ");
+        int y_left = 58;
         if (items.empty()) {
-            append_checked("xv 44 yv " + std::to_string(y) + " string \"  (none)\" ");
-            y += 12;
+            append_checked("xv 24 yv 58 string \"(empty)\" ");
         } else {
-            int shown = 0;
             for (const auto& [item_id, cnt] : items) {
-                if (y > 106 || shown >= 5) {
-                    break;
-                }
-                const std::string line =
-                    "  " + SanitizeLayoutText(item_id, 20U) + " x" + std::to_string(cnt);
-                append_checked("xv 44 yv " + std::to_string(y) + " string \"" + line + "\" ");
-                y += 10;
-                ++shown;
+                if (y_left > 204) break;
+                const std::string line = SanitizeLayoutText(item_id, 14U) + " x" + std::to_string(cnt);
+                append_checked("xv 24 yv " + std::to_string(y_left) + " string \"" + line + "\" ");
+                y_left += 11;
             }
-            y += 4;
         }
 
         std::vector<std::pair<std::string, std::int32_t>> sorted_vars(vars_.begin(), vars_.end());
-        std::sort(sorted_vars.begin(), sorted_vars.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
-        });
+        std::sort(sorted_vars.begin(), sorted_vars.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        if (y <= 146) {
-            append_checked("xv 44 yv " + std::to_string(y) + " string2 \"Stats / Rep:\" ");
-            y += 11;
-            if (sorted_vars.empty()) {
-                append_checked("xv 44 yv " + std::to_string(y) + " string \"  (none)\" ");
-            } else {
-                for (const auto& [k, v] : sorted_vars) {
-                    if (y > 156) {
-                        break;
-                    }
-                    const std::string line =
-                        "  " + SanitizeLayoutText(k, 18U) + ": " + std::to_string(v);
-                    append_checked("xv 44 yv " + std::to_string(y) + " string \"" + line + "\" ");
-                    y += 10;
-                }
+        append_checked("xv 176 yv 44 string2 \"STATS / REP:\" ");
+        int y_right = 58;
+        if (sorted_vars.empty()) {
+            append_checked("xv 180 yv 58 string \"(none)\" ");
+        } else {
+            for (const auto& [k, v] : sorted_vars) {
+                if (y_right > 204) break;
+                const std::string line = SanitizeLayoutText(k, 12U) + ": " + std::to_string(v);
+                append_checked("xv 180 yv " + std::to_string(y_right) + " string \"" + line + "\" ");
+                y_right += 11;
             }
         }
     }
 
-    append_checked("xv 44 yv 170 string \"Wheel: Page | F1/Tab: Close\" ");
+    // 4. Нижняя подсказка по центру
+    const std::string footer = "1-2 | Wheel / A-D: Page | F1 / Tab: Close";
+    append_checked("xv " + std::to_string(center_xv(footer.size())) +
+                   " yv 224 string \"" + footer + "\" ");
+
     return layout;
 }
 

@@ -58,6 +58,14 @@ public:
     // Проверяет граф диалога (наличие start_node, битые ссылки next, недостижимые узлы)
     static std::vector<std::string> ValidateAsset(const DialogueAsset& asset);
 
+    // Возвращает отображаемое имя (speaker) с учётом текущего узла диалога (для HUD-подсказки)
+    static std::string ResolveSpeakerName(
+        std::string_view dialogue_id,
+        std::string_view start_node_override,
+        std::string_view npc_id,
+        const std::vector<std::filesystem::path>& search_dirs,
+        const RpgStateStore& store);
+
     // Открывает диалог в сессии, выбирает стартовый узел и выполняет его on_enter действия
     static bool OpenSession(
         DialogueSession& session,
