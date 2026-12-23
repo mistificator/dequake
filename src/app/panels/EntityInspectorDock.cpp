@@ -1,5 +1,6 @@
 #include "EntityInspectorDock.hpp"
 #include "patches/PatchKeys.h"
+#include "util/ParseUtil.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -173,7 +174,6 @@ void EntityInspectorDock::BuildUi() {
     props_layout->setContentsMargins(4, 4, 4, 4);
     props_layout->setSpacing(5);
 
-    // Класс сущности
     auto* cls_row = new QHBoxLayout();
     cls_row->addWidget(new QLabel("Class:", props_tab));
     class_combo_ = new QComboBox(props_tab);
@@ -184,7 +184,6 @@ void EntityInspectorDock::BuildUi() {
     cls_row->addWidget(class_combo_, 1);
     props_layout->addLayout(cls_row);
 
-    // Поведение NPC + Immortal
     auto* npc_row = new QHBoxLayout();
     npc_row->addWidget(new QLabel("NPC:", props_tab));
     npc_disposition_combo_ = new QComboBox(props_tab);
@@ -217,6 +216,20 @@ void EntityInspectorDock::BuildUi() {
     app_row->addWidget(actor_weapon_combo_, 1);
     actor_appearance_widget_->setVisible(false);
     props_layout->addWidget(actor_appearance_widget_);
+
+    // Мультискин для запечённых актёров (models/dequake/*/actor.dqmodel.json -> skin 0..N)
+    baked_skin_widget_ = new QWidget(props_tab);
+    auto* bskin_row = new QHBoxLayout(baked_skin_widget_);
+    bskin_row->setContentsMargins(0, 0, 0, 0);
+    bskin_row->setSpacing(4);
+    bskin_row->addWidget(new QLabel("Baked Skin:", baked_skin_widget_));
+    baked_skin_combo_ = new QComboBox(baked_skin_widget_);
+    baked_skin_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    baked_skin_combo_->setMinimumContentsLength(12);
+    baked_skin_combo_->setToolTip("Select multi-skin index (skin / ent->s.skinnum) baked into tris.md2");
+    bskin_row->addWidget(baked_skin_combo_, 1);
+    baked_skin_widget_->setVisible(false);
+    props_layout->addWidget(baked_skin_widget_);
 
     // Секция RPG (NPC ID, Dialogue, Spawn If)
     rpg_widget_ = new QWidget(props_tab);
@@ -273,7 +286,6 @@ void EntityInspectorDock::BuildUi() {
     properties_table_->setSelectionMode(QAbstractItemView::SingleSelection);
     props_layout->addWidget(properties_table_, 1);
 
-    // Строка добавления / изменения произвольного ключа
     auto* add_prop_row = new QHBoxLayout();
     add_key_combo_ = new QComboBox(props_tab);
     add_key_combo_->setEditable(true);
@@ -315,7 +327,6 @@ void EntityInspectorDock::BuildUi() {
     add_prop_row->addWidget(del_prop_btn_);
     props_layout->addLayout(add_prop_row);
 
-    // Действия над выбранной сущностью
     auto* action_row1 = new QHBoxLayout();
     move_here_btn_ = new QPushButton("Move Here", props_tab);
     snap_floor_btn_ = new QPushButton("Snap Floor", props_tab);
@@ -499,6 +510,12 @@ void EntityInspectorDock::BuildUi() {
         } else {
             emit propertySetRequested(selected_entity_index_, DEQ_KEY_MODEL2, val);
         }
+    });
+
+    connect(baked_skin_combo_, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
+        if (read_only_ || selected_entity_index_ <= 0 || idx < 0) return;
+        const int skin_idx = baked_skin_combo_->itemData(idx).toInt();
+        emit propertySetRequested(selected_entity_index_, DEQ_KEY_SKIN, QString::number(skin_idx));
     });
 
     // RPG-поля
@@ -685,6 +702,12 @@ void EntityInspectorDock::BuildUi() {
 
 void EntityInspectorDock::SetPlayerModelCatalog(const models::PlayerModelCatalog& catalog) {
     player_catalog_ = catalog;
+    PopulateActorAppearanceControls(FindEntityByIndex(selected_entity_index_));
+}
+
+void EntityInspectorDock::SetBakedActorSkins(
+    std::unordered_map<std::string, std::vector<std::string>> skins_by_key) {
+    baked_actor_skins_ = std::move(skins_by_key);
     PopulateActorAppearanceControls(FindEntityByIndex(selected_entity_index_));
 }
 
@@ -917,6 +940,8 @@ void EntityInspectorDock::PopulateSelectedPanels(const bsp::Entity* entity) {
             QString s = QString("Model: %1").arg(QString::fromStdString(box->model_path));
             if (!box->player_skin.empty()) {
                 s += QString("  |  Skin: %1").arg(QString::fromStdString(box->player_skin));
+            } else if (box->skin_index > 0) {
+                s += QString("  |  Skin #%1").arg(box->skin_index);
             }
             model_status_label_->setText(s);
         } else if (box->model_state == config::EntityModelState::Missing) {
@@ -994,19 +1019,55 @@ void EntityInspectorDock::PopulateNpcControls(const bsp::Entity* entity) {
 void EntityInspectorDock::PopulateActorAppearanceControls(const bsp::Entity* entity) {
     QSignalBlocker b1(actor_skin_combo_);
     QSignalBlocker b2(actor_weapon_combo_);
+    QSignalBlocker b3(baked_skin_combo_);
     actor_skin_combo_->clear();
     actor_weapon_combo_->clear();
+    baked_skin_combo_->clear();
+    actor_appearance_widget_->setVisible(false);
+    baked_skin_widget_->setVisible(false);
 
-    if (!entity || entity->index <= 0 || !IsActorClassname(entity->classname)) {
-        actor_appearance_widget_->setVisible(false);
+    if (!entity || entity->index <= 0) {
+        return;
+    }
+
+    // 1. Проверяем мультискины запечённого актёра (из actor.dqmodel.json)
+    const std::vector<std::string>* baked_skins = nullptr;
+    const std::string lower_cls = util::ToLowerAscii(entity->classname);
+    if (const auto it = baked_actor_skins_.find(lower_cls); it != baked_actor_skins_.end()) {
+        baked_skins = &it->second;
+    } else if (const auto prop_model = entity->FindProperty(DEQ_KEY_MODEL); prop_model && !prop_model->empty()) {
+        const std::string norm_m = util::NormalizeVirtualPath(*prop_model);
+        if (const auto it2 = baked_actor_skins_.find(norm_m); it2 != baked_actor_skins_.end()) {
+            baked_skins = &it2->second;
+        }
+    }
+
+    if (baked_skins && baked_skins->size() > 1U) {
+        baked_skin_widget_->setVisible(true);
+        for (std::size_t i = 0; i < baked_skins->size(); ++i) {
+            baked_skin_combo_->addItem(
+                QString("%1: %2").arg(i).arg(QString::fromStdString((*baked_skins)[i])),
+                static_cast<int>(i));
+        }
+        int cur_skin_num = 0;
+        if (const auto sk = entity->FindProperty(DEQ_KEY_SKIN); sk && !sk->empty()) {
+            if (const auto parsed = util::ParseInt(*sk); parsed && *parsed >= 0) {
+                cur_skin_num = *parsed;
+            }
+        }
+        const int bidx = baked_skin_combo_->findData(cur_skin_num);
+        baked_skin_combo_->setCurrentIndex(bidx >= 0 ? bidx : 0);
+        return;
+    }
+
+    // 2. Стандартные модели игроков players/* (CS_PLAYERSKINS + VWeap)
+    if (!IsActorClassname(entity->classname)) {
         return;
     }
 
     const std::string model_folder = ExtractActorModelFolder(*entity);
     const models::PlayerModelInfo* pm = player_catalog_.FindByName(model_folder);
     if (!pm) {
-        // Запечённый актёр (models/dequake/*) использует свой атлас, а не CS_PLAYERSKINS
-        actor_appearance_widget_->setVisible(false);
         return;
     }
 
@@ -1329,6 +1390,7 @@ void EntityInspectorDock::UpdateEditButtonsState(const bsp::Entity* entity) {
     npc_immortal_check_->setEnabled(is_non_world);
     actor_skin_combo_->setEnabled(is_non_world);
     actor_weapon_combo_->setEnabled(is_non_world);
+    baked_skin_combo_->setEnabled(is_non_world);
 
     rpg_npc_id_edit_->setEnabled(is_non_world);
     rpg_npc_id_apply_btn_->setEnabled(is_non_world);

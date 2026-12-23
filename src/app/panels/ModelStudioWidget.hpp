@@ -106,6 +106,8 @@ private:
     void OnSaveBakeRecipe();
     void OnLoadBakeRecipe();
     void OnBakeMd2();
+    void OnCaptureCurrentSkinVariant();
+    void OnRenderPortrait();
     void OnCopyMissingShaders();
     void OnLoadExternalMd5Anim();
 

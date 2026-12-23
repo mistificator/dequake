@@ -43,6 +43,9 @@ public:
     void ApplyRecipeToUi(const models::ActorBakeRecipe& recipe);
     void FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) const;
 
+    void AddSkinVariant(models::ActorSkinVariant variant);
+    std::string CurrentActorId() const;
+
     models::BakedSlotMapping MappingForSlot(models::ActorAnimSlot slot) const;
     void SetAttackFireFrame(int relative_frame);
 
@@ -51,8 +54,10 @@ signals:
     void autoFillClipsRequested();
     void previewSlotRequested(models::ActorAnimSlot slot);
     void useCurrentFrameForFireRequested();
+    void captureCurrentSkinVariantRequested();
     void loadRecipeRequested();
     void saveRecipeRequested();
+    void renderPortraitRequested();
     void bakeMd2Requested();
 
 private:
@@ -66,11 +71,15 @@ private:
 
     void BuildUi();
     void PopulateClipCombos(const models::ModelAsset* primary, const models::ModelAsset* upper);
+    void RebuildSkinVariantsTable();
+    void OnAddTintVariantDialog();
+    void OnRemoveSelectedSkinVariant();
     void RefreshBudgetSummary();
 
     BakeSceneStats stats_;
     std::vector<std::string> primary_clip_names_;
     std::vector<std::string> upper_clip_names_;
+    std::vector<models::ActorSkinVariant> skin_variants_;
 
     QLineEdit* actor_id_edit_ = nullptr;
     QLineEdit* display_name_edit_ = nullptr;
@@ -84,6 +93,12 @@ private:
     QPushButton* auto_fit_btn_ = nullptr;
     QPushButton* auto_fill_btn_ = nullptr;
 
+    // Секция мультискинов (skinnum 1..N)
+    QTableWidget* skin_variants_table_ = nullptr;
+    QPushButton* add_current_skin_btn_ = nullptr;
+    QPushButton* add_tint_skin_btn_ = nullptr;
+    QPushButton* remove_skin_btn_ = nullptr;
+
     QTableWidget* anim_table_ = nullptr;
     std::array<RowUi, models::kActorAnimSlotCount> rows_{};
 
@@ -92,6 +107,7 @@ private:
 
     QPushButton* load_recipe_btn_ = nullptr;
     QPushButton* save_recipe_btn_ = nullptr;
+    QPushButton* render_portrait_btn_ = nullptr;
     QPushButton* bake_md2_btn_ = nullptr;
 };
 

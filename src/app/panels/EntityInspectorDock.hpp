@@ -30,6 +30,7 @@ public:
     explicit EntityInspectorDock(QWidget* parent = nullptr);
 
     void SetPlayerModelCatalog(const models::PlayerModelCatalog& catalog);
+    void SetBakedActorSkins(std::unordered_map<std::string, std::vector<std::string>> skins_by_key);
     void SetAvailableDialogues(std::vector<std::string> dialogue_ids);
 
     void SetSceneState(const patches::AppliedEntitySet& applied,
@@ -94,6 +95,7 @@ private:
     bsp::EntityLogicGraph graph_;
     config::EntityDefRegistry registry_;
     models::PlayerModelCatalog player_catalog_;
+    std::unordered_map<std::string, std::vector<std::string>> baked_actor_skins_;
     std::vector<std::string> available_dialogues_;
     bool read_only_ = false;
     int selected_entity_index_ = -1;
@@ -114,7 +116,7 @@ private:
     int links_tab_index_ = -1;
     int patch_tab_index_ = -1;
 
-    // Вкладка 1: Properties + класс + NPC + внешний вид актёра + RPG
+    // Вкладка 1: Properties + класс + NPC + внешний вид актёра + мультискин + RPG
     QTableWidget* properties_table_ = nullptr;
     QComboBox* class_combo_ = nullptr;
     QComboBox* npc_disposition_combo_ = nullptr;
@@ -122,6 +124,8 @@ private:
     QWidget* actor_appearance_widget_ = nullptr;
     QComboBox* actor_skin_combo_ = nullptr;
     QComboBox* actor_weapon_combo_ = nullptr;
+    QWidget* baked_skin_widget_ = nullptr;
+    QComboBox* baked_skin_combo_ = nullptr;
 
     QWidget* rpg_widget_ = nullptr;
     QLineEdit* rpg_npc_id_edit_ = nullptr;

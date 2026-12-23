@@ -47,6 +47,9 @@ struct ModelBakeResult {
     std::filesystem::path manifest_path;    // .../actor.dqmodel.json
     std::filesystem::path recipe_path;      // .../<actor_id>.dqrecipe.json
 
+    std::vector<std::string> skin_names;              // Имена всех запечённых скинов (0 = "default", 1..N = варианты)
+    std::vector<std::filesystem::path> skin_files;    // Сохраненные HD-файлы скинов (skin.png, skin_1.png, ...)
+
     models::Md2WriteStats body_stats;
     models::Md2WriteStats weapon_stats;
     bool has_separate_weapon = false;

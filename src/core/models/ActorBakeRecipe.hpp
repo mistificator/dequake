@@ -59,13 +59,24 @@ struct BakedSlotMapping {
     bool loop = true;
 };
 
+// Дополнительный скин (skinnum = 1, 2, ...) для мультискинового запечённого tris.md2
+struct ActorSkinVariant {
+    std::string name;              // Метка варианта ("red", "officer", "wounded" и т.д.)
+    std::string primary_skin_path; // Пусто -> использовать базовый primary_skin_path рецепта
+    std::string upper_skin_path;
+    std::string head_skin_path;
+    std::string weapon_skin_path;
+    glm::vec3 tint_rgb{ 1.0f, 1.0f, 1.0f }; // Цветовой множитель атласа (1,1,1 = без перекраски)
+    float saturation = 1.0f;                // Насыщенность (0.0..2.0; 1.0 = оригинал)
+};
+
 struct Q2CalibrationEstimate {
     float scale = 1.0f;
     float z_offset = 0.0f;
 };
 
 struct ActorBakeRecipe {
-    static constexpr int kSchemaVersion = 1;
+    static constexpr int kSchemaVersion = 2;
     static constexpr int kMd2MaxVertices = 2048;
     static constexpr int kMd2MaxTriangles = 4096;
     static constexpr float kQ2TargetActorHeight = 55.0f;
@@ -79,11 +90,14 @@ struct ActorBakeRecipe {
     std::string head_path;
     std::string weapon_path;
 
-    // Применённые .skin (Q3 / RTCW)
+    // Применённые .skin (Q3 / RTCW) для базового скина (skinnum = 0)
     std::string primary_skin_path;
     std::string upper_skin_path;
     std::string head_skin_path;
     std::string weapon_skin_path;
+
+    // Дополнительные скины (skinnum = 1..N) для одного tris.md2
+    std::vector<ActorSkinVariant> skin_variants;
 
     // Параметры стыковки слотов
     std::string head_joint;

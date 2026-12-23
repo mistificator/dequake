@@ -6,6 +6,7 @@
 #include "panels/GlobalRemapDialog.hpp"
 #include "patches/PatchKeys.h"
 #include "textures/TextureLoader.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -128,6 +129,45 @@ std::vector<std::string> DiscoverDialoguesInVfs(const vfs::VirtualFileSystem& vf
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
+}
+
+std::unordered_map<std::string, std::vector<std::string>> DiscoverBakedActorSkinsInVfs(
+    const vfs::VirtualFileSystem& vfs) {
+    std::unordered_map<std::string, std::vector<std::string>> out;
+
+    for (const auto& entry : vfs.FindByExtension(".json")) {
+        if (!entry.virtual_path.ends_with("/actor.dqmodel.json")) {
+            continue;
+        }
+        const auto text = vfs.ReadText(entry.virtual_path);
+        if (!text) {
+            continue;
+        }
+        const auto j = nlohmann::json::parse(*text, nullptr, false);
+        if (j.is_discarded() || !j.is_object() || !j.contains("skins") || !j["skins"].is_array()) {
+            continue;
+        }
+
+        std::vector<std::string> names;
+        for (const auto& item : j["skins"]) {
+            if (!item.is_object()) continue;
+            names.push_back(item.value("name", "skin_" + std::to_string(names.size())));
+        }
+        if (names.empty()) {
+            continue;
+        }
+
+        const std::string cls = util::ToLowerTrimmed(j.value("classname", std::string{}));
+        const std::string model = util::NormalizeVirtualPath(j.value("model", std::string{}));
+        if (!cls.empty()) {
+            out[cls] = names;
+        }
+        if (!model.empty()) {
+            out[model] = names;
+        }
+    }
+
+    return out;
 }
 
 render::SkyboxConfig ExtractSkyboxConfig(const std::vector<bsp::Entity>& entities) {
@@ -821,6 +861,7 @@ std::size_t MainWindow::RefreshVfsCatalogs() {
     const std::size_t discovered = entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
     entity_inspector_dock_->SetPlayerModelCatalog(player_catalog_);
     entity_inspector_dock_->SetAvailableDialogues(DiscoverDialoguesInVfs(vfs_));
+    entity_inspector_dock_->SetBakedActorSkins(DiscoverBakedActorSkinsInVfs(vfs_));
     return discovered;
 }
 

@@ -236,7 +236,6 @@ void CalibrateMappingTiming(
     const int ideal_at_10fps = std::max(2, static_cast<int>(std::lround(dur_sec * 10.0)));
     mapping.target_frames = std::clamp(ideal_at_10fps, 2, max_f);
 
-    // Сохраняем реальную длительность 1:1 (если 6-секундный idle сжат в 32 кадра -> 5 FPS)
     const int real_fps = static_cast<int>(std::lround(static_cast<double>(mapping.target_frames) / dur_sec));
     mapping.fps = std::clamp(real_fps, 2, 15);
 
@@ -557,6 +556,26 @@ ActorBakeRecipe ActorBakeRecipe::LoadFromFile(const std::filesystem::path& file_
         if (sl.contains("weapon_offset")) r.weapon_offset = ReadVec3(sl["weapon_offset"], r.weapon_offset);
     }
 
+    if (root.contains("skin_variants") && root["skin_variants"].is_array()) {
+        for (const auto& item : root["skin_variants"]) {
+            if (!item.is_object()) continue;
+            ActorSkinVariant var;
+            var.name              = item.value("name", std::string{});
+            var.primary_skin_path = item.value("primary_skin", std::string{});
+            var.upper_skin_path   = item.value("upper_skin", std::string{});
+            var.head_skin_path    = item.value("head_skin", std::string{});
+            var.weapon_skin_path  = item.value("weapon_skin", std::string{});
+            if (item.contains("tint_rgb")) {
+                var.tint_rgb = glm::clamp(ReadVec3(item["tint_rgb"], var.tint_rgb), glm::vec3(0.0f), glm::vec3(2.0f));
+            }
+            var.saturation = std::clamp(item.value("saturation", 1.0f), 0.0f, 2.0f);
+            if (var.name.empty()) {
+                var.name = "skin_" + std::to_string(r.skin_variants.size() + 1U);
+            }
+            r.skin_variants.push_back(std::move(var));
+        }
+    }
+
     if (root.contains("calibration") && root["calibration"].is_object()) {
         const auto& cal = root["calibration"];
         r.scale          = cal.value("scale", 1.0f);
@@ -619,6 +638,22 @@ void ActorBakeRecipe::SaveToFile(const std::filesystem::path& file_path) const {
         { "weapon_joint",  weapon_joint },
         { "weapon_offset", { weapon_offset.x, weapon_offset.y, weapon_offset.z } }
     };
+
+    if (!skin_variants.empty()) {
+        nlohmann::json sv_arr = nlohmann::json::array();
+        for (const auto& v : skin_variants) {
+            sv_arr.push_back({
+                { "name",         v.name },
+                { "primary_skin", v.primary_skin_path },
+                { "upper_skin",   v.upper_skin_path },
+                { "head_skin",    v.head_skin_path },
+                { "weapon_skin",  v.weapon_skin_path },
+                { "tint_rgb",     { v.tint_rgb.x, v.tint_rgb.y, v.tint_rgb.z } },
+                { "saturation",   v.saturation }
+            });
+        }
+        root["skin_variants"] = std::move(sv_arr);
+    }
 
     root["calibration"] = {
         { "scale",          scale },

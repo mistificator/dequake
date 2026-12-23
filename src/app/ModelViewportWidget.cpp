@@ -1,8 +1,8 @@
 #include "ModelViewportWidget.hpp"
-#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <limits>
 
@@ -14,7 +14,6 @@
 
 #include <glm/common.hpp>
 #include <glm/gtc/matrix_transform.hpp>
-#include <glm/matrix.hpp>
 #include <glm/trigonometric.hpp>
 
 namespace dequake::app {
@@ -23,6 +22,19 @@ namespace {
 
 constexpr std::size_t SlotIdx(ModelSlot s) noexcept {
     return static_cast<std::size_t>(s);
+}
+
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void ExpandBoundsTransformed(
@@ -169,6 +181,41 @@ void ModelViewportWidget::SetSlotAttachment(ModelSlot slot, const SlotAttachment
     }
 }
 
+SlotAttachment ModelViewportWidget::SlotAttachmentOf(ModelSlot slot) const noexcept {
+    return slots_[SlotIdx(slot)].attachment;
+}
+
+bool ModelViewportWidget::ComputeAssembledLocalBounds(glm::vec3& out_min, glm::vec3& out_max) const noexcept {
+    const auto& primary = slots_[SlotIdx(ModelSlot::Primary)];
+    if (!primary.asset) {
+        return false;
+    }
+
+    const glm::mat4 inv_root = glm::inverse(primary.world_transform);
+    glm::vec3 bmin(std::numeric_limits<float>::max());
+    glm::vec3 bmax(std::numeric_limits<float>::lowest());
+    bool has_any = false;
+
+    // Учитываем тело, торс и голову (без оружия, чтобы длинный ствол не занижал рост бойца)
+    static constexpr std::array<ModelSlot, 3> kBodySlots = {
+        ModelSlot::Primary, ModelSlot::Upper, ModelSlot::Head
+    };
+    for (const auto s : kBodySlots) {
+        const auto& st = slots_[SlotIdx(s)];
+        if (!st.asset) {
+            continue;
+        }
+        const glm::mat4 local_xform = inv_root * st.world_transform;
+        ExpandBoundsTransformed(st.asset->bounds_min, st.asset->bounds_max, local_xform, bmin, bmax, has_any);
+    }
+
+    if (has_any) {
+        out_min = bmin;
+        out_max = bmax;
+    }
+    return has_any;
+}
+
 void ModelViewportWidget::ClearSlot(ModelSlot slot) {
     auto& st = slots_[SlotIdx(slot)];
     if (!in_batch_update_ && gl_initialized_ && st.gpu_id != render::kInvalidModelId) {
@@ -247,41 +294,6 @@ void ModelViewportWidget::ReloadAllTextures(bool prefer_hd) {
 
 std::shared_ptr<models::ModelAsset> ModelViewportWidget::SlotAsset(ModelSlot slot) const noexcept {
     return slots_[SlotIdx(slot)].asset;
-}
-
-SlotAttachment ModelViewportWidget::SlotAttachmentOf(ModelSlot slot) const noexcept {
-    return slots_[SlotIdx(slot)].attachment;
-}
-
-bool ModelViewportWidget::ComputeAssembledLocalBounds(glm::vec3& out_min, glm::vec3& out_max) const noexcept {
-    const auto& primary = slots_[SlotIdx(ModelSlot::Primary)];
-    if (!primary.asset) {
-        return false;
-    }
-
-    const glm::mat4 inv_root = glm::inverse(primary.world_transform);
-    glm::vec3 bmin(std::numeric_limits<float>::max());
-    glm::vec3 bmax(std::numeric_limits<float>::lowest());
-    bool has_any = false;
-
-    // Учитываем тело, торс и голову (без оружия, чтобы длинный ствол не занижал рост бойца)
-    static constexpr std::array<ModelSlot, 3> kBodySlots = {
-        ModelSlot::Primary, ModelSlot::Upper, ModelSlot::Head
-    };
-    for (const auto s : kBodySlots) {
-        const auto& st = slots_[SlotIdx(s)];
-        if (!st.asset) {
-            continue;
-        }
-        const glm::mat4 local_xform = inv_root * st.world_transform;
-        ExpandBoundsTransformed(st.asset->bounds_min, st.asset->bounds_max, local_xform, bmin, bmax, has_any);
-    }
-
-    if (has_any) {
-        out_min = bmin;
-        out_max = bmax;
-    }
-    return has_any;
 }
 
 std::vector<SlotMaterialDiagnostic> ModelViewportWidget::CollectMaterialDiagnostics() const {
@@ -535,6 +547,30 @@ void ModelViewportWidget::FrameCameraToScene() {
     update();
 }
 
+QImage ModelViewportWidget::CapturePortraitImage(int size_px) {
+    if (!gl_initialized_) {
+        return {};
+    }
+
+    size_px = std::clamp(size_px, 32, 256);
+    portrait_capture_mode_ = true;
+    const QImage raw = grabFramebuffer();
+    portrait_capture_mode_ = false;
+    update();
+
+    if (raw.isNull() || raw.width() <= 0 || raw.height() <= 0) {
+        return {};
+    }
+
+    const int side = std::min(raw.width(), raw.height());
+    const int x0 = (raw.width() - side) / 2;
+    const int y0 = (raw.height() - side) / 2;
+    const QImage cropped = raw.copy(x0, y0, side, side);
+    return cropped
+        .scaled(size_px, size_px, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+        .convertToFormat(QImage::Format_RGBA8888);
+}
+
 void ModelViewportWidget::initializeGL() {
     if (!model_renderer_.Initialize()) {
         emit renderError(QString::fromStdString(model_renderer_.LastError()));
@@ -566,7 +602,11 @@ void ModelViewportWidget::resizeGL(int w, int h) {
 
 void ModelViewportWidget::paintGL() {
     if (auto* f = context() ? context()->functions() : nullptr) {
-        f->glClearColor(0.11f, 0.12f, 0.14f, 1.0f);
+        if (portrait_capture_mode_) {
+            f->glClearColor(0.06f, 0.07f, 0.09f, 1.0f);
+        } else {
+            f->glClearColor(0.11f, 0.12f, 0.14f, 1.0f);
+        }
         f->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
 
@@ -574,15 +614,25 @@ void ModelViewportWidget::paintGL() {
         const glm::mat4 vp = camera_.ViewProjectionMatrix();
         const glm::vec3 cam_pos = camera_.Position();
 
-        model_renderer_.DrawStudioHelpers(vp, helper_settings_);
+        if (!portrait_capture_mode_) {
+            model_renderer_.DrawStudioHelpers(vp, helper_settings_);
+        }
+
+        render::ModelRenderSettings effective_settings = render_settings_;
+        if (portrait_capture_mode_) {
+            effective_settings.wireframe = false;
+            effective_settings.show_normals = false;
+            effective_settings.show_collision_meshes = false;
+        }
 
         for (const auto& st : slots_) {
             if (st.asset && st.gpu_id != render::kInvalidModelId) {
-                model_renderer_.DrawModel(st.gpu_id, st.world_transform, st.pose, vp, cam_pos, render_settings_);
+                model_renderer_.DrawModel(
+                    st.gpu_id, st.world_transform, st.pose, vp, cam_pos, effective_settings);
             }
         }
 
-        if (show_skeleton_ || show_tags_) {
+        if (!portrait_capture_mode_ && (show_skeleton_ || show_tags_)) {
             for (const auto& st : slots_) {
                 if (st.asset && st.gpu_id != render::kInvalidModelId) {
                     model_renderer_.DrawModelDebugOverlays(
@@ -628,7 +678,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
         return exact_tag;
     }
     for (const auto& [tname, mat] : parent_slot.pose.tag_transforms) {
-        if (util::EqualsIgnoreCase(tname, joint_or_tag_name)) {
+        if (EqualsIgnoreCase(tname, joint_or_tag_name)) {
             return mat;
         }
     }
@@ -637,7 +687,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
     const auto& xforms = parent_slot.pose.node_model_transforms;
     if (nodes.size() == xforms.size()) {
         for (std::size_t i = 0; i < nodes.size(); ++i) {
-            if (util::EqualsIgnoreCase(nodes[i].name, joint_or_tag_name)) {
+            if (EqualsIgnoreCase(nodes[i].name, joint_or_tag_name)) {
                 return xforms[i];
             }
         }

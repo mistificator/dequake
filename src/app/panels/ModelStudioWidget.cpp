@@ -2,6 +2,8 @@
 #include "ModelBaker.hpp"
 #include "models/ModelLoader.hpp"
 #include "models/RtcwAssemblyResolver.hpp"
+#include "textures/Palette.hpp"
+#include "textures/TextureAtlasPacker.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -18,12 +20,16 @@
 #include <QBrush>
 #include <QClipboard>
 #include <QColor>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QMessageBox>
+#include <QPixmap>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSplitter>
@@ -443,6 +449,10 @@ void ModelStudioWidget::BuildUi() {
     bake_panel_ = new ActorBakePanel(right_tabs_);
     right_tabs_->addTab(bake_panel_, "Bake / Export");
     connect(bake_panel_, &ActorBakePanel::bakeMd2Requested, this, &ModelStudioWidget::OnBakeMd2);
+    connect(bake_panel_, &ActorBakePanel::captureCurrentSkinVariantRequested,
+            this, &ModelStudioWidget::OnCaptureCurrentSkinVariant);
+    connect(bake_panel_, &ActorBakePanel::renderPortraitRequested,
+            this, &ModelStudioWidget::OnRenderPortrait);
 
     main_splitter->setSizes({ 300, 820, 400 });
     main_splitter->setStretchFactor(0, 0);
@@ -1705,11 +1715,20 @@ void ModelStudioWidget::OnBakeMd2() {
             prefer_hd_textures_);
         QApplication::restoreOverrideCursor();
 
+        const QString skin_ext_label = (recipe.skin_format == models::ActorSkinFormat::TgaRle)
+                                           ? "skin.tga + skin.pcx"
+                                           : "skin.png + skin.pcx";
+
+        QStringList skin_list;
+        for (std::size_t i = 0; i < res.skin_names.size(); ++i) {
+            skin_list.push_back(QString("%1:%2").arg(i).arg(QString::fromStdString(res.skin_names[i])));
+        }
+
         QString summary =
             QString("Baked actor <b>%1</b> successfully!<br><br>"
                     "<b>Output folder:</b> %2<br>"
                     "<b>Body MD2:</b> %3 verts, %4 tris, %5 frames (%6 KB)%7<br>"
-                    "<b>Atlas:</b> skin.png + skin.pcx (%8 x %8)<br>"
+                    "<b>Skins (%8):</b> %9 (%10, %11 x %11)<br>"
                     "<b>Manifest:</b> actor.dqmodel.json")
                 .arg(QString::fromStdString(res.actor_id))
                 .arg(PathToQString(res.output_dir).toHtmlEscaped())
@@ -1722,6 +1741,9 @@ void ModelStudioWidget::OnBakeMd2() {
                                 ? " <i>(decimated via meshoptimizer)</i>"
                                 : " <i>(decimated via clustering)</i>")
                          : "")
+                .arg(res.body_stats.final_skins)
+                .arg(skin_list.join(", ").toHtmlEscaped())
+                .arg(skin_ext_label)
                 .arg(recipe.atlas_size);
 
         if (res.has_separate_weapon) {
@@ -1767,6 +1789,241 @@ void ModelStudioWidget::OnBakeMd2() {
         QApplication::restoreOverrideCursor();
         QMessageBox::critical(this, "Bake to MD2 Failed", QString::fromUtf8(ex.what()));
     }
+}
+
+void ModelStudioWidget::OnCaptureCurrentSkinVariant() {
+    if (!vfs_ || !viewport_->SlotAsset(ModelSlot::Primary)) {
+        return;
+    }
+
+    const auto cur = BuildRecipeFromCurrentScene();
+    const bool has_any_skin =
+        !cur.primary_skin_path.empty() ||
+        !cur.upper_skin_path.empty() ||
+        !cur.head_skin_path.empty() ||
+        !cur.weapon_skin_path.empty();
+
+    if (!has_any_skin) {
+        QMessageBox::information(
+            this,
+            "No Active .skin Selected",
+            "Select a .skin file on the Assembly tab (for Q3 / RTCW models) before capturing,\n"
+            "or use '+ Tint...' to add a color-graded variant for any model.");
+        return;
+    }
+
+    std::string suggested = "variant";
+    if (!cur.primary_skin_path.empty()) {
+        suggested = util::FileStem(cur.primary_skin_path);
+        for (const std::string_view pref : { std::string_view("lower_"), std::string_view("body_") }) {
+            if (suggested.starts_with(pref) && suggested.size() > pref.size()) {
+                suggested = suggested.substr(pref.size());
+                break;
+            }
+        }
+    }
+
+    bool ok = false;
+    const QString label = QInputDialog::getText(
+        this,
+        "Capture Current .skin Variant",
+        "Variant name (for actor.dqmodel.json & Entity Inspector):",
+        QLineEdit::Normal,
+        QString::fromStdString(suggested),
+        &ok);
+    if (!ok) {
+        return;
+    }
+
+    models::ActorSkinVariant var;
+    var.name = label.trimmed().toStdString();
+    var.primary_skin_path = cur.primary_skin_path;
+    var.upper_skin_path   = cur.upper_skin_path;
+    var.head_skin_path    = cur.head_skin_path;
+    var.weapon_skin_path  = cur.weapon_skin_path;
+
+    bake_panel_->AddSkinVariant(std::move(var));
+    emit statusMessageRequested("Added .skin variant to Multi-Skin list", 3500);
+}
+
+void ModelStudioWidget::OnRenderPortrait() {
+    if (!vfs_ || !viewport_->SlotAsset(ModelSlot::Primary)) {
+        return;
+    }
+
+    std::string default_id = bake_panel_->CurrentActorId();
+    if (default_id.empty()) {
+        default_id = models::ActorBakeRecipe::SuggestActorId(
+            viewport_->SlotAsset(ModelSlot::Primary)->source_virtual_path);
+    }
+
+    const std::filesystem::path default_root = workspace_output_dir_.empty()
+                                                   ? (std::filesystem::current_path() / "overrides")
+                                                   : workspace_output_dir_;
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Render Dialogue Portrait (pics/dequake/portraits/)");
+    auto* main_layout = new QVBoxLayout(&dlg);
+
+    auto* hint = new QLabel(
+        "Frame the character's head/bust in the 3D viewport before saving.\n"
+        "Grid, axes, skeleton and Q2 hitbox are hidden automatically during capture.",
+        &dlg);
+    hint->setWordWrap(true);
+    main_layout->addWidget(hint);
+
+    auto* preview_label = new QLabel(&dlg);
+    preview_label->setFixedSize(128, 128);
+    preview_label->setAlignment(Qt::AlignCenter);
+    preview_label->setStyleSheet("QLabel { background: #101318; border: 1px solid #444; }");
+
+    QImage preview_img = viewport_->CapturePortraitImage(128);
+    if (!preview_img.isNull()) {
+        preview_label->setPixmap(QPixmap::fromImage(preview_img));
+    }
+
+    auto* preview_row = new QHBoxLayout();
+    preview_row->addStretch(1);
+    preview_row->addWidget(preview_label);
+    preview_row->addStretch(1);
+    main_layout->addLayout(preview_row);
+
+    auto* form = new QFormLayout();
+    auto* id_edit = new QLineEdit(QString::fromStdString(default_id), &dlg);
+    form->addRow("Portrait ID:", id_edit);
+
+    auto* size_combo = new QComboBox(&dlg);
+    size_combo->addItem("64 x 64 (Standard Q2 dialogue)", 64);
+    size_combo->addItem("128 x 128 (HD portrait)", 128);
+    form->addRow("Resolution:", size_combo);
+
+    auto* dir_row = new QHBoxLayout();
+    auto* dir_edit = new QLineEdit(PathToQString(default_root), &dlg);
+    auto* browse_btn = new QPushButton("...", &dlg);
+    browse_btn->setFixedWidth(30);
+    dir_row->addWidget(dir_edit, 1);
+    dir_row->addWidget(browse_btn);
+    form->addRow("Mod / Overrides Dir:", dir_row);
+    main_layout->addLayout(form);
+
+    connect(browse_btn, &QPushButton::clicked, &dlg, [&]() {
+        const QString chosen = QFileDialog::getExistingDirectory(
+            &dlg, "Select Mod / Overrides Output Directory", dir_edit->text());
+        if (!chosen.isEmpty()) {
+            dir_edit->setText(chosen);
+        }
+    });
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    main_layout->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    std::string slug;
+    for (unsigned char c : id_edit->text().trimmed().toStdString()) {
+        if (std::isalnum(c)) {
+            slug.push_back(static_cast<char>(std::tolower(c)));
+        } else if (!slug.empty() && slug.back() != '_') {
+            slug.push_back('_');
+        }
+    }
+    while (!slug.empty() && slug.back() == '_') {
+        slug.pop_back();
+    }
+    if (slug.empty()) {
+        slug = "npc_portrait";
+    }
+
+    const int size_px = size_combo->currentData().toInt();
+    const QImage shot = viewport_->CapturePortraitImage(size_px);
+    if (shot.isNull() || shot.width() <= 0 || shot.height() <= 0) {
+        QMessageBox::warning(this, "Render Portrait Failed", "Failed to capture OpenGL framebuffer.");
+        return;
+    }
+
+    textures::RgbaImage rgba;
+    rgba.width = static_cast<std::uint32_t>(shot.width());
+    rgba.height = static_cast<std::uint32_t>(shot.height());
+    rgba.pixels.resize(static_cast<std::size_t>(rgba.width) * rgba.height * 4U);
+    for (int y = 0; y < shot.height(); ++y) {
+        std::memcpy(
+            rgba.pixels.data() + static_cast<std::size_t>(y) * rgba.width * 4U,
+            shot.constScanLine(y),
+            static_cast<std::size_t>(rgba.width) * 4U);
+    }
+
+    // Берём палитру Quake II из VFS для фоллбэка .pcx
+    textures::Palette q2_palette;
+    bool loaded_pal = false;
+    if (const auto bytes = vfs_->ReadBytes("pics/colormap.pcx")) {
+        if (const auto pal = textures::Palette::LoadFromPcx(*bytes)) {
+            q2_palette = *pal;
+            loaded_pal = true;
+        }
+    }
+    if (!loaded_pal) {
+        for (const auto& entry : vfs_->FindByExtension(".pcx")) {
+            if (entry.virtual_path == "pics/colormap.pcx" ||
+                entry.virtual_path.ends_with("/pics/colormap.pcx")) {
+                if (const auto bytes = vfs_->ReadBytes(entry.virtual_path)) {
+                    if (const auto pal = textures::Palette::LoadFromPcx(*bytes)) {
+                        q2_palette = *pal;
+                        loaded_pal = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!loaded_pal) {
+        textures::TextureLoader fallback_loader(*vfs_, {});
+        q2_palette = fallback_loader.DefaultPalette();
+    }
+
+    const std::filesystem::path out_root(dir_edit->text().toStdU16String());
+    const std::filesystem::path png_path = out_root / "pics" / "dequake" / "portraits" / (slug + ".png");
+    const std::filesystem::path pcx_path = out_root / "pics" / "dequake" / "portraits" / (slug + ".pcx");
+
+    try {
+        textures::TextureAtlasPacker::SavePng(png_path, rgba);
+        textures::TextureAtlasPacker::SavePcx8(pcx_path, rgba, q2_palette);
+    } catch (const std::exception& ex) {
+        QMessageBox::critical(this, "Render Portrait Failed", QString::fromUtf8(ex.what()));
+        return;
+    }
+
+    const QString picn_path = QString("dequake/portraits/%1").arg(QString::fromStdString(slug));
+    const QString json_line = QString("\"portrait\": \"%1\"").arg(picn_path);
+
+    QMessageBox done_box(this);
+    done_box.setIcon(QMessageBox::Information);
+    done_box.setWindowTitle("Portrait Saved");
+    done_box.setTextFormat(Qt::RichText);
+    done_box.setText(
+        QString("Saved dialogue portrait (%1x%1):<br>"
+                "<b>PNG:</b> %2<br>"
+                "<b>PCX:</b> %3<br><br>"
+                "Use in <code>dialogues/*.dlg.json</code>:<br>"
+                "<code>%4</code>")
+            .arg(size_px)
+            .arg(PathToQString(png_path).toHtmlEscaped())
+            .arg(PathToQString(pcx_path).toHtmlEscaped())
+            .arg(json_line.toHtmlEscaped()));
+    QPushButton* copy_btn = done_box.addButton("Copy JSON Line", QMessageBox::ActionRole);
+    done_box.addButton(QMessageBox::Ok);
+    done_box.exec();
+
+    if (done_box.clickedButton() == copy_btn) {
+        if (auto* cb = QApplication::clipboard()) {
+            cb->setText(json_line);
+        }
+    }
+
+    emit statusMessageRequested("Saved portrait: " + PathToQString(png_path), 5000);
 }
 
 void ModelStudioWidget::OnCopyMissingShaders() {

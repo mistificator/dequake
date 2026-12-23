@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
@@ -38,12 +40,26 @@ enum class BakeSlotKind : std::size_t {
     Count
 };
 
+constexpr std::size_t kBakeSlotCount = static_cast<std::size_t>(BakeSlotKind::Count);
+
 struct LoadedSlot {
     std::shared_ptr<const models::ModelAsset> asset;
     std::shared_ptr<textures::TextureLoader> tex_loader;
     std::string asset_dir;
     bool has_node_mesh_refs = false;
     std::vector<int> mesh_owner_node;
+};
+
+struct VariantSlotMaterials {
+    // Для каждого сабмеша слота — переопределённый материал (или копия базового)
+    std::vector<models::ModelMaterial> per_submesh;
+};
+
+struct ResolvedVariant {
+    std::string name;
+    glm::vec3 tint_rgb{ 1.0f, 1.0f, 1.0f };
+    float saturation = 1.0f;
+    std::array<VariantSlotMaterials, kBakeSlotCount> slots;
 };
 
 struct BakedMeshPart {
@@ -57,12 +73,13 @@ struct BuiltTopology {
     std::vector<BakedMeshPart> parts;
     std::vector<glm::vec2> uvs;
     std::vector<std::uint32_t> indices;
-    textures::PackedAtlas atlas;
+    textures::PackedAtlas atlas;                        // Базовый атлас (skinnum = 0)
+    std::vector<textures::RgbaImage> variant_atlases;   // Атласы вариантов (skinnum = 1..N) с той же UV-раскладкой
     std::uint32_t total_vertices = 0;
 };
 
 struct ResolvedSlotSet {
-    std::array<LoadedSlot, static_cast<std::size_t>(BakeSlotKind::Count)> slots;
+    std::array<LoadedSlot, kBakeSlotCount> slots;
 };
 
 std::string SanitizeActorDirName(std::string_view raw) {
@@ -154,6 +171,118 @@ textures::RgbaImage MakeSolidColorTile(const glm::vec4& rgba) {
     return img;
 }
 
+void SampleBilinearLocal(
+    const textures::RgbaImage& src,
+    float u,
+    float v,
+    std::uint8_t out_rgba[4]) noexcept {
+    const float fx = std::clamp(u * static_cast<float>(src.width) - 0.5f,
+                                0.0f, static_cast<float>(src.width - 1U));
+    const float fy = std::clamp(v * static_cast<float>(src.height) - 0.5f,
+                                0.0f, static_cast<float>(src.height - 1U));
+
+    const auto x0 = static_cast<std::uint32_t>(std::floor(fx));
+    const auto y0 = static_cast<std::uint32_t>(std::floor(fy));
+    const std::uint32_t x1 = std::min(x0 + 1U, src.width - 1U);
+    const std::uint32_t y1 = std::min(y0 + 1U, src.height - 1U);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+
+    const auto px = [&](std::uint32_t x, std::uint32_t y) -> const std::uint8_t* {
+        return src.pixels.data() + (static_cast<std::size_t>(y) * src.width + x) * 4U;
+    };
+
+    const std::uint8_t* p00 = px(x0, y0);
+    const std::uint8_t* p10 = px(x1, y0);
+    const std::uint8_t* p01 = px(x0, y1);
+    const std::uint8_t* p11 = px(x1, y1);
+
+    for (int ch = 0; ch < 4; ++ch) {
+        const float top = static_cast<float>(p00[ch]) * (1.0f - tx) + static_cast<float>(p10[ch]) * tx;
+        const float bot = static_cast<float>(p01[ch]) * (1.0f - tx) + static_cast<float>(p11[ch]) * tx;
+        const float val = top * (1.0f - ty) + bot * ty;
+        out_rgba[ch] = static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+    }
+}
+
+void BlitTileIntoRegion(
+    const textures::RgbaImage& src,
+    textures::RgbaImage& dst,
+    const textures::AtlasRegion& reg,
+    std::uint32_t pad) noexcept {
+    if (src.width == 0 || src.height == 0 || src.pixels.empty() || reg.width == 0 || reg.height == 0) {
+        return;
+    }
+
+    const int dst_w = static_cast<int>(dst.width);
+    const int dst_h = static_cast<int>(dst.height);
+    const int ipad = static_cast<int>(pad);
+    const int total_w = static_cast<int>(reg.width) + ipad * 2;
+    const int total_h = static_cast<int>(reg.height) + ipad * 2;
+
+    for (int ly = 0; ly < total_h; ++ly) {
+        const int py = static_cast<int>(reg.y) - ipad + ly;
+        if (py < 0 || py >= dst_h) {
+            continue;
+        }
+        const int clamped_y = std::clamp(ly - ipad, 0, static_cast<int>(reg.height) - 1);
+        const float v = (static_cast<float>(clamped_y) + 0.5f) / static_cast<float>(reg.height);
+
+        for (int lx = 0; lx < total_w; ++lx) {
+            const int px = static_cast<int>(reg.x) - ipad + lx;
+            if (px < 0 || px >= dst_w) {
+                continue;
+            }
+            const int clamped_x = std::clamp(lx - ipad, 0, static_cast<int>(reg.width) - 1);
+            const float u = (static_cast<float>(clamped_x) + 0.5f) / static_cast<float>(reg.width);
+
+            std::uint8_t rgba[4]{};
+            SampleBilinearLocal(src, u, v, rgba);
+            std::uint8_t* out = dst.pixels.data() +
+                                (static_cast<std::size_t>(py) * dst.width + static_cast<std::size_t>(px)) * 4U;
+            std::memcpy(out, rgba, 4U);
+        }
+    }
+}
+
+void ApplyColorGrade(
+    textures::RgbaImage& image,
+    const glm::vec3& tint_rgb,
+    float saturation) noexcept {
+    const bool need_tint =
+        std::abs(tint_rgb.r - 1.0f) > 1e-3f ||
+        std::abs(tint_rgb.g - 1.0f) > 1e-3f ||
+        std::abs(tint_rgb.b - 1.0f) > 1e-3f;
+    const bool need_sat = std::abs(saturation - 1.0f) > 1e-3f;
+    if (!need_tint && !need_sat) {
+        return;
+    }
+
+    const std::size_t count = static_cast<std::size_t>(image.width) * image.height;
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uint8_t* p = image.pixels.data() + i * 4U;
+        float r = static_cast<float>(p[0]) * (1.0f / 255.0f);
+        float g = static_cast<float>(p[1]) * (1.0f / 255.0f);
+        float b = static_cast<float>(p[2]) * (1.0f / 255.0f);
+
+        if (need_sat) {
+            const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+            r = luma + (r - luma) * saturation;
+            g = luma + (g - luma) * saturation;
+            b = luma + (b - luma) * saturation;
+        }
+        if (need_tint) {
+            r *= tint_rgb.r;
+            g *= tint_rgb.g;
+            b *= tint_rgb.b;
+        }
+
+        p[0] = static_cast<std::uint8_t>(std::clamp(std::lround(r * 255.0f), 0L, 255L));
+        p[1] = static_cast<std::uint8_t>(std::clamp(std::lround(g * 255.0f), 0L, 255L));
+        p[2] = static_cast<std::uint8_t>(std::clamp(std::lround(b * 255.0f), 0L, 255L));
+    }
+}
+
 textures::Palette ResolveQuake2Palette(const vfs::VirtualFileSystem& vfs) {
     if (const auto bytes = vfs.ReadBytes("pics/colormap.pcx")) {
         if (const auto pal = textures::Palette::LoadFromPcx(*bytes)) {
@@ -210,15 +339,127 @@ bool IsSubmeshNonVisual(
     return textures::Q4MaterialTable::IsKnownInvisibleName(lower);
 }
 
+std::string MakeMaterialTileKey(
+    const LoadedSlot& slot,
+    const models::ModelMaterial& mat) {
+    const std::string prefix = slot.tex_loader ? slot.tex_loader->Prefix() : std::string{};
+    if (!mat.diffuse_texture_path.empty()) {
+        return prefix + "|" + slot.asset_dir + "|" + mat.diffuse_texture_path;
+    }
+    char col_buf[64]{};
+    std::snprintf(col_buf, sizeof(col_buf), "color|%.2f,%.2f,%.2f",
+                  mat.diffuse_color.r, mat.diffuse_color.g, mat.diffuse_color.b);
+    return std::string(col_buf);
+}
+
+textures::RgbaImage LoadMaterialImage(
+    const LoadedSlot& slot,
+    const models::ModelMaterial& mat,
+    bool prefer_hd,
+    std::vector<std::string>& out_warnings) {
+    if (!mat.diffuse_texture_path.empty() && slot.tex_loader) {
+        if (auto img = slot.tex_loader->LoadAssetTexture(
+                mat.diffuse_texture_path, slot.asset_dir, prefer_hd)) {
+            return *img;
+        }
+        out_warnings.push_back("Missing texture during bake: " + mat.diffuse_texture_path);
+    }
+    return MakeSolidColorTile(mat.diffuse_color);
+}
+
+// Применяет .skin-переопределение к лёгкой заглушке материалов слота без копирования вершин и анимаций
+VariantSlotMaterials ResolveVariantSlotMaterials(
+    const vfs::VirtualFileSystem& vfs,
+    const LoadedSlot& slot,
+    const std::string& override_skin_path,
+    std::vector<std::string>& out_warnings) {
+    VariantSlotMaterials out;
+    if (!slot.asset) {
+        return out;
+    }
+
+    const std::size_t mesh_count = slot.asset->meshes.size();
+    out.per_submesh.resize(mesh_count);
+
+    models::ModelAsset stub;
+    stub.source_virtual_path = slot.asset->source_virtual_path;
+    stub.format = slot.asset->format;
+    stub.materials = slot.asset->materials;
+    stub.meshes.resize(mesh_count);
+    for (std::size_t m = 0; m < mesh_count; ++m) {
+        stub.meshes[m].name = slot.asset->meshes[m].name;
+        stub.meshes[m].material_index = slot.asset->meshes[m].material_index;
+    }
+
+    if (!override_skin_path.empty()) {
+        if (const auto smap = models::Q3SkinParser::LoadFromVfs(vfs, override_skin_path)) {
+            models::ModelLoader::ApplyQ3Skin(stub, *smap);
+        } else {
+            out_warnings.push_back("Skin variant file not found in VFS: " + override_skin_path);
+        }
+    }
+
+    for (std::size_t m = 0; m < mesh_count; ++m) {
+        const std::uint32_t midx = stub.meshes[m].material_index;
+        if (midx < stub.materials.size()) {
+            out.per_submesh[m] = stub.materials[midx];
+        }
+    }
+    return out;
+}
+
+std::vector<ResolvedVariant> ResolveSkinVariants(
+    const vfs::VirtualFileSystem& vfs,
+    const ResolvedSlotSet& resolved,
+    const models::ActorBakeRecipe& recipe,
+    std::vector<std::string>& out_warnings) {
+    std::vector<ResolvedVariant> out;
+    out.reserve(recipe.skin_variants.size());
+
+    for (std::size_t i = 0; i < recipe.skin_variants.size(); ++i) {
+        const auto& src = recipe.skin_variants[i];
+        ResolvedVariant rv;
+        rv.name = src.name.empty() ? ("skin_" + std::to_string(i + 1U)) : src.name;
+        rv.tint_rgb = src.tint_rgb;
+        rv.saturation = src.saturation;
+
+        const std::array<std::string, kBakeSlotCount> skin_paths = {
+            src.primary_skin_path,
+            src.upper_skin_path,
+            src.head_skin_path,
+            src.weapon_skin_path
+        };
+
+        for (std::size_t s = 0; s < kBakeSlotCount; ++s) {
+            if (resolved.slots[s].asset) {
+                rv.slots[s] = ResolveVariantSlotMaterials(
+                    vfs, resolved.slots[s], skin_paths[s], out_warnings);
+            }
+        }
+        out.push_back(std::move(rv));
+    }
+
+    return out;
+}
+
 BuiltTopology BuildTopologyAndAtlas(
     const ResolvedSlotSet& resolved,
     const std::vector<BakeSlotKind>& active_slots,
+    const std::vector<ResolvedVariant>& variants,
     std::uint32_t atlas_size,
     bool prefer_hd,
     std::vector<std::string>& out_warnings) {
     BuiltTopology topo;
-    std::vector<textures::AtlasTileInput> tiles;
+    std::vector<textures::AtlasTileInput> base_tiles;
     std::unordered_map<std::string, std::size_t> tile_by_key;
+
+    // Запоминаем источник каждого тайла, чтобы собрать совпадающие по UV атласы вариантов
+    struct TileSourceRef {
+        BakeSlotKind slot = BakeSlotKind::Primary;
+        std::size_t submesh_index = 0;
+        std::string base_mat_key;
+    };
+    std::vector<TileSourceRef> tile_sources;
 
     struct RawPartInfo {
         BakeSlotKind slot = BakeSlotKind::Primary;
@@ -228,7 +469,8 @@ BuiltTopology BuildTopologyAndAtlas(
     std::vector<RawPartInfo> raw_parts;
 
     for (const auto kind : active_slots) {
-        const auto& sl = resolved.slots[static_cast<std::size_t>(kind)];
+        const auto s_idx = static_cast<std::size_t>(kind);
+        const auto& sl = resolved.slots[s_idx];
         if (!sl.asset) {
             continue;
         }
@@ -247,39 +489,27 @@ BuiltTopology BuildTopologyAndAtlas(
                 continue;
             }
 
-            const std::string prefix = sl.tex_loader ? sl.tex_loader->Prefix() : std::string{};
-            std::string tile_key;
-            if (!mat.diffuse_texture_path.empty()) {
-                tile_key = prefix + "|" + sl.asset_dir + "|" + mat.diffuse_texture_path;
-            } else {
-                char col_buf[64]{};
-                std::snprintf(col_buf, sizeof(col_buf), "color|%.2f,%.2f,%.2f",
-                              mat.diffuse_color.r, mat.diffuse_color.g, mat.diffuse_color.b);
-                tile_key = col_buf;
+            const std::string base_key = MakeMaterialTileKey(sl, mat);
+            std::string composite_key = base_key;
+            for (std::size_t v = 0; v < variants.size(); ++v) {
+                const auto& vm = variants[v].slots[s_idx].per_submesh;
+                if (m < vm.size()) {
+                    composite_key += "|v" + std::to_string(v) + ":" + MakeMaterialTileKey(sl, vm[m]);
+                }
             }
 
             std::size_t tile_idx = 0;
-            if (const auto it = tile_by_key.find(tile_key); it != tile_by_key.end()) {
+            if (const auto it = tile_by_key.find(composite_key); it != tile_by_key.end()) {
                 tile_idx = it->second;
             } else {
                 textures::AtlasTileInput tile;
-                tile.key = tile_key;
+                tile.key = composite_key;
+                tile.image = LoadMaterialImage(sl, mat, prefer_hd, out_warnings);
 
-                if (!mat.diffuse_texture_path.empty() && sl.tex_loader) {
-                    if (auto img = sl.tex_loader->LoadAssetTexture(
-                            mat.diffuse_texture_path, sl.asset_dir, prefer_hd)) {
-                        tile.image = std::move(*img);
-                    } else {
-                        out_warnings.push_back("Missing texture during bake: " + mat.diffuse_texture_path);
-                        tile.image = MakeSolidColorTile(mat.diffuse_color);
-                    }
-                } else {
-                    tile.image = MakeSolidColorTile(mat.diffuse_color);
-                }
-
-                tile_idx = tiles.size();
-                tile_by_key.emplace(tile_key, tile_idx);
-                tiles.push_back(std::move(tile));
+                tile_idx = base_tiles.size();
+                tile_by_key.emplace(composite_key, tile_idx);
+                base_tiles.push_back(std::move(tile));
+                tile_sources.push_back(TileSourceRef{ kind, m, base_key });
             }
 
             raw_parts.push_back(RawPartInfo{ kind, m, tile_idx });
@@ -290,7 +520,57 @@ BuiltTopology BuildTopologyAndAtlas(
         throw std::runtime_error("ModelBaker: no visual submeshes found to bake");
     }
 
-    topo.atlas = textures::TextureAtlasPacker::Pack(tiles, atlas_size, 2U);
+    constexpr std::uint32_t kAtlasPad = 2U;
+    topo.atlas = textures::TextureAtlasPacker::Pack(base_tiles, atlas_size, kAtlasPad);
+
+    // Собираем атласы всех вариантов в строго тех же прямоугольниках regions[]
+    if (!variants.empty()) {
+        const std::uint32_t pad = (base_tiles.size() == 1U) ? 0U : kAtlasPad;
+        const std::uint32_t aw = topo.atlas.image.width;
+        const std::uint32_t ah = topo.atlas.image.height;
+
+        std::unordered_map<std::string, textures::RgbaImage> loaded_tex_cache;
+        topo.variant_atlases.reserve(variants.size());
+
+        for (const auto& var : variants) {
+            textures::RgbaImage var_img;
+            var_img.width = aw;
+            var_img.height = ah;
+            var_img.pixels.assign(static_cast<std::size_t>(aw) * ah * 4U, 0);
+            for (std::size_t p = 0; p < static_cast<std::size_t>(aw) * ah; ++p) {
+                var_img.pixels[p * 4U + 0] = 32;
+                var_img.pixels[p * 4U + 1] = 32;
+                var_img.pixels[p * 4U + 2] = 32;
+                var_img.pixels[p * 4U + 3] = 255;
+            }
+
+            for (std::size_t t = 0; t < tile_sources.size(); ++t) {
+                const auto& ref = tile_sources[t];
+                const auto s_idx = static_cast<std::size_t>(ref.slot);
+                const auto& sl = resolved.slots[s_idx];
+                const auto& vm = var.slots[s_idx].per_submesh;
+
+                const textures::RgbaImage* tile_src = &base_tiles[t].image;
+                if (ref.submesh_index < vm.size()) {
+                    const auto& var_mat = vm[ref.submesh_index];
+                    const std::string var_key = MakeMaterialTileKey(sl, var_mat);
+                    if (var_key != ref.base_mat_key) {
+                        auto it = loaded_tex_cache.find(var_key);
+                        if (it == loaded_tex_cache.end()) {
+                            it = loaded_tex_cache.emplace(
+                                                     var_key, LoadMaterialImage(sl, var_mat, prefer_hd, out_warnings)).first;
+                        }
+                        tile_src = &it->second;
+                    }
+                }
+
+                BlitTileIntoRegion(*tile_src, var_img, topo.atlas.regions[t], pad);
+            }
+
+            ApplyColorGrade(var_img, var.tint_rgb, var.saturation);
+            topo.variant_atlases.push_back(std::move(var_img));
+        }
+    }
 
     std::uint32_t v_cursor = 0;
     topo.parts.reserve(raw_parts.size());
@@ -480,6 +760,22 @@ std::string FormatMd2FrameName(models::ActorAnimSlot slot, int index_1based) {
     return std::string(buf);
 }
 
+std::filesystem::path SaveAtlasImagePair(
+    const std::filesystem::path& actor_dir,
+    const std::string& stem,
+    const textures::RgbaImage& image,
+    bool use_tga,
+    const textures::Palette& q2_palette) {
+    const std::filesystem::path hd_path = actor_dir / (stem + (use_tga ? ".tga" : ".png"));
+    if (use_tga) {
+        textures::TextureAtlasPacker::SaveTga24(hd_path, image);
+    } else {
+        textures::TextureAtlasPacker::SavePng(hd_path, image);
+    }
+    textures::TextureAtlasPacker::SavePcx8(actor_dir / (stem + ".pcx"), image, q2_palette);
+    return hd_path;
+}
+
 } // namespace
 
 ModelBakeResult ModelBaker::BakeActor(
@@ -597,24 +893,33 @@ ModelBakeResult ModelBaker::BakeActor(
     const bool export_separate_weapon =
         has_weapon_asset && (recipe.weapon_mode == models::ActorWeaponExportMode::SeparateVWeap);
 
-    // 3. Строим общую топологию и атлас текстур
+    // 3. Резолвим мультискины и строим общую топологию + атласы
+    const std::vector<ResolvedVariant> variants =
+        ResolveSkinVariants(vfs, resolved, recipe, result.warnings);
+
     const auto atlas_size = static_cast<std::uint32_t>(std::clamp(recipe.atlas_size, 256, 4096));
-    const BuiltTopology body_topo =
-        BuildTopologyAndAtlas(resolved, body_slots, atlas_size, prefer_hd_textures, result.warnings);
+    const BuiltTopology body_topo = BuildTopologyAndAtlas(
+        resolved, body_slots, variants, atlas_size, prefer_hd_textures, result.warnings);
 
     std::optional<BuiltTopology> weapon_topo;
     if (export_separate_weapon) {
         const auto wep_atlas_size = std::min(atlas_size, 1024U);
         weapon_topo = BuildTopologyAndAtlas(
-            resolved, { BakeSlotKind::Weapon }, wep_atlas_size, prefer_hd_textures, result.warnings);
+            resolved, { BakeSlotKind::Weapon }, variants, wep_atlas_size, prefer_hd_textures, result.warnings);
     }
 
     const bool use_tga = (recipe.skin_format == models::ActorSkinFormat::TgaRle);
     const std::string skin_ext = use_tga ? ".tga" : ".png";
+    const std::string actor_vdir = "models/dequake/" + result.actor_id + "/";
 
-    // 4. Семплируем все кадры по 8 игровым состояниям
+    // 4. Формируем таблицу скинов и семплируем все кадры по 8 игровым состояниям
     models::Md2BakeInput body_md2;
-    body_md2.skin_virtual_path = "models/dequake/" + result.actor_id + "/skin" + skin_ext;
+    body_md2.skin_virtual_paths.reserve(1U + variants.size());
+    body_md2.skin_virtual_paths.push_back(actor_vdir + "skin" + skin_ext);
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        body_md2.skin_virtual_paths.push_back(actor_vdir + "skin_" + std::to_string(i + 1U) + skin_ext);
+    }
+    body_md2.skin_virtual_path = body_md2.skin_virtual_paths.front();
     body_md2.skin_width = body_topo.atlas.image.width;
     body_md2.skin_height = body_topo.atlas.image.height;
     body_md2.max_vertices = static_cast<std::uint32_t>(std::clamp(recipe.max_vertices, 256, 2048));
@@ -623,7 +928,13 @@ ModelBakeResult ModelBaker::BakeActor(
 
     models::Md2BakeInput wep_md2;
     if (weapon_topo) {
-        wep_md2.skin_virtual_path = "models/dequake/" + result.actor_id + "/weapon_skin" + skin_ext;
+        wep_md2.skin_virtual_paths.reserve(1U + variants.size());
+        wep_md2.skin_virtual_paths.push_back(actor_vdir + "weapon_skin" + skin_ext);
+        for (std::size_t i = 0; i < variants.size(); ++i) {
+            wep_md2.skin_virtual_paths.push_back(
+                actor_vdir + "weapon_skin_" + std::to_string(i + 1U) + skin_ext);
+        }
+        wep_md2.skin_virtual_path = wep_md2.skin_virtual_paths.front();
         wep_md2.skin_width = weapon_topo->atlas.image.width;
         wep_md2.skin_height = weapon_topo->atlas.image.height;
         wep_md2.max_vertices = static_cast<std::uint32_t>(std::clamp(recipe.max_vertices, 256, 2048));
@@ -739,7 +1050,7 @@ ModelBakeResult ModelBaker::BakeActor(
         frame_cursor = 1;
     }
 
-    // 5. Сохраняем все файлы пакета на диск
+    // 5. Сохраняем все файлы пакета (базовый скин + варианты) на диск
     const std::filesystem::path actor_dir = output_root_dir / "models" / "dequake" / result.actor_id;
     std::filesystem::create_directories(actor_dir);
 
@@ -751,43 +1062,65 @@ ModelBakeResult ModelBaker::BakeActor(
     result.manifest_path = actor_dir / "actor.dqmodel.json";
     result.recipe_path = actor_dir / (result.actor_id + ".dqrecipe.json");
 
+    const auto base_hd_path = SaveAtlasImagePair(actor_dir, "skin", body_topo.atlas.image, use_tga, q2_palette);
     if (use_tga) {
-        result.skin_tga_path = actor_dir / "skin.tga";
-        textures::TextureAtlasPacker::SaveTga24(result.skin_tga_path, body_topo.atlas.image);
+        result.skin_tga_path = base_hd_path;
     } else {
-        result.skin_png_path = actor_dir / "skin.png";
-        textures::TextureAtlasPacker::SavePng(result.skin_png_path, body_topo.atlas.image);
+        result.skin_png_path = base_hd_path;
     }
-    textures::TextureAtlasPacker::SavePcx8(result.skin_pcx_path, body_topo.atlas.image, q2_palette);
+    result.skin_names.push_back("default");
+    result.skin_files.push_back(base_hd_path);
+
+    for (std::size_t i = 0; i < body_topo.variant_atlases.size(); ++i) {
+        const std::string stem = "skin_" + std::to_string(i + 1U);
+        const auto var_hd = SaveAtlasImagePair(
+            actor_dir, stem, body_topo.variant_atlases[i], use_tga, q2_palette);
+        result.skin_names.push_back(variants[i].name);
+        result.skin_files.push_back(var_hd);
+    }
+
     result.body_stats = models::Md2Writer::SaveToFile(result.body_md2_path, body_md2);
 
     if (weapon_topo) {
         result.has_separate_weapon = true;
         result.weapon_md2_path = actor_dir / "weapon.md2";
-        if (use_tga) {
-            textures::TextureAtlasPacker::SaveTga24(actor_dir / "weapon_skin.tga", weapon_topo->atlas.image);
-        } else {
-            textures::TextureAtlasPacker::SavePng(actor_dir / "weapon_skin.png", weapon_topo->atlas.image);
+        SaveAtlasImagePair(actor_dir, "weapon_skin", weapon_topo->atlas.image, use_tga, q2_palette);
+        for (std::size_t i = 0; i < weapon_topo->variant_atlases.size(); ++i) {
+            SaveAtlasImagePair(
+                actor_dir,
+                "weapon_skin_" + std::to_string(i + 1U),
+                weapon_topo->variant_atlases[i],
+                use_tga,
+                q2_palette);
         }
-        textures::TextureAtlasPacker::SavePcx8(actor_dir / "weapon_skin.pcx", weapon_topo->atlas.image, q2_palette);
         result.weapon_stats = models::Md2Writer::SaveToFile(result.weapon_md2_path, wep_md2);
     }
 
     result.total_frames = frame_cursor;
 
-    // 6. Записываем манифест актёра actor.dqmodel.json
+    // 6. Записываем манифест актёра actor.dqmodel.json (включая список мультискинов)
     nlohmann::json manifest;
     manifest["schema_version"] = 1;
     manifest["actor_id"] = result.actor_id;
     manifest["classname"] = "misc_actor_" + result.actor_id;
     manifest["display_name"] = recipe.display_name.empty() ? result.actor_id : recipe.display_name;
-    manifest["model"] = "models/dequake/" + result.actor_id + "/tris.md2";
+    manifest["model"] = actor_vdir + "tris.md2";
     if (result.has_separate_weapon) {
-        manifest["weapon_model"] = "models/dequake/" + result.actor_id + "/weapon.md2";
+        manifest["weapon_model"] = actor_vdir + "weapon.md2";
     }
     manifest["mins"] = { -16, -16, -24 };
     manifest["maxs"] = {  16,  16,  32 };
     manifest["total_frames"] = result.total_frames;
+
+    nlohmann::json skins_json = nlohmann::json::array();
+    for (std::size_t i = 0; i < body_md2.skin_virtual_paths.size(); ++i) {
+        skins_json.push_back({
+            { "index", static_cast<int>(i) },
+            { "name",  (i < result.skin_names.size()) ? result.skin_names[i] : ("skin_" + std::to_string(i)) },
+            { "path",  body_md2.skin_virtual_paths[i] }
+        });
+    }
+    manifest["skins"] = std::move(skins_json);
 
     nlohmann::json anims_json = nlohmann::json::object();
     for (std::size_t s = 0; s < models::kActorAnimSlotCount; ++s) {
