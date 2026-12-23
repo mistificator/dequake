@@ -162,7 +162,7 @@ struct ModelAsset {
 };
 
 struct ModelLoadOptions {
-    bool flip_uvs = false;
+    bool flip_uvs = true;              // Приводит UV из Assimp (bottom-left) к top-left конвенции TextureLoader
     bool calc_tangents = true;
     bool apply_default_q3_skin = true; // Автоматически применять *_default.skin для MD3 / MDS
     bool apply_q3_anim_cfg = true;     // Автоматически парсить animation.cfg для lower.md3 / upper.md3

@@ -382,6 +382,12 @@ void ModelRenderer::DrawModel(
     glUniform1i(model_shader_->uniformLocation("uAlbedoTex"), 0);
     glUniform1i(use_tex_loc, settings.use_textures ? 1 : 0);
     glUniform1i(show_norm_loc, settings.show_normals ? 1 : 0);
+    if (const int tint_loc = model_shader_->uniformLocation("uTintRgb"); tint_loc >= 0) {
+        glUniform3fv(tint_loc, 1, glm::value_ptr(settings.preview_tint_rgb));
+    }
+    if (const int sat_loc = model_shader_->uniformLocation("uSaturation"); sat_loc >= 0) {
+        glUniform1f(sat_loc, settings.preview_saturation);
+    }
 
     const bool use_skinning = asset.HasSkeleton() && !pose.bone_matrices.empty();
     glUniform1i(model_shader_->uniformLocation("uUseSkinning"), use_skinning ? 1 : 0);

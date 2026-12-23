@@ -50,12 +50,15 @@ int ScoreClipNameForSlot(ActorAnimSlot slot, std::string_view raw_name) {
         return -1000;
     }
 
-    const bool is_crouch_or_special = ContainsAny(name, {
-                                                            "crouch", "cr_", "_cr", "kneel", "duck", "cover", "low", "squat",
-                                                            "crawl", "lean", "prone", "swim", "climb", "ladder", "pray",
-                                                            "chair", "sit", "sleep", "table", "talk", "salute", "smoke", "cine",
-                                                            "injured", "wound"
-                                                        });
+    const bool is_q2_crouch =
+        name == "crstnd" || name == "crwalk" || name == "crattak" ||
+        name == "crpain" || name == "crdeath";
+    const bool is_crouch_or_special = is_q2_crouch || ContainsAny(name, {
+        "crouch", "cr_", "_cr", "kneel", "duck", "cover", "low", "squat",
+        "crawl", "lean", "prone", "swim", "climb", "ladder", "pray",
+        "chair", "sit", "sleep", "table", "talk", "salute", "smoke", "cine",
+        "injured", "wound"
+    });
     const bool is_death = ContainsAny(name, { "death", "dead", "die" });
     const bool is_pain  = ContainsAny(name, { "pain", "flinch", "hit" });
 

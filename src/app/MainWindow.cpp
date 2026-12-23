@@ -425,6 +425,12 @@ void MainWindow::BuildUi() {
     grid_act->setChecked(false);
     connect(grid_act, &QAction::toggled, viewport_, &ViewportWidget::SetShowUvGrid);
 
+    auto* crosshair_act = viewport_toolbar_->addAction("Crosshair");
+    crosshair_act->setCheckable(true);
+    crosshair_act->setChecked(viewport_->ShowCrosshair());
+    crosshair_act->setToolTip("Show inverted center aim dot for entity placement");
+    connect(crosshair_act, &QAction::toggled, viewport_, &ViewportWidget::SetShowCrosshair);
+
     viewport_toolbar_->addSeparator();
 
     auto* show_entities_act = new QAction("Entities", this);
@@ -597,6 +603,7 @@ void MainWindow::BuildUi() {
     QAction* toggle_toolbar_act = viewport_toolbar_->toggleViewAction();
     toggle_toolbar_act->setText("Viewport &Toolbar");
     view_menu->addAction(toggle_toolbar_act);
+    view_menu->addAction(crosshair_act);
 
     view_menu->addSeparator();
     auto* reset_layout_act = view_menu->addAction("Reset Panels Layout");

@@ -467,6 +467,18 @@ void ModelViewportWidget::SetShowCollisionMeshes(bool enabled) {
     update();
 }
 
+void ModelViewportWidget::SetPreviewColorGrade(const glm::vec3& tint_rgb, float saturation) {
+    render_settings_.preview_tint_rgb = glm::clamp(tint_rgb, glm::vec3(0.0f), glm::vec3(2.0f));
+    render_settings_.preview_saturation = std::clamp(saturation, 0.0f, 2.0f);
+    update();
+}
+
+void ModelViewportWidget::ResetPreviewColorGrade() {
+    render_settings_.preview_tint_rgb = glm::vec3(1.0f, 1.0f, 1.0f);
+    render_settings_.preview_saturation = 1.0f;
+    update();
+}
+
 void ModelViewportWidget::SetShowSkeleton(bool enabled) {
     show_skeleton_ = enabled;
     update();

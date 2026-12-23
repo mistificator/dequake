@@ -55,6 +55,7 @@ signals:
     void previewSlotRequested(models::ActorAnimSlot slot);
     void useCurrentFrameForFireRequested();
     void captureCurrentSkinVariantRequested();
+    void skinVariantPreviewRequested(int variant_index, const models::ActorSkinVariant& variant);
     void loadRecipeRequested();
     void saveRecipeRequested();
     void renderPortraitRequested();
@@ -71,8 +72,9 @@ private:
 
     void BuildUi();
     void PopulateClipCombos(const models::ModelAsset* primary, const models::ModelAsset* upper);
-    void RebuildSkinVariantsTable();
-    void OnAddTintVariantDialog();
+    void RebuildSkinVariantsTable(int select_row = 0);
+    void EmitPreviewForRow(int row);
+    void OpenTintVariantDialog(int edit_variant_index = -1);
     void OnRemoveSelectedSkinVariant();
     void RefreshBudgetSummary();
 
@@ -93,7 +95,7 @@ private:
     QPushButton* auto_fit_btn_ = nullptr;
     QPushButton* auto_fill_btn_ = nullptr;
 
-    // Секция мультискинов (skinnum 1..N)
+    // Секция мультискинов (skinnum 0..N)
     QTableWidget* skin_variants_table_ = nullptr;
     QPushButton* add_current_skin_btn_ = nullptr;
     QPushButton* add_tint_skin_btn_ = nullptr;

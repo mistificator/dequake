@@ -76,6 +76,13 @@ std::string ExtractClipPrefix(std::string_view frame_name) {
     while (end > 0 && std::isdigit(static_cast<unsigned char>(frame_name[end - 1]))) {
         --end;
     }
+    const std::size_t digit_count = frame_name.size() - end;
+    if (digit_count == 3U && end > 0 && frame_name[end] >= '1' && frame_name[end] <= '9') {
+        const int sub_idx = (frame_name[end + 1] - '0') * 10 + (frame_name[end + 2] - '0');
+        if (sub_idx >= 1 && sub_idx <= 60) {
+            ++end;
+        }
+    }
     while (end > 0 && (frame_name[end - 1] == '_' || frame_name[end - 1] == '-' || frame_name[end - 1] == ' ')) {
         --end;
     }

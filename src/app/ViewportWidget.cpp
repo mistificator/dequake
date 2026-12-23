@@ -30,6 +30,10 @@ ViewportWidget::ViewportWidget(QWidget* parent)
 ViewportWidget::~ViewportWidget() {
     if (gl_initialized_ && context()) {
         makeCurrent();
+        crosshair_shader_.reset();
+        if (crosshair_vao_.isCreated()) {
+            crosshair_vao_.destroy();
+        }
         logic_graph_renderer_.Destroy();
         map_entity_scene_.Destroy();
         aabb_renderer_.Destroy();
@@ -313,6 +317,14 @@ void ViewportWidget::SetShowUvGrid(bool enabled) {
     update();
 }
 
+void ViewportWidget::SetShowCrosshair(bool enabled) {
+    if (show_crosshair_ == enabled) {
+        return;
+    }
+    show_crosshair_ = enabled;
+    update();
+}
+
 void ViewportWidget::SetUseTextures(bool enabled) {
     render_settings_.use_textures = enabled;
     model_render_settings_.use_textures = enabled;
@@ -394,6 +406,7 @@ void ViewportWidget::initializeGL() {
         return;
     }
 
+    InitCrosshairOverlay();
     gl_initialized_ = true;
     if (pending_geometry_) {
         world_renderer_.UploadGeometry(*pending_geometry_, tex_loader_.get(), prefer_hd_);
@@ -441,6 +454,7 @@ void ViewportWidget::paintGL() {
         map_entity_scene_.Render(vp, cam_pos, entity_settings_, model_render_settings_, selected_entity_index_);
         aabb_renderer_.Render(vp, entity_settings_, selected_entity_index_);
         logic_graph_renderer_.Render(vp, logic_graph_settings_, selected_entity_index_);
+        RenderCrosshairOverlay();
     }
 
     ++fps_frames_;
@@ -489,6 +503,75 @@ void ViewportWidget::TickFrame() {
         const auto p = camera_.Position();
         emit statusUpdated(current_fps_, p.x, p.y, p.z, camera_.MoveSpeed());
     }
+}
+
+void ViewportWidget::InitCrosshairOverlay() {
+    static constexpr const char* kVertSrc = R"(
+#version 450 core
+uniform vec2 uHalfSizeNdc;
+out vec2 vLocal;
+void main() {
+    const vec2 corners[4] = vec2[4](
+        vec2(-1.0, -1.0),
+        vec2( 1.0, -1.0),
+        vec2(-1.0,  1.0),
+        vec2( 1.0,  1.0)
+    );
+    vLocal = corners[gl_VertexID];
+    gl_Position = vec4(vLocal * uHalfSizeNdc, 0.0, 1.0);
+}
+)";
+    static constexpr const char* kFragSrc = R"(
+#version 450 core
+in vec2 vLocal;
+out vec4 FragColor;
+void main() {
+    if (dot(vLocal, vLocal) > 1.0) {
+        discard;
+    }
+    FragColor = vec4(1.0, 1.0, 1.0, 1.0);
+}
+)";
+
+    crosshair_shader_ = std::make_unique<QOpenGLShaderProgram>();
+    if (!crosshair_shader_->addShaderFromSourceCode(QOpenGLShader::Vertex, kVertSrc) ||
+        !crosshair_shader_->addShaderFromSourceCode(QOpenGLShader::Fragment, kFragSrc) ||
+        !crosshair_shader_->link()) {
+        crosshair_shader_.reset();
+        return;
+    }
+    crosshair_vao_.create();
+}
+
+void ViewportWidget::RenderCrosshairOverlay() {
+    if (!show_crosshair_ || !crosshair_shader_ || !crosshair_vao_.isCreated()) {
+        return;
+    }
+    auto* f = context() ? context()->functions() : nullptr;
+    if (!f) {
+        return;
+    }
+
+    const qreal dpr = devicePixelRatioF();
+    const float pw = std::max(1.0f, static_cast<float>(std::lround(width() * dpr)));
+    const float ph = std::max(1.0f, static_cast<float>(std::lround(height() * dpr)));
+    const float radius_px = std::max(2.5f, static_cast<float>(3.0 * dpr));
+
+    f->glDisable(GL_DEPTH_TEST);
+    f->glDisable(GL_CULL_FACE);
+    f->glEnable(GL_BLEND);
+    f->glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ZERO);
+
+    crosshair_shader_->bind();
+    crosshair_shader_->setUniformValue("uHalfSizeNdc", (radius_px * 2.0f) / pw, (radius_px * 2.0f) / ph);
+    crosshair_vao_.bind();
+    f->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    crosshair_vao_.release();
+    crosshair_shader_->release();
+
+    f->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    f->glDisable(GL_BLEND);
+    f->glEnable(GL_DEPTH_TEST);
 }
 
 void ViewportWidget::mousePressEvent(QMouseEvent* event) {

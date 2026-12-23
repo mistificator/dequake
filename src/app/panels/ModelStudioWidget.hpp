@@ -107,6 +107,7 @@ private:
     void OnLoadBakeRecipe();
     void OnBakeMd2();
     void OnCaptureCurrentSkinVariant();
+    void OnPreviewSkinVariant(int variant_index, const models::ActorSkinVariant& variant);
     void OnRenderPortrait();
     void OnCopyMissingShaders();
     void OnLoadExternalMd5Anim();

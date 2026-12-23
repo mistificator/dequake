@@ -451,6 +451,8 @@ void ModelStudioWidget::BuildUi() {
     connect(bake_panel_, &ActorBakePanel::bakeMd2Requested, this, &ModelStudioWidget::OnBakeMd2);
     connect(bake_panel_, &ActorBakePanel::captureCurrentSkinVariantRequested,
             this, &ModelStudioWidget::OnCaptureCurrentSkinVariant);
+    connect(bake_panel_, &ActorBakePanel::skinVariantPreviewRequested,
+            this, &ModelStudioWidget::OnPreviewSkinVariant);
     connect(bake_panel_, &ActorBakePanel::renderPortraitRequested,
             this, &ModelStudioWidget::OnRenderPortrait);
 
@@ -759,6 +761,7 @@ void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
     viewport_->SetModelScale(1.0f);
     viewport_->SetModelZOffset(0.0f);
     viewport_->SetModelYawOffset(0.0f);
+    viewport_->ResetPreviewColorGrade();
 
     if (auto_assemble_check_ && auto_assemble_check_->isChecked()) {
         if (models::RtcwAssemblyResolver::IsRtcwCharacterPath(*vfs_, virtual_path)) {
@@ -812,20 +815,30 @@ bool ModelStudioWidget::LoadModelIntoSlot(
         viewport_->SetSlotModel(
             slot, asset, std::move(tex_loader), prefer_hd_textures_, reset_camera, attachment);
 
-        auto& ui = slot_ui_[SlotIdx(slot)];
-        ui.skin_options.clear();
+        auto& ui = slot_ui_[static_cast<std::size_t>(slot)];
+        ui.skin_options = models::ModelLoader::FindSkinOptions(*vfs_, *asset);
+
         {
-            QSignalBlocker blocker(ui.skin_combo);
+            QSignalBlocker b(ui.skin_combo);
             ui.skin_combo->clear();
-            if (asset->format == models::ModelFormat::Md3 ||
-                asset->format == models::ModelFormat::Mdc ||
-                asset->format == models::ModelFormat::Mds) {
-                ui.skin_options = models::Q3SkinParser::FindSkinsForModel(*vfs_, virtual_path);
-                for (const auto& opt : ui.skin_options) {
-                    ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
+            int active_idx = 0;
+            const std::string active_tex =
+                (!asset->materials.empty()) ? asset->materials[0].diffuse_texture_path : std::string{};
+            const std::string active_stem = util::ToLowerAscii(util::FileStem(active_tex));
+
+            for (std::size_t i = 0; i < ui.skin_options.size(); ++i) {
+                const auto& opt = ui.skin_options[i];
+                ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
+                if (!active_tex.empty() &&
+                    (util::EqualsIgnoreCase(opt.virtual_path, active_tex) ||
+                     (!active_stem.empty() && util::EqualsIgnoreCase(opt.skin_name, active_stem)))) {
+                    active_idx = static_cast<int>(i);
                 }
             }
             ui.skin_combo->setEnabled(!ui.skin_options.empty());
+            if (!ui.skin_options.empty()) {
+                ui.skin_combo->setCurrentIndex(active_idx);
+            }
         }
 
         if (!defer_ui_refresh) {
@@ -1080,11 +1093,11 @@ void ModelStudioWidget::OnHeadVariantChanged(int combo_index) {
 }
 
 void ModelStudioWidget::OnSlotSkinChanged(ModelSlot slot, int combo_index) {
-    if (!vfs_ || combo_index < 0) {
+    if (!vfs_) {
         return;
     }
-    auto& ui = slot_ui_[SlotIdx(slot)];
-    if (static_cast<std::size_t>(combo_index) >= ui.skin_options.size()) {
+    const auto& ui = slot_ui_[static_cast<std::size_t>(slot)];
+    if (combo_index < 0 || static_cast<std::size_t>(combo_index) >= ui.skin_options.size()) {
         return;
     }
 
@@ -1094,13 +1107,11 @@ void ModelStudioWidget::OnSlotSkinChanged(ModelSlot slot, int combo_index) {
     }
 
     const auto& opt = ui.skin_options[static_cast<std::size_t>(combo_index)];
-    if (const auto skin_map = models::Q3SkinParser::LoadFromVfs(*vfs_, opt.virtual_path)) {
-        models::ModelLoader::ApplyQ3Skin(*asset, *skin_map);
+    if (models::ModelLoader::ApplySkinOption(*vfs_, *asset, opt.virtual_path)) {
+        viewport_->ResetPreviewColorGrade();
         viewport_->RefreshSlotMaterials(slot, prefer_hd_textures_);
         emit statusMessageRequested(
-            QString("Applied skin '%1' to %2")
-                .arg(QString::fromStdString(opt.skin_name))
-                .arg(SlotDisplayName(slot)));
+            QString("Applied skin '%1'").arg(QString::fromStdString(opt.skin_name)), 3000);
     }
 }
 
@@ -1806,8 +1817,8 @@ void ModelStudioWidget::OnCaptureCurrentSkinVariant() {
     if (!has_any_skin) {
         QMessageBox::information(
             this,
-            "No Active .skin Selected",
-            "Select a .skin file on the Assembly tab (for Q3 / RTCW models) before capturing,\n"
+            "No Active Skin Selected",
+            "Select a skin on the Assembly tab before capturing,\n"
             "or use '+ Tint...' to add a color-graded variant for any model.");
         return;
     }
@@ -1844,6 +1855,51 @@ void ModelStudioWidget::OnCaptureCurrentSkinVariant() {
 
     bake_panel_->AddSkinVariant(std::move(var));
     emit statusMessageRequested("Added .skin variant to Multi-Skin list", 3500);
+}
+
+void ModelStudioWidget::OnPreviewSkinVariant(
+    int variant_index,
+    const models::ActorSkinVariant& variant) {
+    if (!vfs_) {
+        return;
+    }
+
+    const std::array<std::string, kModelSlotCount> var_skins = {
+        variant.primary_skin_path,
+        variant.upper_skin_path,
+        variant.head_skin_path,
+        variant.weapon_skin_path
+    };
+
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        const auto slot = static_cast<ModelSlot>(i);
+        auto asset = viewport_->SlotAsset(slot);
+        if (!asset) {
+            continue;
+        }
+
+        std::string target_skin;
+        if (variant_index > 0 && !var_skins[i].empty()) {
+            target_skin = var_skins[i];
+        } else {
+            const auto& ui = slot_ui_[i];
+            const int cur_idx = ui.skin_combo ? ui.skin_combo->currentIndex() : -1;
+            if (cur_idx >= 0 && static_cast<std::size_t>(cur_idx) < ui.skin_options.size()) {
+                target_skin = ui.skin_options[static_cast<std::size_t>(cur_idx)].virtual_path;
+            }
+        }
+
+        if (!target_skin.empty() &&
+            models::ModelLoader::ApplySkinOption(*vfs_, *asset, target_skin)) {
+            viewport_->RefreshSlotMaterials(slot, prefer_hd_textures_);
+        }
+    }
+
+    if (variant_index <= 0) {
+        viewport_->ResetPreviewColorGrade();
+    } else {
+        viewport_->SetPreviewColorGrade(variant.tint_rgb, variant.saturation);
+    }
 }
 
 void ModelStudioWidget::OnRenderPortrait() {

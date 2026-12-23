@@ -6,22 +6,75 @@
 #include "models/MdsLoader.hpp"
 #include "models/PlayerModelCatalog.hpp"
 #include "models/Q3AnimConfig.hpp"
+#include "textures/Q4MaterialTable.hpp"
 #include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
 #include <unordered_set>
+
+#include <glm/common.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace dequake::models {
 
 namespace {
 
-using util::ParentDir;
-using util::FileStem;
+bool IsAuxiliarySkinTextureStem(std::string_view stem, bool allow_weapon_stems) noexcept {
+    if (stem.empty() || stem.ends_with("_i")) {
+        return true;
+    }
+    if (!allow_weapon_stems && (stem == "weapon" || stem.starts_with("w_"))) {
+        return true;
+    }
+    if (stem.starts_with("ctf_")) {
+        return false;
+    }
 
-// Для Q2 моделей игроков (players/male/tris.md2) список скинов в заголовке MD2 часто пуст —
-// подбираем первый скин в той же папке (пропуская иконки HUD *_i.pcx)
+    static constexpr std::array<std::string_view, 19> kAuxSuffixes = {
+        "_bump", "_norm", "_normal", "_nrm",
+        "_rough", "_roughness", "_metal", "_metallic",
+        "_glow", "_light", "_emissive", "_spec", "_specular",
+        "_local", "_height", "_ao", "_orm", "_n", "_m"
+    };
+    for (const auto suf : kAuxSuffixes) {
+        if (stem.ends_with(suf)) {
+            return true;
+        }
+    }
+    if (stem.ends_with("_l") && stem != "ctf_l") {
+        return true;
+    }
+    return false;
+}
+
+int TextureFormatPriority(std::string_view virtual_path) noexcept {
+    const std::string lower = util::ToLowerAscii(virtual_path);
+    if (lower.ends_with(".png")) return 5;
+    if (lower.ends_with(".tga")) return 4;
+    if (lower.ends_with(".jpg")) return 3;
+    if (lower.ends_with(".dds")) return 2;
+    if (lower.ends_with(".pcx")) return 1;
+    return 0;
+}
+
+std::string ParentDirectoryOfDir(std::string_view dir_with_slash) {
+    if (dir_with_slash.empty()) {
+        return {};
+    }
+    std::string_view trimmed = dir_with_slash;
+    if (trimmed.ends_with('/')) {
+        trimmed.remove_suffix(1U);
+    }
+    return util::ParentDir(trimmed);
+}
+
 void TryAssignFallbackMd2Skin(const vfs::VirtualFileSystem& vfs, ModelAsset& asset) {
     if (asset.materials.empty()) {
         return;
@@ -32,9 +85,359 @@ void TryAssignFallbackMd2Skin(const vfs::VirtualFileSystem& vfs, ModelAsset& ass
         }
     }
 
-    const std::string skin = PlayerModelCatalog::FindSkinTexturePath(vfs, asset.source_virtual_path);
-    if (!skin.empty()) {
-        asset.materials[0].diffuse_texture_path = skin;
+    const std::string fallback =
+        PlayerModelCatalog::FindSkinTexturePath(vfs, asset.source_virtual_path);
+    if (!fallback.empty()) {
+        asset.materials[0].diffuse_texture_path = fallback;
+    }
+}
+
+bool HasDirectTextureInVfs(
+    const vfs::VirtualFileSystem& vfs,
+    std::string_view base_prefix,
+    std::string_view model_dir,
+    std::string_view raw_tex_path) {
+    const std::string norm = util::NormalizeVirtualPath(raw_tex_path);
+    if (norm.empty()) {
+        return false;
+    }
+
+    auto exists_with_any_ext = [&](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        if (vfs.Exists(p)) return true;
+        const std::size_t dot = p.rfind('.');
+        const std::size_t slash = p.rfind('/');
+        const std::string stem = (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+                                     ? p.substr(0, dot)
+                                     : p;
+        for (const std::string_view ext : { ".png", ".tga", ".jpg", ".dds", ".pcx" }) {
+            if (vfs.Exists(stem + std::string(ext))) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (exists_with_any_ext(norm)) return true;
+    if (!model_dir.empty() && exists_with_any_ext(std::string(model_dir) + norm)) return true;
+    if (!base_prefix.empty() && !norm.starts_with(base_prefix) &&
+        exists_with_any_ext(std::string(base_prefix) + norm)) {
+        return true;
+    }
+    return false;
+}
+
+std::string FindTextureByStemInDir(
+    const vfs::VirtualFileSystem& vfs,
+    std::string_view dir,
+    std::string_view target_stem) {
+    if (dir.empty() || target_stem.empty()) {
+        return {};
+    }
+    static constexpr std::array<std::string_view, 5> kExts = { ".png", ".tga", ".jpg", ".dds", ".pcx" };
+    for (const auto ext : kExts) {
+        const std::string cand = std::string(dir) + std::string(target_stem) + std::string(ext);
+        if (vfs.Exists(cand)) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+glm::vec3 SampleVecKeys(const std::vector<VecKey>& keys, double t) noexcept {
+    if (keys.empty()) return glm::vec3(0.0f);
+    if (keys.size() == 1U || t <= keys.front().time) return keys.front().value;
+    if (t >= keys.back().time) return keys.back().value;
+
+    const auto it = std::upper_bound(
+        keys.begin(), keys.end(), t,
+        [](double val, const VecKey& k) { return val < k.time; });
+    const auto& k1 = *it;
+    const auto& k0 = *(it - 1);
+    const double dt = k1.time - k0.time;
+    const float alpha = (dt > 1e-7) ? static_cast<float>((t - k0.time) / dt) : 0.0f;
+    return glm::mix(k0.value, k1.value, std::clamp(alpha, 0.0f, 1.0f));
+}
+
+glm::quat SampleQuatKeys(const std::vector<QuatKey>& keys, double t) noexcept {
+    if (keys.empty()) return glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    if (keys.size() == 1U || t <= keys.front().time) return glm::normalize(keys.front().value);
+    if (t >= keys.back().time) return glm::normalize(keys.back().value);
+
+    const auto it = std::upper_bound(
+        keys.begin(), keys.end(), t,
+        [](double val, const QuatKey& k) { return val < k.time; });
+    const auto& k1 = *it;
+    const auto& k0 = *(it - 1);
+    const double dt = k1.time - k0.time;
+    const float alpha = (dt > 1e-7) ? static_cast<float>((t - k0.time) / dt) : 0.0f;
+    return glm::normalize(glm::slerp(
+        glm::normalize(k0.value), glm::normalize(k1.value), std::clamp(alpha, 0.0f, 1.0f)));
+}
+
+std::vector<VecKey> SliceVecKeys(const std::vector<VecKey>& keys, double t0, double t1) {
+    std::vector<VecKey> out;
+    if (keys.empty()) {
+        return out;
+    }
+    if (keys.size() == 1U) {
+        out.push_back(VecKey{ 0.0, keys.front().value });
+        return out;
+    }
+
+    constexpr double kEps = 1e-4;
+    for (const auto& k : keys) {
+        if (k.time >= t0 - kEps && k.time <= t1 + kEps) {
+            out.push_back(VecKey{ std::max(0.0, k.time - t0), k.value });
+        }
+    }
+
+    if (out.empty() || out.front().time > kEps) {
+        out.insert(out.begin(), VecKey{ 0.0, SampleVecKeys(keys, t0) });
+    }
+    const double dur = std::max(0.0, t1 - t0);
+    if (dur > kEps && (out.back().time + kEps < dur)) {
+        out.push_back(VecKey{ dur, SampleVecKeys(keys, t1) });
+    }
+    return out;
+}
+
+std::vector<QuatKey> SliceQuatKeys(const std::vector<QuatKey>& keys, double t0, double t1) {
+    std::vector<QuatKey> out;
+    if (keys.empty()) {
+        return out;
+    }
+    if (keys.size() == 1U) {
+        out.push_back(QuatKey{ 0.0, keys.front().value });
+        return out;
+    }
+
+    constexpr double kEps = 1e-4;
+    for (const auto& k : keys) {
+        if (k.time >= t0 - kEps && k.time <= t1 + kEps) {
+            out.push_back(QuatKey{ std::max(0.0, k.time - t0), k.value });
+        }
+    }
+
+    if (out.empty() || out.front().time > kEps) {
+        out.insert(out.begin(), QuatKey{ 0.0, SampleQuatKeys(keys, t0) });
+    }
+    const double dur = std::max(0.0, t1 - t0);
+    if (dur > kEps && (out.back().time + kEps < dur)) {
+        out.push_back(QuatKey{ dur, SampleQuatKeys(keys, t1) });
+    }
+    return out;
+}
+
+AnimationClip SliceSkeletalClip(
+    const AnimationClip& src,
+    std::string name,
+    std::uint32_t start_frame,
+    std::uint32_t frame_count,
+    double max_src_tick,
+    double target_tps) {
+    const double t0 = std::clamp(static_cast<double>(start_frame), 0.0, max_src_tick);
+    const std::uint32_t last_frame = (frame_count > 0U) ? (start_frame + frame_count - 1U) : start_frame;
+    const double t1 = std::clamp(static_cast<double>(last_frame), t0, max_src_tick);
+
+    AnimationClip clip;
+    clip.name = std::move(name);
+    clip.kind = AnimationKind::Skeletal;
+    clip.start_frame = start_frame;
+    clip.frame_count = frame_count;
+    clip.ticks_per_second = (target_tps > 1e-4) ? target_tps : 10.0;
+    clip.duration_ticks = std::max(0.0, t1 - t0);
+    clip.channels.reserve(src.channels.size());
+
+    for (const auto& ch : src.channels) {
+        NodeAnimChannel sliced;
+        sliced.node_name = ch.node_name;
+        sliced.position_keys = SliceVecKeys(ch.position_keys, t0, t1);
+        sliced.rotation_keys = SliceQuatKeys(ch.rotation_keys, t0, t1);
+        sliced.scale_keys = SliceVecKeys(ch.scale_keys, t0, t1);
+        clip.channels.push_back(std::move(sliced));
+    }
+
+    return clip;
+}
+
+struct FrameRangeSpec {
+    std::string name;
+    std::uint32_t start_frame = 0;
+    std::uint32_t frame_count = 0;
+    double tps = 10.0;
+};
+
+std::vector<FrameRangeSpec> CanonicalQ2PlayerRanges() {
+    return {
+        { "stand",   0,  40, 10.0 },
+        { "run",     40,  6, 10.0 },
+        { "attack",  46,  8, 10.0 },
+        { "pain1",   54,  4, 10.0 },
+        { "pain2",   58,  4, 10.0 },
+        { "pain3",   62,  4, 10.0 },
+        { "jump",    66,  6, 10.0 },
+        { "flip",    72, 12, 10.0 },
+        { "salute",  84, 11, 10.0 },
+        { "taunt",   95, 17, 10.0 },
+        { "wave",   112, 11, 10.0 },
+        { "point",  123, 12, 10.0 },
+        { "crstnd", 135, 19, 10.0 },
+        { "crwalk", 154,  6, 10.0 },
+        { "crattak",160,  9, 10.0 },
+        { "crpain", 169,  4, 10.0 },
+        { "crdeath",173,  5, 10.0 },
+        { "death1", 178,  6, 10.0 },
+        { "death2", 184,  6, 10.0 },
+        { "death3", 190,  8, 10.0 }
+    };
+}
+
+// Автоподхват скинов из ../ и нарезка единого .md5anim по парному ../<stem>.md2 для Quake II Remastered MD5
+void ApplyQ2RemasterMd5Fixups(
+    const vfs::VirtualFileSystem& vfs,
+    ModelAsset& asset,
+    const ModelLoadOptions& options) {
+    if (asset.format != ModelFormat::Md5) {
+        return;
+    }
+
+    const std::string norm = util::NormalizeVirtualPath(asset.source_virtual_path);
+    const std::string dir = util::ParentDir(norm);
+    const bool in_md5_subdir = (dir == "md5/" || dir.ends_with("/md5/"));
+    if (!in_md5_subdir) {
+        return;
+    }
+
+    const std::string parent_dir = ParentDirectoryOfDir(dir);
+    if (parent_dir.empty()) {
+        return;
+    }
+
+    const std::string stem = util::FileStem(norm);
+    const std::string prefix = options.base_prefix.empty()
+                                   ? vfs.FindMountPrefix(norm)
+                                   : util::EnsureTrailingSlash(options.base_prefix);
+
+    // 1. Ищем парный .md2 на уровень выше (например, players/male/tris.md2)
+    std::string companion_md2_path;
+    const std::string direct_md2 = parent_dir + stem + ".md2";
+    if (vfs.Exists(direct_md2)) {
+        companion_md2_path = direct_md2;
+    } else if (!prefix.empty() && parent_dir.starts_with(prefix)) {
+        const std::string unprefixed = parent_dir.substr(prefix.size()) + stem + ".md2";
+        if (vfs.Exists(unprefixed)) {
+            companion_md2_path = unprefixed;
+        }
+    }
+
+    std::optional<ModelAsset> companion_md2;
+    if (!companion_md2_path.empty()) {
+        try {
+            ModelAsset md2 = Md2Loader::LoadFromVfs(vfs, companion_md2_path);
+            TryAssignFallbackMd2Skin(vfs, md2);
+            companion_md2 = std::move(md2);
+        } catch (...) {}
+    }
+
+    // 2. Подбираем реальную текстуру вместо плейсхолдера skin_1_d.tga
+    std::string fallback_skin;
+    if (companion_md2 && !companion_md2->materials.empty() &&
+        !companion_md2->materials[0].diffuse_texture_path.empty()) {
+        fallback_skin = companion_md2->materials[0].diffuse_texture_path;
+    }
+
+    if (fallback_skin.empty()) {
+        const bool is_weapon = (stem == "weapon" || stem.starts_with("w_") || stem.starts_with("a_"));
+        if (is_weapon) {
+            fallback_skin = FindTextureByStemInDir(vfs, parent_dir, stem);
+            if (fallback_skin.empty()) {
+                fallback_skin = FindTextureByStemInDir(vfs, parent_dir, "weapon");
+            }
+        }
+        if (fallback_skin.empty()) {
+            fallback_skin = PlayerModelCatalog::FindSkinTexturePath(vfs, parent_dir + "tris.md2");
+        }
+    }
+
+    if (!fallback_skin.empty()) {
+        for (auto& mat : asset.materials) {
+            const std::string lower_name = util::ToLowerAscii(mat.name);
+            const std::string lower_tex = util::ToLowerAscii(mat.diffuse_texture_path);
+            if (textures::Q4MaterialTable::IsKnownInvisibleName(lower_name) ||
+                textures::Q4MaterialTable::IsKnownInvisibleName(lower_tex)) {
+                continue;
+            }
+            if (HasDirectTextureInVfs(vfs, prefix, dir, mat.diffuse_texture_path)) {
+                continue;
+            }
+
+            // Сначала пробуем найти текстуру в ../ по имени самого материала (без _d)
+            std::string stem_try = util::ToLowerAscii(util::FileStem(mat.diffuse_texture_path));
+            if (stem_try.size() > 2U && stem_try.ends_with("_d")) {
+                stem_try.resize(stem_try.size() - 2U);
+            }
+            const std::string direct_hit = FindTextureByStemInDir(vfs, parent_dir, stem_try);
+            mat.diffuse_texture_path = !direct_hit.empty() ? direct_hit : fallback_skin;
+        }
+    }
+
+    // 3. Нарезаем единый скелетный клип (например, 198 кадров игрока) на именованные клипы по .md2
+    if (!options.md5anim_override_path.empty() || asset.animations.size() != 1U) {
+        return;
+    }
+
+    const AnimationClip& src = asset.animations[0];
+    if (src.kind != AnimationKind::Skeletal || src.channels.empty() || src.duration_ticks < 2.0) {
+        return;
+    }
+
+    std::vector<FrameRangeSpec> specs;
+    if (companion_md2 && companion_md2->animations.size() > 1U) {
+        specs.reserve(companion_md2->animations.size());
+        for (const auto& c : companion_md2->animations) {
+            if (c.frame_count > 0U) {
+                specs.push_back(FrameRangeSpec{
+                    c.name,
+                    c.start_frame,
+                    c.frame_count,
+                    (c.ticks_per_second > 1e-4) ? c.ticks_per_second : 10.0
+                });
+            }
+        }
+    } else if ((parent_dir.starts_with("players/") || parent_dir.find("/players/") != std::string::npos) &&
+               util::EqualsIgnoreCase(stem, "tris") &&
+               src.duration_ticks >= 190.0) {
+        specs = CanonicalQ2PlayerRanges();
+    }
+
+    if (specs.size() <= 1U) {
+        return;
+    }
+
+    double max_src_tick = src.duration_ticks;
+    for (const auto& ch : src.channels) {
+        if (!ch.position_keys.empty()) max_src_tick = std::max(max_src_tick, ch.position_keys.back().time);
+        if (!ch.rotation_keys.empty()) max_src_tick = std::max(max_src_tick, ch.rotation_keys.back().time);
+    }
+
+    std::vector<AnimationClip> sliced_list;
+    sliced_list.reserve(specs.size() + 1U);
+
+    for (const auto& sp : specs) {
+        if (static_cast<double>(sp.start_frame) > max_src_tick + 0.5) {
+            continue;
+        }
+        sliced_list.push_back(
+            SliceSkeletalClip(src, sp.name, sp.start_frame, sp.frame_count, max_src_tick, sp.tps));
+    }
+
+    if (!sliced_list.empty()) {
+        AnimationClip all_clip = src;
+        all_clip.name = "all_frames";
+        all_clip.ticks_per_second = 10.0;
+        sliced_list.push_back(std::move(all_clip));
+        asset.animations = std::move(sliced_list);
     }
 }
 
@@ -44,7 +447,7 @@ ModelAsset ModelLoader::LoadFromVfs(
     const vfs::VirtualFileSystem& vfs,
     std::string_view virtual_path,
     const ModelLoadOptions& options) {
-    const std::string norm = vfs::VirtualFileSystem::NormalizePath(virtual_path);
+    const std::string norm = util::NormalizeVirtualPath(virtual_path);
     const ModelFormat fmt = AssimpModelLoader::DetectFormatFromPath(norm);
 
     if (fmt == ModelFormat::Md2) {
@@ -72,10 +475,9 @@ ModelAsset ModelLoader::LoadFromVfs(
                     const std::size_t total_frames = asset.meshes[0].morph_frames.size();
                     auto named_clips = anim_cfg->BuildClipsForPart(part, total_frames);
                     if (!named_clips.empty()) {
-                        // Оставляем "all_frames" в конце списка для полной прокрутки
                         AnimationClip all_clip = asset.animations.empty()
-                            ? AnimationClip{}
-                            : std::move(asset.animations[0]);
+                        ? AnimationClip{}
+                        : std::move(asset.animations[0]);
                         asset.animations = std::move(named_clips);
                         if (all_clip.frame_count > 0) {
                             asset.animations.push_back(std::move(all_clip));
@@ -119,7 +521,10 @@ ModelAsset ModelLoader::LoadFromVfs(
     // MD5, glTF, GLB, FBX, OBJ -> Assimp поверх read-only VFS
     ModelAsset asset = AssimpModelLoader::LoadFromVfs(vfs, norm, options);
     if (!options.md5anim_override_path.empty() && !asset.animations.empty()) {
-        asset.animations[0].name = FileStem(options.md5anim_override_path);
+        asset.animations[0].name = util::FileStem(options.md5anim_override_path);
+    }
+    if (fmt == ModelFormat::Md5) {
+        ApplyQ2RemasterMd5Fixups(vfs, asset, options);
     }
     return asset;
 }
@@ -139,11 +544,136 @@ void ModelLoader::ApplyQ3Skin(ModelAsset& asset, const Q3SkinMap& skin) {
     }
 }
 
+std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
+    const vfs::VirtualFileSystem& vfs,
+    const ModelAsset& asset) {
+    const std::string norm = util::NormalizeVirtualPath(asset.source_virtual_path);
+    if (norm.empty()) {
+        return {};
+    }
+
+    if (asset.format == ModelFormat::Md3 ||
+        asset.format == ModelFormat::Mdc ||
+        asset.format == ModelFormat::Mds) {
+        return Q3SkinParser::FindSkinsForModel(vfs, norm);
+    }
+
+    if (asset.format != ModelFormat::Md2 && asset.format != ModelFormat::Md5) {
+        return {};
+    }
+
+    const std::string_view fname = util::FileName(norm);
+    const bool is_weapon_model = (fname == "weapon.md2" || fname.starts_with("w_") || fname.starts_with("a_"));
+    const std::string dir = util::ParentDir(norm);
+
+    std::vector<std::string> scan_dirs;
+    if (!dir.empty()) {
+        scan_dirs.push_back(dir);
+    }
+
+    // Для Quake II Remastered MD5 (players/male/md5/tris.md5mesh, models/monsters/.../md5/tris.md5mesh)
+    // текстуры скинов лежат на уровень выше (../)
+    if (asset.format == ModelFormat::Md5 && (dir == "md5/" || dir.ends_with("/md5/"))) {
+        const std::string parent = ParentDirectoryOfDir(dir);
+        if (!parent.empty()) {
+            scan_dirs.push_back(parent);
+        }
+    }
+
+    std::map<std::string, Q3SkinOption> by_stem;
+
+    auto offer_texture = [&](const std::string& tex_vpath, bool from_builtin) {
+        if (tex_vpath.empty()) {
+            return;
+        }
+        const std::string stem = util::ToLowerAscii(util::FileStem(tex_vpath));
+        if (stem.empty()) {
+            return;
+        }
+        if (!from_builtin && IsAuxiliarySkinTextureStem(stem, is_weapon_model)) {
+            return;
+        }
+
+        const auto it = by_stem.find(stem);
+        if (it == by_stem.end()) {
+            by_stem.emplace(stem, Q3SkinOption{ stem, tex_vpath });
+        } else if (TextureFormatPriority(tex_vpath) > TextureFormatPriority(it->second.virtual_path)) {
+            it->second.virtual_path = tex_vpath;
+        }
+    };
+
+    static constexpr std::array<std::string_view, 5> kExts = { ".png", ".tga", ".jpg", ".dds", ".pcx" };
+    for (const auto& sdir : scan_dirs) {
+        for (const auto ext : kExts) {
+            for (const auto& entry : vfs.FindInDirectory(sdir, ext, false)) {
+                offer_texture(entry.virtual_path, false);
+            }
+        }
+    }
+
+    // Сохраняем все встроенные скины из заголовка MD2 (например, monster_soldier или мультискиновый tris.md2)
+    if (asset.format == ModelFormat::Md2) {
+        for (const auto& mat : asset.materials) {
+            if (!mat.diffuse_texture_path.empty()) {
+                offer_texture(mat.diffuse_texture_path, true);
+            }
+        }
+    }
+
+    std::vector<Q3SkinOption> out;
+    out.reserve(by_stem.size());
+    for (auto& [_, opt] : by_stem) {
+        out.push_back(std::move(opt));
+    }
+    return out;
+}
+
+bool ModelLoader::ApplySkinOption(
+    const vfs::VirtualFileSystem& vfs,
+    ModelAsset& asset,
+    std::string_view skin_virtual_path) {
+    const std::string norm = util::NormalizeVirtualPath(skin_virtual_path);
+    if (norm.empty()) {
+        return false;
+    }
+
+    if (norm.ends_with(".skin")) {
+        const auto skin_map = Q3SkinParser::LoadFromVfs(vfs, norm);
+        if (!skin_map) {
+            return false;
+        }
+        ApplyQ3Skin(asset, *skin_map);
+        return true;
+    }
+
+    if (asset.materials.empty()) {
+        return false;
+    }
+
+    if (asset.format == ModelFormat::Md2) {
+        asset.materials[0].diffuse_texture_path = norm;
+        return true;
+    }
+
+    bool applied = false;
+    for (auto& mat : asset.materials) {
+        const std::string lower_name = util::ToLowerAscii(mat.name);
+        const std::string lower_tex = util::ToLowerAscii(mat.diffuse_texture_path);
+        if (textures::Q4MaterialTable::IsKnownInvisibleName(lower_name) ||
+            textures::Q4MaterialTable::IsKnownInvisibleName(lower_tex)) {
+            continue;
+        }
+        mat.diffuse_texture_path = norm;
+        applied = true;
+    }
+    return applied;
+}
+
 std::vector<std::string> ModelLoader::FindExternalMd5Animations(
     const vfs::VirtualFileSystem& vfs,
     std::string_view md5mesh_virtual_path) {
-    const std::string norm = vfs::VirtualFileSystem::NormalizePath(md5mesh_virtual_path);
-    const std::string dir = ParentDir(norm);
+    const std::string norm = util::NormalizeVirtualPath(md5mesh_virtual_path);
+    const std::string dir = util::ParentDir(norm);
 
     std::vector<std::string> result;
     if (dir.empty()) {
@@ -164,7 +694,7 @@ std::optional<AnimationClip> ModelLoader::LoadExternalMd5Animation(
     ModelLoadOptions opts;
     opts.calc_tangents = false;
     opts.base_prefix = std::string(base_prefix);
-    opts.md5anim_override_path = vfs::VirtualFileSystem::NormalizePath(md5anim_virtual_path);
+    opts.md5anim_override_path = util::NormalizeVirtualPath(md5anim_virtual_path);
 
     ModelAsset loaded = AssimpModelLoader::LoadFromVfs(vfs, md5mesh_virtual_path, opts);
     if (loaded.animations.empty()) {
@@ -172,7 +702,7 @@ std::optional<AnimationClip> ModelLoader::LoadExternalMd5Animation(
     }
 
     AnimationClip clip = std::move(loaded.animations[0]);
-    clip.name = FileStem(opts.md5anim_override_path);
+    clip.name = util::FileStem(opts.md5anim_override_path);
     return clip;
 }
 

@@ -29,6 +29,8 @@ struct ModelRenderSettings {
     bool show_normals = false;
     bool nearest_filtering = false;
     bool show_collision_meshes = false; // Отображать служебные Q4 *_collision / nodraw в каркасе
+    glm::vec3 preview_tint_rgb{ 1.0f, 1.0f, 1.0f };
+    float preview_saturation = 1.0f;
 };
 
 struct StudioHelperSettings {

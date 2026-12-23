@@ -23,6 +23,8 @@
 
 #include <QElapsedTimer>
 #include <QOpenGLWidget>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLVertexArrayObject>
 #include <QPointF>
 #include <QTimer>
 
@@ -71,6 +73,8 @@ public:
     void SetWireframe(bool enabled);
     void SetBackfaceCulling(bool enabled);
     void SetShowUvGrid(bool enabled);
+    void SetShowCrosshair(bool enabled);
+    bool ShowCrosshair() const noexcept { return show_crosshair_; }
     void SetUseTextures(bool enabled);
     void SetNearestFiltering(bool enabled);
 
@@ -109,6 +113,8 @@ protected:
 
 private:
     void TickFrame();
+    void InitCrosshairOverlay();
+    void RenderCrosshairOverlay();
     void ApplyEntitySceneNow(std::vector<config::EntityBox> boxes,
                              std::unordered_map<int, patches::EntityPatchStatus> patch_statuses);
     std::optional<float> RaycastFloorZ(const glm::vec3& from_pos, float max_drop = 1536.0f) const noexcept;
@@ -129,6 +135,9 @@ private:
     std::string map_prefix_;
     std::shared_ptr<textures::TextureLoader> tex_loader_;
     bool prefer_hd_ = true;
+    bool show_crosshair_ = true;
+    QOpenGLVertexArrayObject crosshair_vao_;
+    std::unique_ptr<QOpenGLShaderProgram> crosshair_shader_;
 
     bool gl_initialized_ = false;
     bool skybox_needs_reload_ = true;

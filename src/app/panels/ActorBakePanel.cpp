@@ -81,7 +81,7 @@ QString DescribeSkinVariant(const models::ActorSkinVariant& v) {
 ActorBakePanel::ActorBakePanel(QWidget* parent)
     : QWidget(parent) {
     BuildUi();
-    RebuildSkinVariantsTable();
+    RebuildSkinVariantsTable(0);
     RefreshBudgetSummary();
 }
 
@@ -166,7 +166,7 @@ void ActorBakePanel::BuildUi() {
     layout->addWidget(cfg_group);
 
     // --- 3. Мультискины MD2 (skinnum 0..N) ---
-    auto* skins_group = new QGroupBox("Multi-Skin Variants (skinnum 0..N)", content);
+    auto* skins_group = new QGroupBox("Multi-Skin Variants (click row to preview in 3D)", content);
     auto* skins_layout = new QVBoxLayout(skins_group);
     skins_layout->setSpacing(4);
 
@@ -181,13 +181,14 @@ void ActorBakePanel::BuildUi() {
     skin_variants_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     skin_variants_table_->setMinimumHeight(96);
     skin_variants_table_->setMaximumHeight(140);
+    skin_variants_table_->setToolTip("Click a row to preview tint/skin in 3D viewport; double-click to edit tint");
     skins_layout->addWidget(skin_variants_table_);
 
     auto* skin_btns = new QHBoxLayout();
-    add_current_skin_btn_ = new QPushButton("+ Capture .skin", skins_group);
-    add_current_skin_btn_->setToolTip("Add currently active .skin files from Assembly tab as next skinnum variant");
+    add_current_skin_btn_ = new QPushButton("+ Capture Skin", skins_group);
+    add_current_skin_btn_->setToolTip("Add currently active skin from Assembly tab as next skinnum variant");
     add_tint_skin_btn_ = new QPushButton("+ Tint...", skins_group);
-    add_tint_skin_btn_->setToolTip("Add color-graded skin variant (faction colors, stealth, medic, etc.)");
+    add_tint_skin_btn_->setToolTip("Add color-graded skin variant with live 3D preview");
     remove_skin_btn_ = new QPushButton("Del", skins_group);
     remove_skin_btn_->setFixedWidth(40);
     skin_btns->addWidget(add_current_skin_btn_, 1);
@@ -310,11 +311,23 @@ void ActorBakePanel::BuildUi() {
     connect(weapon_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
     connect(max_verts_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { RefreshBudgetSummary(); });
 
+    connect(skin_variants_table_, &QTableWidget::itemSelectionChanged, this, [this]() {
+        const auto items = skin_variants_table_->selectedItems();
+        if (!items.isEmpty()) {
+            EmitPreviewForRow(items.first()->row());
+        }
+    });
+    connect(skin_variants_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (row > 0 && static_cast<std::size_t>(row - 1) < skin_variants_.size()) {
+            OpenTintVariantDialog(row - 1);
+        }
+    });
+
     connect(auto_fit_btn_, &QPushButton::clicked, this, &ActorBakePanel::autoFitQ2BoxRequested);
     connect(auto_fill_btn_, &QPushButton::clicked, this, &ActorBakePanel::autoFillClipsRequested);
     connect(use_current_frame_btn_, &QPushButton::clicked, this, &ActorBakePanel::useCurrentFrameForFireRequested);
     connect(add_current_skin_btn_, &QPushButton::clicked, this, &ActorBakePanel::captureCurrentSkinVariantRequested);
-    connect(add_tint_skin_btn_, &QPushButton::clicked, this, &ActorBakePanel::OnAddTintVariantDialog);
+    connect(add_tint_skin_btn_, &QPushButton::clicked, this, [this]() { OpenTintVariantDialog(-1); });
     connect(remove_skin_btn_, &QPushButton::clicked, this, &ActorBakePanel::OnRemoveSelectedSkinVariant);
     connect(load_recipe_btn_, &QPushButton::clicked, this, &ActorBakePanel::loadRecipeRequested);
     connect(save_recipe_btn_, &QPushButton::clicked, this, &ActorBakePanel::saveRecipeRequested);
@@ -381,7 +394,8 @@ void ActorBakePanel::PopulateClipCombos(
     }
 }
 
-void ActorBakePanel::RebuildSkinVariantsTable() {
+void ActorBakePanel::RebuildSkinVariantsTable(int select_row) {
+    QSignalBlocker b(skin_variants_table_);
     skin_variants_table_->setRowCount(static_cast<int>(1U + skin_variants_.size()));
 
     skin_variants_table_->setRowHeight(0, 22);
@@ -397,6 +411,19 @@ void ActorBakePanel::RebuildSkinVariantsTable() {
         skin_variants_table_->setItem(r, 1, new QTableWidgetItem(QString::fromStdString(v.name)));
         skin_variants_table_->setItem(r, 2, new QTableWidgetItem(DescribeSkinVariant(v)));
     }
+
+    const int clamped = std::clamp(select_row, 0, skin_variants_table_->rowCount() - 1);
+    skin_variants_table_->selectRow(clamped);
+}
+
+void ActorBakePanel::EmitPreviewForRow(int row) {
+    if (row <= 0 || static_cast<std::size_t>(row - 1) >= skin_variants_.size()) {
+        models::ActorSkinVariant neutral;
+        neutral.name = "default";
+        emit skinVariantPreviewRequested(0, neutral);
+        return;
+    }
+    emit skinVariantPreviewRequested(row, skin_variants_[static_cast<std::size_t>(row - 1)]);
 }
 
 void ActorBakePanel::AddSkinVariant(models::ActorSkinVariant variant) {
@@ -404,17 +431,32 @@ void ActorBakePanel::AddSkinVariant(models::ActorSkinVariant variant) {
         variant.name = "skin_" + std::to_string(skin_variants_.size() + 1U);
     }
     skin_variants_.push_back(std::move(variant));
-    RebuildSkinVariantsTable();
+    const int new_row = static_cast<int>(skin_variants_.size());
+    RebuildSkinVariantsTable(new_row);
     RefreshBudgetSummary();
+    EmitPreviewForRow(new_row);
 }
 
 std::string ActorBakePanel::CurrentActorId() const {
     return actor_id_edit_ ? actor_id_edit_->text().trimmed().toStdString() : std::string{};
 }
 
-void ActorBakePanel::OnAddTintVariantDialog() {
+void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
+    const bool is_edit = (edit_variant_index >= 0 &&
+                          static_cast<std::size_t>(edit_variant_index) < skin_variants_.size());
+    const int prev_selected_row = skin_variants_table_->currentRow();
+
+    models::ActorSkinVariant initial;
+    if (is_edit) {
+        initial = skin_variants_[static_cast<std::size_t>(edit_variant_index)];
+    } else {
+        initial.name = "red_guard";
+        initial.tint_rgb = glm::vec3(1.25f, 0.72f, 0.70f);
+        initial.saturation = 1.05f;
+    }
+
     QDialog dlg(this);
-    dlg.setWindowTitle("Add Tinted Skin Variant");
+    dlg.setWindowTitle(is_edit ? "Edit Skin Variant Tint" : "Add Tinted Skin Variant");
     auto* form = new QFormLayout(&dlg);
 
     auto* preset_combo = new QComboBox(&dlg);
@@ -427,10 +469,8 @@ void ActorBakePanel::OnAddTintVariantDialog() {
     preset_combo->addItem("Wounded / Desaturated");
     form->addRow("Preset:", preset_combo);
 
-    auto* name_edit = new QLineEdit("red_guard", &dlg);
+    auto* name_edit = new QLineEdit(QString::fromStdString(initial.name), &dlg);
     form->addRow("Skin Name:", name_edit);
-
-    glm::vec3 tint{ 1.25f, 0.72f, 0.70f };
 
     auto* r_spin = new QDoubleSpinBox(&dlg);
     auto* g_spin = new QDoubleSpinBox(&dlg);
@@ -440,9 +480,9 @@ void ActorBakePanel::OnAddTintVariantDialog() {
         sp->setSingleStep(0.05);
         sp->setDecimals(2);
     }
-    r_spin->setValue(tint.r);
-    g_spin->setValue(tint.g);
-    b_spin->setValue(tint.b);
+    r_spin->setValue(initial.tint_rgb.r);
+    g_spin->setValue(initial.tint_rgb.g);
+    b_spin->setValue(initial.tint_rgb.b);
 
     auto* rgb_row = new QHBoxLayout();
     rgb_row->addWidget(new QLabel("R:", &dlg));
@@ -459,10 +499,21 @@ void ActorBakePanel::OnAddTintVariantDialog() {
     sat_spin->setRange(0.0, 2.0);
     sat_spin->setSingleStep(0.05);
     sat_spin->setDecimals(2);
-    sat_spin->setValue(1.05);
+    sat_spin->setValue(initial.saturation);
     form->addRow("Saturation:", sat_spin);
 
-    connect(preset_combo, &QComboBox::currentIndexChanged, &dlg, [&](int idx) {
+    auto emit_live_preview = [&]() {
+        models::ActorSkinVariant live = initial;
+        live.name = name_edit->text().trimmed().toStdString();
+        live.tint_rgb = glm::vec3(
+            static_cast<float>(r_spin->value()),
+            static_cast<float>(g_spin->value()),
+            static_cast<float>(b_spin->value()));
+        live.saturation = static_cast<float>(sat_spin->value());
+        emit skinVariantPreviewRequested(is_edit ? (edit_variant_index + 1) : 1, live);
+    };
+
+    connect(preset_combo, &QComboBox::activated, &dlg, [&](int idx) {
         struct Preset { const char* name; float r, g, b, sat; };
         static constexpr Preset kPresets[] = {
             { "red_guard",    1.25f, 0.72f, 0.70f, 1.05f },
@@ -480,8 +531,14 @@ void ActorBakePanel::OnAddTintVariantDialog() {
             g_spin->setValue(p.g);
             b_spin->setValue(p.b);
             sat_spin->setValue(p.sat);
+            emit_live_preview();
         }
     });
+
+    connect(r_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { emit_live_preview(); });
+    connect(g_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { emit_live_preview(); });
+    connect(b_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { emit_live_preview(); });
+    connect(sat_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { emit_live_preview(); });
 
     connect(pick_btn, &QPushButton::clicked, &dlg, [&]() {
         const QColor init(
@@ -501,15 +558,29 @@ void ActorBakePanel::OnAddTintVariantDialog() {
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     form->addRow(buttons);
 
+    // Сразу показываем живой предпросмотр при открытии диалога
+    emit_live_preview();
+
     if (dlg.exec() == QDialog::Accepted) {
-        models::ActorSkinVariant var;
+        models::ActorSkinVariant var = initial;
         var.name = name_edit->text().trimmed().toStdString();
         var.tint_rgb = glm::vec3(
             static_cast<float>(r_spin->value()),
             static_cast<float>(g_spin->value()),
             static_cast<float>(b_spin->value()));
         var.saturation = static_cast<float>(sat_spin->value());
-        AddSkinVariant(std::move(var));
+
+        if (is_edit) {
+            skin_variants_[static_cast<std::size_t>(edit_variant_index)] = std::move(var);
+            const int row = edit_variant_index + 1;
+            RebuildSkinVariantsTable(row);
+            RefreshBudgetSummary();
+            EmitPreviewForRow(row);
+        } else {
+            AddSkinVariant(std::move(var));
+        }
+    } else {
+        EmitPreviewForRow(prev_selected_row);
     }
 }
 
@@ -519,8 +590,10 @@ void ActorBakePanel::OnRemoveSelectedSkinVariant() {
         return;
     }
     skin_variants_.erase(skin_variants_.begin() + (row - 1));
-    RebuildSkinVariantsTable();
+    const int next_row = std::min(row - 1, static_cast<int>(skin_variants_.size()));
+    RebuildSkinVariantsTable(next_row);
     RefreshBudgetSummary();
+    EmitPreviewForRow(next_row);
 }
 
 void ActorBakePanel::UpdateSceneContext(
@@ -537,7 +610,7 @@ void ActorBakePanel::UpdateSceneContext(
         actor_id_edit_->clear();
         display_name_edit_->clear();
         skin_variants_.clear();
-        RebuildSkinVariantsTable();
+        RebuildSkinVariantsTable(0);
     }
 
     const bool has_model = (primary != nullptr);
@@ -559,7 +632,7 @@ void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
     display_name_edit_->setText(QString::fromStdString(recipe.display_name));
 
     skin_variants_ = recipe.skin_variants;
-    RebuildSkinVariantsTable();
+    RebuildSkinVariantsTable(0);
 
     {
         QSignalBlocker b1(weapon_mode_combo_);

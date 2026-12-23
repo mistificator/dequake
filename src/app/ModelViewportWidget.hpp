@@ -103,6 +103,8 @@ public:
     void SetShowNormals(bool enabled);
     void SetNearestFiltering(bool enabled);
     void SetShowCollisionMeshes(bool enabled);
+    void SetPreviewColorGrade(const glm::vec3& tint_rgb, float saturation);
+    void ResetPreviewColorGrade();
 
     void SetShowSkeleton(bool enabled);
     void SetShowTags(bool enabled);

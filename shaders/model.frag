@@ -7,6 +7,8 @@ in vec2 vUV;
 uniform sampler2D uAlbedoTex;
 uniform vec3 uCameraPos;
 uniform vec4 uDiffuseColor;
+uniform vec3 uTintRgb;
+uniform float uSaturation;
 uniform int uUseTextures;
 uniform int uShowNormals;
 
@@ -41,6 +43,11 @@ void main() {
     if (uUseTextures != 0) {
         albedo *= texture(uAlbedoTex, vUV).rgb;
     }
+
+    // Цветокоррекция 1-к-1 с ModelBaker::ApplyColorGrade (для живого предпросмотра Tint в Model Studio)
+    float luma = dot(albedo, vec3(0.299, 0.587, 0.114));
+    albedo = mix(vec3(luma), albedo, uSaturation) * uTintRgb;
+    albedo = clamp(albedo, vec3(0.0), vec3(1.0));
 
     FragColor = vec4(albedo * clamp(light, vec3(0.18), vec3(1.25)), 1.0);
 }

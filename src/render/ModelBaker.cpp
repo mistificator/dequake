@@ -51,7 +51,6 @@ struct LoadedSlot {
 };
 
 struct VariantSlotMaterials {
-    // Для каждого сабмеша слота — переопределённый материал (или копия базового)
     std::vector<models::ModelMaterial> per_submesh;
 };
 
@@ -73,8 +72,8 @@ struct BuiltTopology {
     std::vector<BakedMeshPart> parts;
     std::vector<glm::vec2> uvs;
     std::vector<std::uint32_t> indices;
-    textures::PackedAtlas atlas;                        // Базовый атлас (skinnum = 0)
-    std::vector<textures::RgbaImage> variant_atlases;   // Атласы вариантов (skinnum = 1..N) с той же UV-раскладкой
+    textures::PackedAtlas atlas;
+    std::vector<textures::RgbaImage> variant_atlases;
     std::uint32_t total_vertices = 0;
 };
 
@@ -367,7 +366,7 @@ textures::RgbaImage LoadMaterialImage(
     return MakeSolidColorTile(mat.diffuse_color);
 }
 
-// Применяет .skin-переопределение к лёгкой заглушке материалов слота без копирования вершин и анимаций
+// Применяет .skin ИЛИ прямую текстуру скина (MD2/MD5) к лёгкой заглушке материалов слота
 VariantSlotMaterials ResolveVariantSlotMaterials(
     const vfs::VirtualFileSystem& vfs,
     const LoadedSlot& slot,
@@ -392,10 +391,8 @@ VariantSlotMaterials ResolveVariantSlotMaterials(
     }
 
     if (!override_skin_path.empty()) {
-        if (const auto smap = models::Q3SkinParser::LoadFromVfs(vfs, override_skin_path)) {
-            models::ModelLoader::ApplyQ3Skin(stub, *smap);
-        } else {
-            out_warnings.push_back("Skin variant file not found in VFS: " + override_skin_path);
+        if (!models::ModelLoader::ApplySkinOption(vfs, stub, override_skin_path)) {
+            out_warnings.push_back("Skin variant not applied: " + override_skin_path);
         }
     }
 
@@ -453,7 +450,6 @@ BuiltTopology BuildTopologyAndAtlas(
     std::vector<textures::AtlasTileInput> base_tiles;
     std::unordered_map<std::string, std::size_t> tile_by_key;
 
-    // Запоминаем источник каждого тайла, чтобы собрать совпадающие по UV атласы вариантов
     struct TileSourceRef {
         BakeSlotKind slot = BakeSlotKind::Primary;
         std::size_t submesh_index = 0;
@@ -523,7 +519,6 @@ BuiltTopology BuildTopologyAndAtlas(
     constexpr std::uint32_t kAtlasPad = 2U;
     topo.atlas = textures::TextureAtlasPacker::Pack(base_tiles, atlas_size, kAtlasPad);
 
-    // Собираем атласы всех вариантов в строго тех же прямоугольниках regions[]
     if (!variants.empty()) {
         const std::uint32_t pad = (base_tiles.size() == 1U) ? 0U : kAtlasPad;
         const std::uint32_t aw = topo.atlas.image.width;
@@ -788,7 +783,6 @@ ModelBakeResult ModelBaker::BakeActor(
     result.actor_id = SanitizeActorDirName(
         recipe.actor_id.empty() ? models::ActorBakeRecipe::SuggestActorId(recipe.primary_path) : recipe.actor_id);
 
-    // 1. Загружаем или подхватываем предзагруженные слоты сцены
     ResolvedSlotSet resolved;
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> loader_cache;
 
@@ -828,9 +822,7 @@ ModelBakeResult ModelBaker::BakeActor(
             models::ModelLoader::LoadFromVfs(vfs, vpath, opts));
 
         if (!skin_path.empty()) {
-            if (const auto smap = models::Q3SkinParser::LoadFromVfs(vfs, skin_path)) {
-                models::ModelLoader::ApplyQ3Skin(*loaded, *smap);
-            }
+            models::ModelLoader::ApplySkinOption(vfs, *loaded, skin_path);
         }
 
         if (kind == BakeSlotKind::Primary && loaded->format == models::ModelFormat::Md5) {
@@ -880,7 +872,6 @@ ModelBakeResult ModelBaker::BakeActor(
         throw std::runtime_error("ModelBaker: primary model is missing");
     }
 
-    // 2. Определяем состав слотов для тела и отдельного VWeap-оружия
     std::vector<BakeSlotKind> body_slots = { BakeSlotKind::Primary };
     if (resolved.slots[kU].asset) body_slots.push_back(BakeSlotKind::Upper);
     if (resolved.slots[kH].asset) body_slots.push_back(BakeSlotKind::Head);
@@ -893,7 +884,6 @@ ModelBakeResult ModelBaker::BakeActor(
     const bool export_separate_weapon =
         has_weapon_asset && (recipe.weapon_mode == models::ActorWeaponExportMode::SeparateVWeap);
 
-    // 3. Резолвим мультискины и строим общую топологию + атласы
     const std::vector<ResolvedVariant> variants =
         ResolveSkinVariants(vfs, resolved, recipe, result.warnings);
 
@@ -912,7 +902,6 @@ ModelBakeResult ModelBaker::BakeActor(
     const std::string skin_ext = use_tga ? ".tga" : ".png";
     const std::string actor_vdir = "models/dequake/" + result.actor_id + "/";
 
-    // 4. Формируем таблицу скинов и семплируем все кадры по 8 игровым состояниям
     models::Md2BakeInput body_md2;
     body_md2.skin_virtual_paths.reserve(1U + variants.size());
     body_md2.skin_virtual_paths.push_back(actor_vdir + "skin" + skin_ext);
@@ -1050,7 +1039,6 @@ ModelBakeResult ModelBaker::BakeActor(
         frame_cursor = 1;
     }
 
-    // 5. Сохраняем все файлы пакета (базовый скин + варианты) на диск
     const std::filesystem::path actor_dir = output_root_dir / "models" / "dequake" / result.actor_id;
     std::filesystem::create_directories(actor_dir);
 
@@ -1098,7 +1086,6 @@ ModelBakeResult ModelBaker::BakeActor(
 
     result.total_frames = frame_cursor;
 
-    // 6. Записываем манифест актёра actor.dqmodel.json (включая список мультискинов)
     nlohmann::json manifest;
     manifest["schema_version"] = 1;
     manifest["actor_id"] = result.actor_id;
