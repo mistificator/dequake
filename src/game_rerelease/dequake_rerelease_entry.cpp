@@ -1,12 +1,18 @@
 #include "g_local.h"
 #include "patches/dequake_game_helpers.h"
+#include "rpg/dequake_dialogue_bridge.h"
+#include "rpg/dequake_rpg_bridge.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -19,18 +25,46 @@ extern "C" game_export_t* DequakeUpstream_GetGameAPI(game_import_t* import);
 
 namespace {
 
-using SpawnEntitiesFn = void (*)(const char* mapname, const char* entstring, const char* spawnpoint);
-using RunFrameFn = void (*)(bool main_loop);
+using InitFn           = void (*)();
+using ShutdownFn       = void (*)();
+using SpawnEntitiesFn  = void (*)(const char* mapname, const char* entstring, const char* spawnpoint);
+using WriteGameJsonFn  = char* (*)(bool autosave, size_t* out_size);
+using ReadGameJsonFn   = void (*)(const char* jsonString);
+using WriteLevelJsonFn = char* (*)(bool transition, size_t* out_size);
+using ReadLevelJsonFn  = void (*)(const char* jsonString);
+using ClientCommandFn  = void (*)(edict_t* ent);
+using ServerCommandFn  = void (*)();
+using RunFrameFn       = void (*)(bool main_loop);
+
+constexpr float kDialogueInteractDist  = 160.0f;
+constexpr float kDialogueMaxKeepDist   = 240.0f;
+constexpr float kDialogueLookMinDot    = 0.88f;
+constexpr float kPi                    = 3.14159265358979323846f;
+constexpr uint32_t kPromptRepeatFrames = 60U; // ~1.5 с при 40 Гц
 
 struct NpcRuntimeSlot {
     bool active = false;
     int disposition = DEQUAKE_DISP_DEFAULT;
     bool immortal = false;
     bool provoked = false;
+    bool reported_dead = false;
     int32_t last_health = 0;
     int actor_skin_slot = -1;
     int32_t tracked_modelindex = 0;
+    int32_t custom_skinnum = 0;
+    bool has_anim_layout = false;
+    char npc_id[64]{};
+    char dialogue_id[64]{};
+    char dialogue_node[64]{};
+    char player_skin[96]{};
+    char custom_model[128]{};
+    char model2[128]{};
     DequakeActorAnim anim{};
+};
+
+struct ClientDialogueUiState {
+    uint32_t last_prompt_npc = 0;
+    uint32_t last_prompt_frame = 0;
 };
 
 template <typename EnumT>
@@ -38,15 +72,39 @@ constexpr bool HasFlag(EnumT value, EnumT flag) noexcept {
     return static_cast<std::uint64_t>(value & flag) != 0;
 }
 
+void CopyCStr(char* dst, std::size_t dst_size, const char* src) noexcept {
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    const std::size_t n = std::min(std::strlen(src), dst_size - 1U);
+    if (n > 0) {
+        std::memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
+}
+
 game_import_t s_import{};
 bool s_has_import = false;
+InitFn s_orig_init = nullptr;
+ShutdownFn s_orig_shutdown = nullptr;
 SpawnEntitiesFn s_orig_spawn_entities = nullptr;
+WriteGameJsonFn s_orig_write_game_json = nullptr;
+ReadGameJsonFn s_orig_read_game_json = nullptr;
+WriteLevelJsonFn s_orig_write_level_json = nullptr;
+ReadLevelJsonFn s_orig_read_level_json = nullptr;
+ClientCommandFn s_orig_client_command = nullptr;
+ServerCommandFn s_orig_server_command = nullptr;
 RunFrameFn s_orig_run_frame = nullptr;
 cvar_t* s_overrides_cvar = nullptr;
 cvar_t* s_game_cvar = nullptr;
 char s_dll_dir[DEQ_DLL_DIR_BUF_SIZE]{};
 
 std::vector<NpcRuntimeSlot> s_npc_slots;
+ClientDialogueUiState s_client_ui[DEQ_MAX_DIALOGUE_CLIENTS]{};
 std::uint32_t s_frame_counter = 0;
 std::uint32_t s_anim_tick = 0;
 
@@ -54,6 +112,33 @@ void DequakePrint(const char* msg) {
     if (s_has_import && s_import.Com_Print && msg && msg[0] != '\0') {
         s_import.Com_Print(msg);
     }
+}
+
+void ClientPrintLine(edict_t* player, const char* msg) {
+    if (!player || !msg || msg[0] == '\0' || !s_has_import || !s_import.Client_Print) {
+        return;
+    }
+    char buf[300]{};
+    std::snprintf(buf, sizeof(buf), "%s\n", msg);
+    s_import.Client_Print(player, PRINT_HIGH, buf);
+}
+
+void ClientCenterPrint(edict_t* player, const char* msg) {
+    if (!player || !msg || !s_has_import || !s_import.Center_Print) {
+        return;
+    }
+    s_import.Center_Print(player, msg);
+}
+
+int ClientIndexFromEdict(const edict_t* ent) noexcept {
+    if (!ent || !ent->inuse || !ent->client || !g_edicts || ent <= g_edicts) {
+        return -1;
+    }
+    const ptrdiff_t idx = (ent - g_edicts) - 1;
+    if (idx < 0 || idx >= DEQ_MAX_DIALOGUE_CLIENTS || static_cast<uint32_t>(idx) >= game.maxclients) {
+        return -1;
+    }
+    return static_cast<int>(idx);
 }
 
 bool IsValidLiveMonster(const edict_t* ent) noexcept {
@@ -163,6 +248,499 @@ void CalmMonster(edict_t* ent) {
     }
 }
 
+bool IsNpcTalkable(uint32_t idx) noexcept {
+    if (idx >= s_npc_slots.size() || !g_edicts || idx >= globals.num_edicts) {
+        return false;
+    }
+    const NpcRuntimeSlot& slot = s_npc_slots[idx];
+    if (!slot.active || slot.dialogue_id[0] == '\0') {
+        return false;
+    }
+    if (slot.disposition == DEQUAKE_DISP_HOSTILE) {
+        return false;
+    }
+    if (slot.disposition == DEQUAKE_DISP_NEUTRAL && slot.provoked) {
+        return false;
+    }
+    const edict_t* ent = &g_edicts[idx];
+    return ent->inuse && !ent->deadflag && ent->health > 0;
+}
+
+uint32_t FindTalkTargetForPlayer(edict_t* player) {
+    if (!player || !player->client || s_npc_slots.empty() || !g_edicts) {
+        return 0;
+    }
+
+    const float pitch = player->client->v_angle[0] * (kPi / 180.0f);
+    const float yaw = player->client->v_angle[1] * (kPi / 180.0f);
+    const float cp = std::cos(pitch);
+    const float fx = cp * std::cos(yaw);
+    const float fy = cp * std::sin(yaw);
+    const float fz = -std::sin(pitch);
+
+    const float eye_x = player->s.origin[0];
+    const float eye_y = player->s.origin[1];
+    const float eye_z = player->s.origin[2] + static_cast<float>(player->viewheight);
+
+    const float max_d2 = kDialogueInteractDist * kDialogueInteractDist;
+    uint32_t best_idx = 0;
+    float best_score = -1.0f;
+
+    const uint32_t limit = std::min<uint32_t>(globals.num_edicts, static_cast<uint32_t>(s_npc_slots.size()));
+    for (uint32_t i = game.maxclients + 1U; i < limit; ++i) {
+        if (!IsNpcTalkable(i)) {
+            continue;
+        }
+        edict_t* npc = &g_edicts[i];
+        const float dx = npc->s.origin[0] - eye_x;
+        const float dy = npc->s.origin[1] - eye_y;
+        const float dz = (npc->s.origin[2] + 12.0f) - eye_z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > max_d2 || d2 < 1.0f) {
+            continue;
+        }
+
+        const float inv_d = 1.0f / std::sqrt(d2);
+        const float dot = (dx * fx + dy * fy + dz * fz) * inv_d;
+        if (dot < kDialogueLookMinDot) {
+            continue;
+        }
+        if (!visible(player, npc)) {
+            continue;
+        }
+
+        const float score = dot - (std::sqrt(d2) / kDialogueInteractDist) * 0.15f;
+        if (score > best_score) {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+
+    return best_idx;
+}
+
+void SendDialogueLayout(edict_t* player, int client_idx) {
+    if (!player || !player->client || !s_has_import ||
+        !s_import.WriteByte || !s_import.WriteString || !s_import.unicast) {
+        return;
+    }
+
+    char layout[1024]{};
+    if (dequake_dlg_build_layout(client_idx, layout, sizeof(layout)) == 0) {
+        return;
+    }
+
+    // Держим showscores=false, чтобы ClientEndServerFrame не перезаписал layout таблицей счёта;
+    // видимость окна поддерживается напрямую через STAT_LAYOUTS |= 1 в пост-кадре.
+    player->client->showscores = false;
+    player->client->showinventory = false;
+    player->client->showhelp = false;
+    player->client->ps.stats[STAT_LAYOUTS] |= 1;
+
+    s_import.WriteByte(svc_layout);
+    s_import.WriteString(layout);
+    s_import.unicast(player, true, 0U);
+}
+
+void ClosePlayerDialogue(edict_t* player, int client_idx) {
+    dequake_dlg_close(client_idx);
+    if (client_idx >= 0 && client_idx < DEQ_MAX_DIALOGUE_CLIENTS) {
+        s_client_ui[client_idx].last_prompt_npc = 0;
+    }
+    if (player && player->client) {
+        player->client->showscores = false;
+        player->client->ps.stats[STAT_LAYOUTS] &= static_cast<int16_t>(~1);
+        if (s_has_import && s_import.WriteByte && s_import.WriteString && s_import.unicast) {
+            s_import.WriteByte(svc_layout);
+            s_import.WriteString("");
+            s_import.unicast(player, true, 0U);
+        }
+    }
+}
+
+void SuppressVanillaLayoutsForDialogue() {
+    if (!g_edicts || globals.num_edicts == 0) {
+        return;
+    }
+
+    const uint32_t max_cl = std::min<uint32_t>(
+        game.maxclients,
+        std::min<uint32_t>(DEQ_MAX_DIALOGUE_CLIENTS, globals.num_edicts > 0 ? globals.num_edicts - 1U : 0U));
+
+    for (uint32_t i = 1; i <= max_cl; ++i) {
+        edict_t* player = &g_edicts[i];
+        const int c_idx = static_cast<int>(i - 1U);
+        if (player->inuse && player->client && dequake_dlg_is_open(c_idx)) {
+            player->client->showscores = false;
+            player->client->showinventory = false;
+            player->client->showhelp = false;
+        }
+    }
+}
+
+void ApplyDispositionToEntity(edict_t* ent, NpcRuntimeSlot& slot, int new_disp, edict_t* instigator) {
+    slot.disposition = new_disp;
+    if (new_disp != DEQUAKE_DISP_HOSTILE) {
+        slot.provoked = false;
+    }
+
+    const bool is_monster = HasFlag(ent->svflags, SVF_MONSTER);
+    const bool was_not_counted = HasFlag(ent->monsterinfo.aiflags, AI_DO_NOT_COUNT) ||
+                                 HasFlag(ent->monsterinfo.aiflags, AI_GOOD_GUY);
+
+    if (new_disp == DEQUAKE_DISP_PASSIVE || new_disp == DEQUAKE_DISP_FRIENDLY) {
+        ent->monsterinfo.aiflags |= (AI_GOOD_GUY | AI_DO_NOT_COUNT);
+        CalmMonster(ent);
+        if (is_monster && !was_not_counted && level.total_monsters > 0) {
+            --level.total_monsters;
+        }
+    } else if (new_disp == DEQUAKE_DISP_NEUTRAL) {
+        ent->monsterinfo.aiflags |= AI_GOOD_GUY;
+        CalmMonster(ent);
+    } else if (new_disp == DEQUAKE_DISP_HOSTILE) {
+        ent->monsterinfo.aiflags &= ~(AI_GOOD_GUY | AI_DO_NOT_COUNT);
+        if (is_monster && was_not_counted) {
+            ++level.total_monsters;
+        }
+        if (instigator && instigator->inuse && !instigator->deadflag && instigator->health > 0) {
+            ent->enemy = instigator;
+            FoundTarget(ent);
+        }
+    }
+}
+
+void ApplyDialogueEffects(
+    edict_t* player,
+    int client_idx,
+    int32_t speaker_edict_num,
+    const DequakeDialogueEffects& eff) {
+    if (eff.play_sound[0] != '\0' && s_has_import && s_import.soundindex && s_import.sound) {
+        const int sfx = s_import.soundindex(eff.play_sound);
+        if (sfx > 0) {
+            edict_t* src = player;
+            if (speaker_edict_num > 0 && static_cast<uint32_t>(speaker_edict_num) < globals.num_edicts &&
+                g_edicts[speaker_edict_num].inuse) {
+                src = &g_edicts[speaker_edict_num];
+            }
+            s_import.sound(src, CHAN_VOICE, sfx, 1.0f, ATTN_NORM, 0.0f);
+        }
+    }
+
+    if (eff.print_message[0] != '\0') {
+        ClientPrintLine(player, eff.print_message);
+    }
+
+    for (int f = 0; f < eff.fire_target_count; ++f) {
+        const char* tname = eff.fire_targets[f];
+        if (!tname || tname[0] == '\0' || !g_edicts) {
+            continue;
+        }
+        for (uint32_t i = game.maxclients + 1U; i < globals.num_edicts; ++i) {
+            edict_t* t = &g_edicts[i];
+            if (!t->inuse || !t->targetname || Q_strcasecmp(t->targetname, tname) != 0) {
+                continue;
+            }
+            if (t->use) {
+                t->use(t, player, player);
+            }
+        }
+    }
+
+    for (int q = 0; q < eff.q2_item_count; ++q) {
+        const char* name = eff.q2_items[q].item_name;
+        const int32_t count = eff.q2_items[q].count;
+        if (!name || name[0] == '\0' || count <= 0 || !player || !player->client) {
+            continue;
+        }
+        if (Q_strcasecmp(name, "health") == 0) {
+            const int32_t max_hp = (player->max_health > 0) ? player->max_health : 100;
+            player->health = std::min(player->health + count, max_hp);
+            continue;
+        }
+        gitem_t* item = FindItemByClassname(name);
+        if (!item) {
+            item = FindItem(name);
+        }
+        if (item) {
+            player->client->pers.inventory[item->id] += count;
+        }
+    }
+
+    bool speaker_turned_hostile = false;
+    const uint32_t limit = std::min<uint32_t>(globals.num_edicts, static_cast<uint32_t>(s_npc_slots.size()));
+
+    for (int n = 0; n < eff.npc_effect_count; ++n) {
+        const DequakeDialogueNpcEffect& ne = eff.npc_effects[n];
+        auto apply_to_slot = [&](uint32_t idx) {
+            if (idx >= limit || !s_npc_slots[idx].active) {
+                return;
+            }
+            edict_t* npc = &g_edicts[idx];
+            if (!npc->inuse) {
+                return;
+            }
+            NpcRuntimeSlot& slot = s_npc_slots[idx];
+            if (ne.has_disposition) {
+                ApplyDispositionToEntity(npc, slot, ne.disposition, player);
+                if (static_cast<int32_t>(idx) == speaker_edict_num && ne.disposition == DEQUAKE_DISP_HOSTILE) {
+                    speaker_turned_hostile = true;
+                }
+            }
+            if (ne.has_skinnum) {
+                slot.custom_skinnum = ne.skinnum;
+                if (npc->s.modelindex != DEQ_PLAYER_MODEL_INDEX) {
+                    npc->s.skinnum = ne.skinnum;
+                    if (s_has_import && s_import.linkentity) {
+                        s_import.linkentity(npc);
+                    }
+                }
+            }
+            if (ne.has_next_node) {
+                CopyCStr(slot.dialogue_node, sizeof(slot.dialogue_node), ne.next_node);
+            }
+        };
+
+        if (ne.target_npc_id[0] == '\0') {
+            if (speaker_edict_num > 0) {
+                apply_to_slot(static_cast<uint32_t>(speaker_edict_num));
+            }
+        } else {
+            for (uint32_t i = game.maxclients + 1U; i < limit; ++i) {
+                if (s_npc_slots[i].active &&
+                    s_npc_slots[i].npc_id[0] != '\0' &&
+                    Q_strcasecmp(s_npc_slots[i].npc_id, ne.target_npc_id) == 0) {
+                    apply_to_slot(i);
+                }
+            }
+        }
+    }
+
+    if (eff.closed || speaker_turned_hostile) {
+        ClosePlayerDialogue(player, client_idx);
+    } else {
+        SendDialogueLayout(player, client_idx);
+    }
+}
+
+void TryOpenDialogueForPlayer(edict_t* player, const char* explicit_dialogue_id) {
+    const int client_idx = ClientIndexFromEdict(player);
+    if (client_idx < 0 || player->deadflag || player->health <= 0) {
+        return;
+    }
+
+    if (dequake_dlg_is_open(client_idx) && (!explicit_dialogue_id || explicit_dialogue_id[0] == '\0')) {
+        ClosePlayerDialogue(player, client_idx);
+        return;
+    }
+
+    const char* search_dirs[DEQ_MAX_SEARCH_DIRS]{};
+    const int dir_count = dequake_collect_search_dirs(
+        s_overrides_cvar ? s_overrides_cvar->string : nullptr,
+        s_dll_dir,
+        s_game_cvar ? s_game_cvar->string : nullptr,
+        search_dirs);
+
+    int32_t npc_edict_num = 0;
+    const char* dlg_id = nullptr;
+    const char* start_node = nullptr;
+    const char* npc_id = nullptr;
+
+    if (explicit_dialogue_id && explicit_dialogue_id[0] != '\0') {
+        dlg_id = explicit_dialogue_id;
+    } else {
+        const uint32_t target_idx = FindTalkTargetForPlayer(player);
+        if (target_idx == 0) {
+            ClientPrintLine(player, "No one nearby to talk to.");
+            return;
+        }
+        npc_edict_num = static_cast<int32_t>(target_idx);
+        dlg_id = s_npc_slots[target_idx].dialogue_id;
+        start_node = s_npc_slots[target_idx].dialogue_node;
+        npc_id = s_npc_slots[target_idx].npc_id;
+    }
+
+    DequakeDialogueEffects eff{};
+    if (!dequake_dlg_open(
+            client_idx, dlg_id, start_node, npc_edict_num, npc_id, search_dirs, dir_count, &eff)) {
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] Dialogue not found: '%s'", dlg_id ? dlg_id : "");
+        ClientPrintLine(player, buf);
+        return;
+    }
+
+    ClientCenterPrint(player, "");
+    ApplyDialogueEffects(player, client_idx, npc_edict_num, eff);
+}
+
+int ParseQuickChoiceFromUseArg(const char* arg) noexcept {
+    if (!arg || arg[0] == '\0') {
+        return -1;
+    }
+    if (arg[0] >= '1' && arg[0] <= '5' && arg[1] == '\0') {
+        return arg[0] - '1';
+    }
+    if (Q_strcasecmp(arg, "blaster") == 0)       return 0;
+    if (Q_strcasecmp(arg, "shotgun") == 0)       return 1;
+    if (Q_strcasecmp(arg, "super shotgun") == 0) return 2;
+    if (Q_strcasecmp(arg, "machinegun") == 0)    return 3;
+    if (Q_strcasecmp(arg, "chaingun") == 0)      return 4;
+    return -2;
+}
+
+bool HandleDialogueClientCommand(edict_t* player) {
+    if (!s_has_import || !s_import.argc || !s_import.argv || s_import.argc() < 1) {
+        return false;
+    }
+    const char* cmd = s_import.argv(0);
+    if (!cmd) {
+        return false;
+    }
+
+    const int client_idx = ClientIndexFromEdict(player);
+    if (client_idx < 0) {
+        return false;
+    }
+
+    if (Q_strcasecmp(cmd, "talk") == 0 || Q_strcasecmp(cmd, "dq_talk") == 0) {
+        const char* arg1 = (s_import.argc() > 1) ? s_import.argv(1) : nullptr;
+        TryOpenDialogueForPlayer(player, arg1);
+        return true;
+    }
+
+    if (!dequake_dlg_is_open(client_idx)) {
+        return false;
+    }
+
+    const int32_t speaker_edict = dequake_dlg_get_npc_edict(client_idx);
+
+    if (Q_strcasecmp(cmd, "dq_close") == 0 ||
+        Q_strcasecmp(cmd, "score") == 0 ||
+        Q_strcasecmp(cmd, "help") == 0 ||
+        Q_strcasecmp(cmd, "inven") == 0) {
+        ClosePlayerDialogue(player, client_idx);
+        return true;
+    }
+
+    if (Q_strcasecmp(cmd, "invprev") == 0 || Q_strcasecmp(cmd, "weapprev") == 0) {
+        if (dequake_dlg_move_selection(client_idx, -1)) {
+            SendDialogueLayout(player, client_idx);
+        }
+        return true;
+    }
+
+    if (Q_strcasecmp(cmd, "invnext") == 0 || Q_strcasecmp(cmd, "weapnext") == 0) {
+        if (dequake_dlg_move_selection(client_idx, 1)) {
+            SendDialogueLayout(player, client_idx);
+        }
+        return true;
+    }
+
+    if (Q_strcasecmp(cmd, "invuse") == 0 || Q_strcasecmp(cmd, "dq_choose") == 0) {
+        DequakeDialogueEffects eff{};
+        if (dequake_dlg_select_choice(client_idx, -1, &eff)) {
+            ApplyDialogueEffects(player, client_idx, speaker_edict, eff);
+        }
+        return true;
+    }
+
+    if (Q_strcasecmp(cmd, "dq_choice") == 0 && s_import.argc() > 1) {
+        const int num = static_cast<int>(std::strtol(s_import.argv(1), nullptr, 10));
+        if (num >= 1 && num <= 9) {
+            DequakeDialogueEffects eff{};
+            if (dequake_dlg_select_choice(client_idx, num - 1, &eff)) {
+                ApplyDialogueEffects(player, client_idx, speaker_edict, eff);
+            }
+        }
+        return true;
+    }
+
+    if (Q_strcasecmp(cmd, "use") == 0) {
+        const char* arg = (s_import.argc() > 1) ? s_import.argv(1) : nullptr;
+        const int choice = ParseQuickChoiceFromUseArg(arg);
+        if (choice >= -1) {
+            DequakeDialogueEffects eff{};
+            if (dequake_dlg_select_choice(client_idx, choice, &eff)) {
+                ApplyDialogueEffects(player, client_idx, speaker_edict, eff);
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void UpdatePlayerDialogues(bool main_loop, bool step_10hz) {
+    if (!g_edicts || globals.num_edicts == 0) {
+        return;
+    }
+
+    const uint32_t max_cl = std::min<uint32_t>(
+        game.maxclients,
+        std::min<uint32_t>(DEQ_MAX_DIALOGUE_CLIENTS, globals.num_edicts > 0 ? globals.num_edicts - 1U : 0U));
+
+    for (uint32_t i = 1; i <= max_cl; ++i) {
+        edict_t* player = &g_edicts[i];
+        const int c_idx = static_cast<int>(i - 1U);
+        if (!player->inuse || !player->client) {
+            if (dequake_dlg_is_open(c_idx)) {
+                dequake_dlg_close(c_idx);
+            }
+            continue;
+        }
+
+        if (dequake_dlg_is_open(c_idx)) {
+            if (player->deadflag || player->health <= 0) {
+                ClosePlayerDialogue(player, c_idx);
+                continue;
+            }
+            const int32_t npc_num = dequake_dlg_get_npc_edict(c_idx);
+            if (npc_num > 0) {
+                const uint32_t u_npc = static_cast<uint32_t>(npc_num);
+                if (!IsNpcTalkable(u_npc)) {
+                    ClosePlayerDialogue(player, c_idx);
+                    continue;
+                }
+                edict_t* npc = &g_edicts[u_npc];
+                const float d2 = DistSq(player->s.origin, npc->s.origin);
+                if (d2 > kDialogueMaxKeepDist * kDialogueMaxKeepDist) {
+                    ClosePlayerDialogue(player, c_idx);
+                    continue;
+                }
+                if (main_loop) {
+                    const float dx = player->s.origin[0] - npc->s.origin[0];
+                    const float dy = player->s.origin[1] - npc->s.origin[1];
+                    if (dx * dx + dy * dy > 1.0f) {
+                        npc->ideal_yaw = std::atan2(dy, dx) * (180.0f / kPi);
+                        M_ChangeYaw(npc);
+                    }
+                }
+            }
+            // Поддерживаем активный флаг отображения layout поверх снимка кадра без showscores
+            player->client->ps.stats[STAT_LAYOUTS] |= 1;
+            continue;
+        }
+
+        if (main_loop && step_10hz && !player->deadflag && player->health > 0) {
+            const uint32_t target = FindTalkTargetForPlayer(player);
+            ClientDialogueUiState& ui = s_client_ui[c_idx];
+            if (target > 0) {
+                if (ui.last_prompt_npc != target ||
+                    (s_frame_counter - ui.last_prompt_frame) >= kPromptRepeatFrames) {
+                    const NpcRuntimeSlot& slot = s_npc_slots[target];
+                    const char* label = (slot.npc_id[0] != '\0') ? slot.npc_id : slot.dialogue_id;
+                    char prompt[128]{};
+                    std::snprintf(prompt, sizeof(prompt), "[talk] Talk: %s", label);
+                    ClientCenterPrint(player, prompt);
+                    ui.last_prompt_npc = target;
+                    ui.last_prompt_frame = s_frame_counter;
+                }
+            } else if (ui.last_prompt_npc != 0) {
+                ui.last_prompt_npc = 0;
+            }
+        }
+    }
+}
+
 void ApplyActorAnimPostFrame(
     edict_t* ent,
     NpcRuntimeSlot& slot,
@@ -218,8 +796,175 @@ void ApplyActorAnimPostFrame(
     }
 }
 
+void CaptureLevelSnapshots() {
+    dequake_rpg_set_current_map(level.mapname);
+    dequake_rpg_clear_level_snapshots();
+
+    if (s_npc_slots.empty() || !g_edicts || globals.num_edicts == 0) {
+        return;
+    }
+
+    const uint32_t limit = std::min<uint32_t>(globals.num_edicts, static_cast<uint32_t>(s_npc_slots.size()));
+    for (uint32_t i = game.maxclients + 1U; i < limit; ++i) {
+        const NpcRuntimeSlot& slot = s_npc_slots[i];
+        if (!slot.active) {
+            continue;
+        }
+        const edict_t* ent = &g_edicts[i];
+        if (!ent->inuse) {
+            continue;
+        }
+
+        DequakeLevelNpcSnapshot snap{};
+        snap.edict_num = static_cast<int32_t>(i);
+        CopyCStr(snap.npc_id, sizeof(snap.npc_id), slot.npc_id);
+        CopyCStr(snap.dialogue_id, sizeof(snap.dialogue_id), slot.dialogue_id);
+        CopyCStr(snap.dialogue_node, sizeof(snap.dialogue_node), slot.dialogue_node);
+        snap.disposition = slot.disposition;
+        snap.immortal = slot.immortal ? 1 : 0;
+        snap.provoked = slot.provoked ? 1 : 0;
+        snap.last_health = slot.last_health;
+        CopyCStr(snap.player_skin, sizeof(snap.player_skin), slot.player_skin);
+        CopyCStr(snap.custom_model, sizeof(snap.custom_model), slot.custom_model);
+        CopyCStr(snap.model2, sizeof(snap.model2), slot.model2);
+        snap.skinnum = slot.custom_skinnum;
+        snap.anim_layout = slot.anim.layout;
+        snap.has_anim_layout = slot.has_anim_layout ? 1 : 0;
+        snap.anim_enabled = slot.anim.enabled ? 1 : 0;
+        snap.anim_state = slot.anim.state;
+        snap.anim_frame = slot.anim.frame;
+        snap.anim_end_frame = slot.anim.end_frame;
+        snap.anim_was_dead = slot.anim.was_dead ? 1 : 0;
+
+        dequake_rpg_push_level_snapshot(&snap);
+    }
+}
+
+void RestoreLevelSnapshots() {
+    s_npc_slots.clear();
+    std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    dequake_dlg_reset_all();
+    s_frame_counter = 0;
+    s_anim_tick = 0;
+
+    if (!g_edicts || globals.max_edicts == 0) {
+        return;
+    }
+
+    const size_t count = dequake_rpg_get_level_snapshot_count();
+    if (count == 0) {
+        return;
+    }
+
+    s_npc_slots.resize(static_cast<std::size_t>(globals.max_edicts));
+
+    DequakeSkinPool skin_pool{};
+    dequake_skin_pool_init(
+        &skin_pool,
+        static_cast<int>(CS_PLAYERSKINS),
+        static_cast<int>(CS_GENERAL),
+        static_cast<int>(game.maxclients));
+
+    std::size_t restored = 0;
+    for (size_t idx = 0; idx < count; ++idx) {
+        DequakeLevelNpcSnapshot snap{};
+        if (!dequake_rpg_get_level_snapshot(idx, &snap)) {
+            continue;
+        }
+        if (snap.edict_num <= 0 || static_cast<uint32_t>(snap.edict_num) >= globals.num_edicts) {
+            continue;
+        }
+
+        const uint32_t e_idx = static_cast<uint32_t>(snap.edict_num);
+        edict_t* ent = &g_edicts[e_idx];
+        if (!ent->inuse) {
+            continue;
+        }
+
+        NpcRuntimeSlot& slot = s_npc_slots[e_idx];
+        slot.active = true;
+        slot.disposition = snap.disposition;
+        slot.immortal = (snap.immortal != 0);
+        slot.provoked = (snap.provoked != 0);
+        slot.reported_dead = (ent->deadflag || ent->health <= 0);
+        slot.last_health = (snap.last_health != 0) ? snap.last_health : ent->health;
+        slot.custom_skinnum = snap.skinnum;
+        slot.has_anim_layout = (snap.has_anim_layout != 0);
+        CopyCStr(slot.npc_id, sizeof(slot.npc_id), snap.npc_id);
+        CopyCStr(slot.dialogue_id, sizeof(slot.dialogue_id), snap.dialogue_id);
+        CopyCStr(slot.dialogue_node, sizeof(slot.dialogue_node), snap.dialogue_node);
+        CopyCStr(slot.player_skin, sizeof(slot.player_skin), snap.player_skin);
+        CopyCStr(slot.custom_model, sizeof(slot.custom_model), snap.custom_model);
+        CopyCStr(slot.model2, sizeof(slot.model2), snap.model2);
+
+        bool need_relink = false;
+        if (snap.custom_model[0] != '\0' && s_has_import && s_import.modelindex) {
+            const int32_t midx = s_import.modelindex(snap.custom_model);
+            if (midx > 0) {
+                ent->s.modelindex = midx;
+                ent->s.skinnum = snap.skinnum;
+                slot.tracked_modelindex = midx;
+                need_relink = true;
+            }
+        } else if (snap.player_skin[0] != '\0' && s_has_import && s_import.configstring) {
+            int cs_idx = 0;
+            int is_new = 0;
+            char cs_val[DEQ_CONFIGSTRING_BUF_SIZE]{};
+            const int sk_slot = dequake_skin_pool_acquire(
+                &skin_pool, snap.player_skin, &cs_idx, cs_val, sizeof(cs_val), &is_new);
+            if (sk_slot >= 0) {
+                if (is_new) {
+                    s_import.configstring(cs_idx, cs_val);
+                }
+                ent->s.modelindex = DEQ_PLAYER_MODEL_INDEX;
+                ent->s.skinnum = sk_slot;
+                slot.actor_skin_slot = sk_slot;
+                slot.tracked_modelindex = DEQ_PLAYER_MODEL_INDEX;
+                need_relink = true;
+            }
+        } else if (ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+            slot.tracked_modelindex = DEQ_PLAYER_MODEL_INDEX;
+        }
+
+        if (snap.model2[0] != '\0' && !slot.reported_dead && s_has_import && s_import.modelindex) {
+            ent->s.modelindex2 = s_import.modelindex(snap.model2);
+            need_relink = true;
+        }
+
+        if (snap.anim_enabled) {
+            const float ent_orig[3] = { ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] };
+            const DequakeActorAnimLayout* lay_ptr =
+                (snap.has_anim_layout && snap.anim_layout.is_custom) ? &snap.anim_layout : nullptr;
+            dequake_actor_anim_init_with_layout(
+                &slot.anim, e_idx, static_cast<int32_t>(ent->s.frame), ent->health, ent_orig, lay_ptr);
+            slot.anim.state = snap.anim_state;
+            slot.anim.frame = snap.anim_frame;
+            slot.anim.end_frame = snap.anim_end_frame;
+            slot.anim.was_dead = snap.anim_was_dead;
+            if (slot.anim.was_dead) {
+                slot.anim.has_saved_engine_frame = 0;
+            }
+            ent->s.frame = slot.anim.frame;
+            need_relink = true;
+        }
+
+        if (need_relink && s_has_import && s_import.linkentity) {
+            s_import.linkentity(ent);
+        }
+        ++restored;
+    }
+
+    char buf[160]{};
+    std::snprintf(buf, sizeof(buf),
+                  "[Dequake RPG] Restored %zu / %zu NPC slot(s) for '%s'\n",
+                  restored, count, level.mapname);
+    DequakePrint(buf);
+}
+
 void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
     s_npc_slots.clear();
+    std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    dequake_dlg_reset_all();
     s_frame_counter = 0;
     s_anim_tick = 0;
 
@@ -295,12 +1040,13 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
         bool need_relink = false;
         int assigned_skin_slot = -1;
         int32_t assigned_modelindex = 0;
+        const int32_t target_skinnum = dir.has_skinnum ? dir.skinnum : 0;
 
         if (dir.has_custom_model && dir.custom_model[0] != '\0' && s_has_import && s_import.modelindex) {
             const int32_t midx = s_import.modelindex(dir.custom_model);
             if (midx > 0) {
                 ent->s.modelindex = midx;
-                ent->s.skinnum = 0;
+                ent->s.skinnum = target_skinnum;
                 assigned_modelindex = midx;
                 ++custom_models_count;
                 need_relink = true;
@@ -326,8 +1072,14 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
                 assigned_modelindex = DEQ_PLAYER_MODEL_INDEX;
                 need_relink = true;
             }
-        } else if (is_actor && ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
-            assigned_modelindex = DEQ_PLAYER_MODEL_INDEX;
+        } else {
+            if (is_actor && ent->s.modelindex == DEQ_PLAYER_MODEL_INDEX) {
+                assigned_modelindex = DEQ_PLAYER_MODEL_INDEX;
+            }
+            if (dir.has_skinnum && ent->s.modelindex != DEQ_PLAYER_MODEL_INDEX) {
+                ent->s.skinnum = target_skinnum;
+                need_relink = true;
+            }
         }
 
         if (dir.has_model2 && s_has_import && s_import.modelindex) {
@@ -343,14 +1095,29 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
             (assigned_modelindex > 0) &&
             (is_actor || (dir.has_anim_layout && dir.anim_layout.is_custom));
 
-        if (dir.has_disposition || dir.has_immortal || assigned_skin_slot >= 0 || track_anim) {
+        const bool need_slot =
+            dir.has_disposition || dir.has_immortal || assigned_skin_slot >= 0 || track_anim ||
+            dir.has_npc_id || dir.has_dialogue_id || dir.has_dialogue_node ||
+            dir.has_provoked || dir.has_skinnum;
+
+        if (need_slot) {
             NpcRuntimeSlot& slot = s_npc_slots[best_idx];
             slot.active = true;
             slot.disposition = dir.has_disposition ? dir.disposition : DEQUAKE_DISP_DEFAULT;
             slot.immortal = (dir.has_immortal && dir.immortal != 0);
-            slot.provoked = false;
+            slot.provoked = (dir.has_provoked && dir.provoked != 0);
+            slot.reported_dead = false;
             slot.actor_skin_slot = assigned_skin_slot;
             slot.tracked_modelindex = assigned_modelindex;
+            slot.custom_skinnum = target_skinnum;
+            slot.has_anim_layout = (dir.has_anim_layout && dir.anim_layout.is_custom != 0);
+
+            if (dir.has_npc_id)        CopyCStr(slot.npc_id, sizeof(slot.npc_id), dir.npc_id);
+            if (dir.has_dialogue_id)   CopyCStr(slot.dialogue_id, sizeof(slot.dialogue_id), dir.dialogue_id);
+            if (dir.has_dialogue_node) CopyCStr(slot.dialogue_node, sizeof(slot.dialogue_node), dir.dialogue_node);
+            if (dir.has_player_skin)   CopyCStr(slot.player_skin, sizeof(slot.player_skin), dir.player_skin);
+            if (dir.has_custom_model)  CopyCStr(slot.custom_model, sizeof(slot.custom_model), dir.custom_model);
+            if (dir.has_model2)        CopyCStr(slot.model2, sizeof(slot.model2), dir.model2);
 
             const bool is_monster = HasFlag(ent->svflags, SVF_MONSTER);
             const bool was_not_counted = HasFlag(ent->monsterinfo.aiflags, AI_DO_NOT_COUNT) ||
@@ -364,9 +1131,13 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
                     --level.total_monsters;
                 }
             } else if (slot.disposition == DEQUAKE_DISP_NEUTRAL) {
-                ent->monsterinfo.aiflags |= AI_GOOD_GUY;
-                ent->enemy = nullptr;
-                ent->oldenemy = nullptr;
+                if (!slot.provoked) {
+                    ent->monsterinfo.aiflags |= AI_GOOD_GUY;
+                    ent->enemy = nullptr;
+                    ent->oldenemy = nullptr;
+                } else {
+                    ent->monsterinfo.aiflags &= ~AI_GOOD_GUY;
+                }
             } else if (slot.disposition == DEQUAKE_DISP_HOSTILE) {
                 ent->monsterinfo.aiflags &= ~(AI_GOOD_GUY | AI_DO_NOT_COUNT);
                 if (is_monster && was_not_counted) {
@@ -375,7 +1146,7 @@ void ApplyDirectivesAfterSpawn(const DequakePatchResult& res) {
             }
 
             if (slot.immortal) {
-                if (slot.disposition == DEQUAKE_DISP_NEUTRAL) {
+                if (slot.disposition == DEQUAKE_DISP_NEUTRAL && !slot.provoked) {
                     const int32_t buf_hp = std::max<int32_t>(ent->health, DEQ_NEUTRAL_IMMORTAL_HP_BUF);
                     ent->health = buf_hp;
                     ent->max_health = buf_hp;
@@ -447,12 +1218,19 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
         } else if (slot.tracked_modelindex > 0 &&
                    slot.tracked_modelindex != DEQ_PLAYER_MODEL_INDEX &&
                    ent->s.modelindex == slot.tracked_modelindex &&
-                   ent->s.skinnum != 0) {
-            ent->s.skinnum = 0;
+                   ent->s.skinnum != slot.custom_skinnum) {
+            ent->s.skinnum = slot.custom_skinnum;
         }
 
         const bool alive = !ent->deadflag && ent->health > 0;
-        if (alive) {
+        if (!alive) {
+            if (!slot.reported_dead) {
+                slot.reported_dead = true;
+                if (slot.npc_id[0] != '\0') {
+                    dequake_rpg_set_npc_dead(slot.npc_id, 1);
+                }
+            }
+        } else {
             if (slot.immortal && !(slot.disposition == DEQUAKE_DISP_NEUTRAL && !slot.provoked)) {
                 ent->flags |= FL_GODMODE;
                 if (ent->max_health > 0 && ent->health < ent->max_health) {
@@ -470,6 +1248,9 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
                 if (!slot.provoked) {
                     if (ent->health < slot.last_health) {
                         slot.provoked = true;
+                        if (slot.npc_id[0] != '\0') {
+                            dequake_rpg_set_npc_provoked(slot.npc_id, 1);
+                        }
                         ent->monsterinfo.aiflags &= ~(AI_GOOD_GUY | AI_DO_NOT_COUNT);
                         if (slot.immortal) {
                             ent->health = slot.last_health;
@@ -536,10 +1317,127 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
     }
 }
 
+void HandleRpgCommand(int arg_offset) {
+    if (!s_has_import || !s_import.argc || !s_import.argv) {
+        return;
+    }
+
+    const int argc = s_import.argc();
+    const char* sub = (argc > arg_offset) ? s_import.argv(arg_offset) : "status";
+
+    if (Q_strcasecmp(sub, "status") == 0) {
+        CaptureLevelSnapshots();
+        if (char* report = dequake_rpg_format_status()) {
+            DequakePrint(report);
+            dequake_rpg_free_string(report);
+        }
+        return;
+    }
+
+    if (Q_strcasecmp(sub, "setflag") == 0 && argc > arg_offset + 1) {
+        const char* name = s_import.argv(arg_offset + 1);
+        const int val = (argc > arg_offset + 2) ? static_cast<int>(std::strtol(s_import.argv(arg_offset + 2), nullptr, 10)) : 1;
+        dequake_rpg_set_flag(name, val);
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] flag '%s' = %d\n", name, val ? 1 : 0);
+        DequakePrint(buf);
+        return;
+    }
+
+    if ((Q_strcasecmp(sub, "setvar") == 0 || Q_strcasecmp(sub, "addvar") == 0) && argc > arg_offset + 2) {
+        const char* name = s_import.argv(arg_offset + 1);
+        const int32_t num = static_cast<int32_t>(std::strtol(s_import.argv(arg_offset + 2), nullptr, 10));
+        int32_t result = num;
+        if (Q_strcasecmp(sub, "addvar") == 0) {
+            result = dequake_rpg_add_var(name, num);
+        } else {
+            dequake_rpg_set_var(name, num);
+        }
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] var '%s' = %d\n", name, result);
+        DequakePrint(buf);
+        return;
+    }
+
+    if (Q_strcasecmp(sub, "give") == 0 && argc > arg_offset + 1) {
+        const char* item = s_import.argv(arg_offset + 1);
+        const int32_t delta = (argc > arg_offset + 2) ? static_cast<int32_t>(std::strtol(s_import.argv(arg_offset + 2), nullptr, 10)) : 1;
+        const int32_t count = dequake_rpg_add_item(item, delta);
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] item '%s' count = %d\n", item, count);
+        DequakePrint(buf);
+        return;
+    }
+
+    if (Q_strcasecmp(sub, "quest") == 0 && argc > arg_offset + 2) {
+        const char* qid = s_import.argv(arg_offset + 1);
+        const int32_t stage = static_cast<int32_t>(std::strtol(s_import.argv(arg_offset + 2), nullptr, 10));
+        int status = DEQUAKE_QUEST_ACTIVE;
+        if (argc > arg_offset + 3) {
+            const char* st = s_import.argv(arg_offset + 3);
+            if (Q_strcasecmp(st, "completed") == 0) status = DEQUAKE_QUEST_COMPLETED;
+            else if (Q_strcasecmp(st, "failed") == 0) status = DEQUAKE_QUEST_FAILED;
+            else if (Q_strcasecmp(st, "inactive") == 0) status = DEQUAKE_QUEST_INACTIVE;
+        }
+        const char* title = (argc > arg_offset + 4) ? s_import.argv(arg_offset + 4) : "";
+        dequake_rpg_set_quest(qid, stage, status, title, "");
+        char buf[192]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] quest '%s' stage=%d status=%d\n", qid, stage, status);
+        DequakePrint(buf);
+        return;
+    }
+
+    if (Q_strcasecmp(sub, "eval") == 0 && argc > arg_offset + 1) {
+        std::string expr;
+        for (int i = arg_offset + 1; i < argc; ++i) {
+            if (!expr.empty()) expr.push_back(' ');
+            expr += s_import.argv(i);
+        }
+        const int ok = dequake_rpg_eval_condition(expr.c_str());
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] eval (%s) -> %s\n",
+                      expr.c_str(), ok ? "TRUE" : "FALSE");
+        DequakePrint(buf);
+        return;
+    }
+
+    if (Q_strcasecmp(sub, "reset") == 0) {
+        dequake_rpg_reset_campaign();
+        DequakePrint("[Dequake RPG] Campaign state reset\n");
+        return;
+    }
+
+    DequakePrint("Usage: dq_rpg <status | setflag <k> [0|1] | setvar <k> <n> | addvar <k> <n> | give <item> [n] | quest <id> <stage> [active|completed|failed] [title] | eval <expr> | reset>\n");
+}
+
+void Dequake_Init() {
+    dequake_rpg_reset_campaign();
+    dequake_dlg_reset_all();
+    s_npc_slots.clear();
+    std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    if (s_orig_init) {
+        s_orig_init();
+    }
+}
+
+void Dequake_Shutdown() {
+    s_npc_slots.clear();
+    std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    dequake_dlg_reset_all();
+    dequake_rpg_reset_campaign();
+    if (s_orig_shutdown) {
+        s_orig_shutdown();
+    }
+}
+
 void Dequake_SpawnEntities(const char* mapname, const char* entstring, const char* spawnpoint) {
     if (!s_orig_spawn_entities) {
         return;
     }
+
+    dequake_dlg_reset_all();
+    std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    dequake_rpg_set_current_map(mapname);
 
     const char* search_dirs[DEQ_MAX_SEARCH_DIRS]{};
     const int dir_count = dequake_collect_search_dirs(
@@ -572,6 +1470,110 @@ void Dequake_SpawnEntities(const char* mapname, const char* entstring, const cha
     dequake_free_patch_result(&res);
 }
 
+char* WrapJsonSaveOutput(char* orig_json, size_t* out_size, bool is_level) {
+    if (!orig_json || !s_has_import || !s_import.TagMalloc) {
+        return orig_json;
+    }
+
+    size_t merged_size = 0;
+    char* merged = is_level
+                       ? dequake_rpg_inject_level_json(orig_json, &merged_size)
+                       : dequake_rpg_inject_campaign_json(orig_json, &merged_size);
+    if (!merged || merged_size == 0) {
+        dequake_rpg_free_string(merged);
+        return orig_json;
+    }
+
+    char* tagged = static_cast<char*>(s_import.TagMalloc(merged_size + 1U, TAG_GAME));
+    if (!tagged) {
+        dequake_rpg_free_string(merged);
+        return orig_json;
+    }
+
+    std::memcpy(tagged, merged, merged_size + 1U);
+    dequake_rpg_free_string(merged);
+    if (s_import.TagFree) {
+        s_import.TagFree(orig_json);
+    }
+    if (out_size) {
+        *out_size = merged_size;
+    }
+    return tagged;
+}
+
+char* Dequake_WriteGameJson(bool autosave, size_t* out_size) {
+    if (!s_orig_write_game_json) {
+        return nullptr;
+    }
+    char* orig = s_orig_write_game_json(autosave, out_size);
+    return WrapJsonSaveOutput(orig, out_size, false);
+}
+
+void Dequake_ReadGameJson(const char* jsonString) {
+    if (!s_orig_read_game_json) {
+        return;
+    }
+    int loaded = 0;
+    char* clean = dequake_rpg_extract_campaign_json(jsonString, &loaded);
+    s_orig_read_game_json(clean ? clean : jsonString);
+    dequake_rpg_free_string(clean);
+    if (loaded) {
+        DequakePrint("[Dequake RPG] Loaded campaign state from save\n");
+    }
+}
+
+char* Dequake_WriteLevelJson(bool transition, size_t* out_size) {
+    if (!s_orig_write_level_json) {
+        return nullptr;
+    }
+    CaptureLevelSnapshots();
+    char* orig = s_orig_write_level_json(transition, out_size);
+    return WrapJsonSaveOutput(orig, out_size, true);
+}
+
+void Dequake_ReadLevelJson(const char* jsonString) {
+    if (!s_orig_read_level_json) {
+        return;
+    }
+    int loaded = 0;
+    char* clean = dequake_rpg_extract_level_json(jsonString, &loaded);
+    s_orig_read_level_json(clean ? clean : jsonString);
+    dequake_rpg_free_string(clean);
+    if (loaded) {
+        RestoreLevelSnapshots();
+    } else {
+        s_npc_slots.clear();
+        dequake_dlg_reset_all();
+    }
+}
+
+void Dequake_ClientCommand(edict_t* ent) {
+    if (s_has_import && s_import.argc && s_import.argv && s_import.argc() >= 1) {
+        if (const char* cmd = s_import.argv(0); cmd && Q_strcasecmp(cmd, "dq_rpg") == 0) {
+            HandleRpgCommand(1);
+            return;
+        }
+    }
+    if (HandleDialogueClientCommand(ent)) {
+        return;
+    }
+    if (s_orig_client_command) {
+        s_orig_client_command(ent);
+    }
+}
+
+void Dequake_ServerCommand() {
+    if (s_has_import && s_import.argc && s_import.argv && s_import.argc() >= 2) {
+        if (const char* cmd = s_import.argv(1); cmd && Q_strcasecmp(cmd, "dq_rpg") == 0) {
+            HandleRpgCommand(2);
+            return;
+        }
+    }
+    if (s_orig_server_command) {
+        s_orig_server_command();
+    }
+}
+
 void Dequake_RunFrame(bool main_loop) {
     if (!s_orig_run_frame) {
         return;
@@ -584,9 +1586,11 @@ void Dequake_RunFrame(bool main_loop) {
     }
 
     try {
+        SuppressVanillaLayoutsForDialogue();
         UpdateNpcDirectives(false, main_loop, false);
         s_orig_run_frame(main_loop);
         UpdateNpcDirectives(true, main_loop, step_10hz);
+        UpdatePlayerDialogues(main_loop, step_10hz);
     } catch (const std::exception& ex) {
         char buf[256]{};
         std::snprintf(buf, sizeof(buf), "[Dequake] Caught exception in RunFrame: %s\n", ex.what());
@@ -601,6 +1605,9 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     s_overrides_cvar = nullptr;
     s_game_cvar = nullptr;
     s_npc_slots.clear();
+    std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    dequake_dlg_reset_all();
+    dequake_rpg_reset_campaign();
 
     if (import) {
         s_import = *import;
@@ -619,15 +1626,47 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
         s_game_cvar = s_import.cvar(DEQ_CVAR_GAME, "", static_cast<cvar_flags_t>(0));
     }
 
+    if (ge->Init && ge->Init != &Dequake_Init) {
+        s_orig_init = ge->Init;
+        ge->Init = &Dequake_Init;
+    }
+    if (ge->Shutdown && ge->Shutdown != &Dequake_Shutdown) {
+        s_orig_shutdown = ge->Shutdown;
+        ge->Shutdown = &Dequake_Shutdown;
+    }
     if (ge->SpawnEntities && ge->SpawnEntities != &Dequake_SpawnEntities) {
         s_orig_spawn_entities = ge->SpawnEntities;
         ge->SpawnEntities = &Dequake_SpawnEntities;
+    }
+    if (ge->WriteGameJson && ge->WriteGameJson != &Dequake_WriteGameJson) {
+        s_orig_write_game_json = ge->WriteGameJson;
+        ge->WriteGameJson = &Dequake_WriteGameJson;
+    }
+    if (ge->ReadGameJson && ge->ReadGameJson != &Dequake_ReadGameJson) {
+        s_orig_read_game_json = ge->ReadGameJson;
+        ge->ReadGameJson = &Dequake_ReadGameJson;
+    }
+    if (ge->WriteLevelJson && ge->WriteLevelJson != &Dequake_WriteLevelJson) {
+        s_orig_write_level_json = ge->WriteLevelJson;
+        ge->WriteLevelJson = &Dequake_WriteLevelJson;
+    }
+    if (ge->ReadLevelJson && ge->ReadLevelJson != &Dequake_ReadLevelJson) {
+        s_orig_read_level_json = ge->ReadLevelJson;
+        ge->ReadLevelJson = &Dequake_ReadLevelJson;
+    }
+    if (ge->ClientCommand && ge->ClientCommand != &Dequake_ClientCommand) {
+        s_orig_client_command = ge->ClientCommand;
+        ge->ClientCommand = &Dequake_ClientCommand;
+    }
+    if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) {
+        s_orig_server_command = ge->ServerCommand;
+        ge->ServerCommand = &Dequake_ServerCommand;
     }
     if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame) {
         s_orig_run_frame = ge->RunFrame;
         ge->RunFrame = &Dequake_RunFrame;
     }
 
-    DequakePrint("[Dequake] Rerelease game_x64.dll hook initialized (cvar: " DEQ_CVAR_OVERRIDES ")\n");
+    DequakePrint("[Dequake] Rerelease game_x64.dll hook initialized (RPG + Dialogues + cvar: " DEQ_CVAR_OVERRIDES ")\n");
     return ge;
 }

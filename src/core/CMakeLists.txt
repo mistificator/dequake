@@ -18,6 +18,15 @@ add_library(dequake_patch_runtime STATIC
     patches/EntityPatchRuntime.cpp
     patches/dequake_patch_bridge.h
     patches/dequake_patch_bridge.cpp
+    rpg/DialogueTypes.hpp
+    rpg/DialogueEngine.hpp
+    rpg/DialogueEngine.cpp
+    rpg/RpgStateStore.hpp
+    rpg/RpgStateStore.cpp
+    rpg/dequake_rpg_bridge.h
+    rpg/dequake_rpg_bridge.cpp
+    rpg/dequake_dialogue_bridge.h
+    rpg/dequake_dialogue_bridge.cpp
 )
 
 add_library(dequake::patch_runtime ALIAS dequake_patch_runtime)

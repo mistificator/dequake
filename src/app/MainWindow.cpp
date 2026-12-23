@@ -4,26 +4,33 @@
 #include "bsp/EntityLogicGraph.hpp"
 #include "config/ResourceConfig.hpp"
 #include "panels/GlobalRemapDialog.hpp"
+#include "patches/PatchKeys.h"
 #include "textures/TextureLoader.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <fstream>
 #include <locale>
 #include <sstream>
 #include <string>
 
 #include <QActionGroup>
+#include <QDesktopServices>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <nlohmann/json.hpp>
 
 namespace dequake::app {
 
@@ -75,6 +82,52 @@ bool IsTrueString(std::string_view sv) noexcept {
         return static_cast<char>(std::tolower(c));
     });
     return lower == "1" || lower == "true" || lower == "yes";
+}
+
+std::string SanitizeSlug(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_us = false;
+    for (unsigned char c : raw) {
+        if (std::isalnum(c)) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            prev_us = false;
+        } else if (!out.empty() && !prev_us) {
+            out.push_back('_');
+            prev_us = true;
+        }
+    }
+    while (!out.empty() && out.back() == '_') {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::vector<std::string> DiscoverDialoguesInVfs(const vfs::VirtualFileSystem& vfs) {
+    std::vector<std::string> ids;
+    for (const auto& entry : vfs.FindByExtension(".json")) {
+        const std::string& p = entry.virtual_path;
+        std::string_view rel = p;
+        const std::string pref = vfs.FindMountPrefix(p);
+        if (!pref.empty() && rel.starts_with(pref)) {
+            rel.remove_prefix(pref.size());
+        }
+        if (!rel.starts_with("dialogues/")) {
+            continue;
+        }
+        rel.remove_prefix(10U);
+        if (rel.ends_with(".dlg.json")) {
+            rel.remove_suffix(9U);
+        } else if (rel.ends_with(".json")) {
+            rel.remove_suffix(5U);
+        }
+        if (!rel.empty()) {
+            ids.emplace_back(rel);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
 }
 
 render::SkyboxConfig ExtractSkyboxConfig(const std::vector<bsp::Entity>& entities) {
@@ -235,6 +288,8 @@ void MainWindow::BuildUi() {
             this, &MainWindow::OnNpcDispositionChanged);
     connect(entity_inspector_dock_, &EntityInspectorDock::npcImmortalChanged,
             this, &MainWindow::OnNpcImmortalChanged);
+    connect(entity_inspector_dock_, &EntityInspectorDock::createDialogueTemplateRequested,
+            this, &MainWindow::OnCreateDialogueTemplateRequested);
     connect(entity_inspector_dock_, &EntityInspectorDock::moveToCameraRequested,
             this, &MainWindow::OnMoveToCameraRequested);
     connect(entity_inspector_dock_, &EntityInspectorDock::snapToFloorRequested,
@@ -276,7 +331,7 @@ void MainWindow::BuildUi() {
                 }
             });
 
-    // --- Тулбар вьюпорта карты (внутри вкладки Map Viewer, под табулярами) ---
+    // --- Тулбар вьюпорта карты ---
     viewport_toolbar_ = map_workspace_->addToolBar("Viewport");
     viewport_toolbar_->setObjectName("ViewportToolBar");
     viewport_toolbar_->setMovable(false);
@@ -765,6 +820,7 @@ std::size_t MainWindow::RefreshVfsCatalogs() {
     entity_defs_ = base_entity_defs_;
     const std::size_t discovered = entity_defs_.DiscoverFromVfs(vfs_, player_catalog_);
     entity_inspector_dock_->SetPlayerModelCatalog(player_catalog_);
+    entity_inspector_dock_->SetAvailableDialogues(DiscoverDialoguesInVfs(vfs_));
     return discovered;
 }
 
@@ -1337,12 +1393,12 @@ void MainWindow::OnNpcDispositionChanged(int entity_index, const QString& dispos
 
     if (disp_str.empty() || disp_str == "default") {
         if (global_sets_disposition) {
-            current_patch_.SetProperty(entity_index, base, "dequake_disposition", "default");
+            current_patch_.SetProperty(entity_index, base, DEQ_KEY_DISPOSITION, "default");
         } else {
-            current_patch_.RemoveProperty(entity_index, base, "dequake_disposition");
+            current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_DISPOSITION);
         }
     } else {
-        current_patch_.SetProperty(entity_index, base, "dequake_disposition", disp_str);
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_DISPOSITION, disp_str);
     }
 
     patch_dirty_ = true;
@@ -1360,7 +1416,7 @@ void MainWindow::OnNpcImmortalChanged(int entity_index, bool immortal) {
     if (base && ActiveGlobalRemapRules()) {
         if (const auto* rule = ActiveGlobalRemapRules()->FindRule(base->classname, current_patch_.map_name)) {
             if (rule->action == patches::RemapAction::Replace) {
-                if (const auto it = rule->set_properties.find("dequake_immortal");
+                if (const auto it = rule->set_properties.find(DEQ_KEY_IMMORTAL);
                     it != rule->set_properties.end()) {
                     global_sets_immortal = IsTrueString(it->second);
                 }
@@ -1369,15 +1425,134 @@ void MainWindow::OnNpcImmortalChanged(int entity_index, bool immortal) {
     }
 
     if (immortal) {
-        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "1");
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_IMMORTAL, "1");
     } else if (global_sets_immortal) {
-        current_patch_.SetProperty(entity_index, base, "dequake_immortal", "0");
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_IMMORTAL, "0");
     } else {
-        current_patch_.RemoveProperty(entity_index, base, "dequake_immortal");
+        current_patch_.RemoveProperty(entity_index, base, DEQ_KEY_IMMORTAL);
     }
 
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
+}
+
+void MainWindow::OnCreateDialogueTemplateRequested(int entity_index, const QString& suggested_id) {
+    if (!current_map_ || preview_original_ || entity_index <= 0) {
+        return;
+    }
+
+    std::string default_id = SanitizeSlug(suggested_id.toStdString());
+    if (default_id.empty()) {
+        const std::string stem = current_patch_.map_name.empty() ? std::string("map") : current_patch_.map_name;
+        default_id = SanitizeSlug(stem + "_npc_" + std::to_string(entity_index));
+    }
+
+    bool ok = false;
+    const QString input = QInputDialog::getText(
+        this,
+        "Create / Open Dialogue",
+        "Dialogue ID (dialogues/<id>.dlg.json):",
+        QLineEdit::Normal,
+        QString::fromStdString(default_id),
+        &ok);
+    if (!ok) {
+        return;
+    }
+
+    const std::string dlg_id = SanitizeSlug(input.toStdString());
+    if (dlg_id.empty()) {
+        return;
+    }
+
+    const std::filesystem::path out_root = workspace_output_dir_.empty()
+                                               ? (std::filesystem::current_path() / "overrides")
+                                               : workspace_output_dir_;
+    const std::filesystem::path dlg_path = out_root / "dialogues" / (dlg_id + ".dlg.json");
+
+    bool created_new = false;
+    if (!std::filesystem::exists(dlg_path)) {
+        try {
+            std::filesystem::create_directories(dlg_path.parent_path());
+
+            nlohmann::json tpl = {
+                { "id", dlg_id },
+                { "speaker", dlg_id },
+                { "start_node", "start" },
+                { "nodes", {
+                              { "start", {
+                                            { "text", "Stay sharp, marine. What do you need?" },
+                                            { "choices", nlohmann::json::array({
+                                                            {
+                                                                { "text", "Join my squad." },
+                                                                { "condition", "!flag:" + dlg_id + "_joined" },
+                                                                { "next", "joined" },
+                                                                { "actions", nlohmann::json::array({
+                                                                                { { "type", "set_flag" }, { "key", dlg_id + "_joined" }, { "value", true } },
+                                                                                { { "type", "set_disposition" }, { "target", "self" }, { "value", "friendly" } },
+                                                                                { { "type", "set_node" }, { "target", "self" }, { "value", "ally" } },
+                                                                                { { "type", "print" }, { "text", dlg_id + " joined your squad." } }
+                                                                            }) }
+                                                            },
+                                                            {
+                                                                { "text", "Got spare shells?" },
+                                                                { "condition", "!flag:" + dlg_id + "_ammo" },
+                                                                { "next", "start" },
+                                                                { "actions", nlohmann::json::array({
+                                                                                { { "type", "set_flag" }, { "key", dlg_id + "_ammo" }, { "value", true } },
+                                                                                { { "type", "give_q2_item" }, { "item", "ammo_shells" }, { "count", 10 } },
+                                                                                { { "type", "print" }, { "text", "Received 10 shells." } }
+                                                                            }) }
+                                                            },
+                                                            {
+                                                                { "text", "Nothing right now. [Leave]" },
+                                                                { "next", "exit" }
+                                                            }
+                                                        }) }
+                                        } },
+                              { "joined", {
+                                             { "text", "Right behind you. Lead the way!" },
+                                             { "choices", nlohmann::json::array({
+                                                             { { "text", "Move out." }, { "next", "exit" } }
+                                                         }) }
+                                         } },
+                              { "ally", {
+                                           { "text", "Ready for orders, marine." },
+                                           { "choices", nlohmann::json::array({
+                                                           { { "text", "Stay close." }, { "next", "exit" } }
+                                                       }) }
+                                       } }
+                          } }
+            };
+
+            std::ofstream out(dlg_path);
+            if (!out.is_open()) {
+                throw std::runtime_error("Could not write dialogue file: " + dlg_path.string());
+            }
+            out << tpl.dump(2) << "\n";
+            created_new = true;
+        } catch (const std::exception& ex) {
+            QMessageBox::warning(this, "Create Dialogue Failed", QString::fromUtf8(ex.what()));
+            return;
+        }
+    }
+
+    vfs_.MountOrRefreshDirectory("workspace", out_root, "");
+    RefreshVfsCatalogs();
+
+    const bsp::Entity* base = FindBaseEntity(entity_index);
+    const bsp::Entity* active = FindActiveEntity(entity_index);
+    current_patch_.SetProperty(entity_index, base, DEQ_KEY_DIALOGUE, dlg_id);
+    if (!active || !active->FindProperty(DEQ_KEY_NPC_ID)) {
+        current_patch_.SetProperty(entity_index, base, DEQ_KEY_NPC_ID, dlg_id);
+    }
+    patch_dirty_ = true;
+    RebuildActiveEntities(true, entity_index);
+
+    QDesktopServices::openUrl(QUrl::fromLocalFile(PathToQString(dlg_path)));
+    statusBar()->showMessage(
+        QString(created_new ? "Created & assigned dialogue: %1" : "Assigned & opened dialogue: %1")
+            .arg(PathToQString(dlg_path)),
+        6000);
 }
 
 void MainWindow::OnMoveToCameraRequested(int entity_index) {

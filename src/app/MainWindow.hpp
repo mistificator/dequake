@@ -100,6 +100,7 @@ private:
     void OnPropertyRemoveRequested(int entity_index, const QString& key);
     void OnNpcDispositionChanged(int entity_index, const QString& disposition);
     void OnNpcImmortalChanged(int entity_index, bool immortal);
+    void OnCreateDialogueTemplateRequested(int entity_index, const QString& suggested_id);
     void OnMoveToCameraRequested(int entity_index);
     void OnSnapToFloorRequested(int entity_index);
     void OnDuplicateEntityRequested(int entity_index);

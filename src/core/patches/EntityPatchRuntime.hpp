@@ -4,6 +4,7 @@
 #include "patches/dequake_patch_bridge.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -35,6 +36,21 @@ struct EntityRuntimeDirective {
 
     DequakeActorAnimLayout anim_layout{};
     bool has_anim_layout = false;
+
+    std::string npc_id;
+    bool has_npc_id = false;
+
+    std::string dialogue_id;
+    bool has_dialogue_id = false;
+
+    std::string dialogue_node;
+    bool has_dialogue_node = false;
+
+    bool provoked = false;
+    bool has_provoked = false;
+
+    std::int32_t skinnum = 0;
+    bool has_skinnum = false;
 };
 
 struct EntityPatchReport {
@@ -51,14 +67,15 @@ struct EntityPatchReport {
     std::size_t modified_count = 0;
     std::size_t added_count = 0;
     std::size_t deleted_count = 0;
+    std::size_t skipped_by_rpg_count = 0;
 
     std::vector<EntityRuntimeDirective> directives;
     std::vector<std::string> warnings;
     std::string error_message;
 };
 
-// Единая точка входа для игровой DLL: применяет remap_rules.json + <map>.override.json
-// и подгружает манифесты запечённых актёров models/dequake/<id>/actor.dqmodel.json
+// Единая точка входа для игровой DLL: применяет remap_rules.json + <map>.override.json,
+// фильтрует условные сущности через RpgStateStore и подгружает actor.dqmodel.json
 class EntityPatchRuntime {
 public:
     static std::filesystem::path FindRemapRulesFile(

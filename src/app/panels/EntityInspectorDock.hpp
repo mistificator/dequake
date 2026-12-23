@@ -30,6 +30,7 @@ public:
     explicit EntityInspectorDock(QWidget* parent = nullptr);
 
     void SetPlayerModelCatalog(const models::PlayerModelCatalog& catalog);
+    void SetAvailableDialogues(std::vector<std::string> dialogue_ids);
 
     void SetSceneState(const patches::AppliedEntitySet& applied,
                        const bsp::EntityLogicGraph& graph,
@@ -52,6 +53,7 @@ signals:
     void propertyRemoveRequested(int entity_index, const QString& key);
     void npcDispositionChanged(int entity_index, const QString& disposition);
     void npcImmortalChanged(int entity_index, bool immortal);
+    void createDialogueTemplateRequested(int entity_index, const QString& suggested_id);
     void moveToCameraRequested(int entity_index);
     void snapToFloorRequested(int entity_index);
     void duplicateEntityRequested(int entity_index);
@@ -63,16 +65,19 @@ signals:
 private:
     void BuildUi();
     void PopulateClassChoices();
+    void PopulateDialogueChoices();
     void RebuildEntityList();
     void PopulateSelectedPanels(const bsp::Entity* entity);
     void PopulatePropertiesTable(const bsp::Entity* entity);
     void PopulateNpcControls(const bsp::Entity* entity);
     void PopulateActorAppearanceControls(const bsp::Entity* entity);
+    void PopulateRpgControls(const bsp::Entity* entity);
     void PopulateLinksList(const bsp::Entity* entity);
     void PopulateLinkHelper(const bsp::Entity* entity);
     void PopulatePatchSummaryList();
     void UpdateEditButtonsState(const bsp::Entity* entity);
 
+    void ApplyRpgTextField(const char* key, const QString& raw_text);
     void ApplyLinkHelper();
     void GenerateUniqueLinkName();
     QString BuildChannelTooltip(std::string_view prop_key, std::string_view channel_name) const;
@@ -89,6 +94,7 @@ private:
     bsp::EntityLogicGraph graph_;
     config::EntityDefRegistry registry_;
     models::PlayerModelCatalog player_catalog_;
+    std::vector<std::string> available_dialogues_;
     bool read_only_ = false;
     int selected_entity_index_ = -1;
 
@@ -108,7 +114,7 @@ private:
     int links_tab_index_ = -1;
     int patch_tab_index_ = -1;
 
-    // Вкладка 1: Properties + выбор класса + NPC + внешний вид актёра (Skin / Wep)
+    // Вкладка 1: Properties + класс + NPC + внешний вид актёра + RPG
     QTableWidget* properties_table_ = nullptr;
     QComboBox* class_combo_ = nullptr;
     QComboBox* npc_disposition_combo_ = nullptr;
@@ -116,6 +122,15 @@ private:
     QWidget* actor_appearance_widget_ = nullptr;
     QComboBox* actor_skin_combo_ = nullptr;
     QComboBox* actor_weapon_combo_ = nullptr;
+
+    QWidget* rpg_widget_ = nullptr;
+    QLineEdit* rpg_npc_id_edit_ = nullptr;
+    QPushButton* rpg_npc_id_apply_btn_ = nullptr;
+    QComboBox* rpg_dialogue_combo_ = nullptr;
+    QPushButton* rpg_dialogue_new_btn_ = nullptr;
+    QLineEdit* rpg_spawn_if_edit_ = nullptr;
+    QPushButton* rpg_spawn_if_apply_btn_ = nullptr;
+
     QComboBox* add_key_combo_ = nullptr;
     QLineEdit* add_value_edit_ = nullptr;
     QPushButton* set_prop_btn_ = nullptr;

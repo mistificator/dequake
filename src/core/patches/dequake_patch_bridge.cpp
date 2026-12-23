@@ -17,6 +17,8 @@
 
 namespace {
 
+using dequake::util::PathToUtf8;
+
 char* DuplicateCString(std::string_view sv) noexcept {
     char* buf = static_cast<char*>(std::malloc(sv.size() + 1U));
     if (!buf) {
@@ -50,8 +52,6 @@ int MapDispositionToC(dequake::patches::NpcDisposition d) noexcept {
     default:                                         return DEQUAKE_DISP_DEFAULT;
     }
 }
-
-using dequake::util::PathToUtf8;
 
 } // namespace
 
@@ -94,6 +94,7 @@ int dequake_patch_entities(
         out_result->modified_count = report.modified_count;
         out_result->added_count = report.added_count;
         out_result->deleted_count = report.deleted_count;
+        out_result->skipped_by_rpg_count = report.skipped_by_rpg_count;
 
         const auto& primary_path = !report.resolved_patch_path.empty()
                                        ? report.resolved_patch_path
@@ -121,13 +122,22 @@ int dequake_patch_entities(
                     dst.has_immortal = src.has_immortal ? 1 : 0;
                     CopyTruncated(dst.model2, sizeof(dst.model2), src.model2);
                     dst.has_model2 = src.has_model2 ? 1 : 0;
-
                     CopyTruncated(dst.player_skin, sizeof(dst.player_skin), src.player_skin);
                     dst.has_player_skin = src.has_player_skin ? 1 : 0;
                     CopyTruncated(dst.custom_model, sizeof(dst.custom_model), src.custom_model);
                     dst.has_custom_model = src.has_custom_model ? 1 : 0;
                     dst.anim_layout = src.anim_layout;
                     dst.has_anim_layout = src.has_anim_layout ? 1 : 0;
+                    CopyTruncated(dst.npc_id, sizeof(dst.npc_id), src.npc_id);
+                    dst.has_npc_id = src.has_npc_id ? 1 : 0;
+                    CopyTruncated(dst.dialogue_id, sizeof(dst.dialogue_id), src.dialogue_id);
+                    dst.has_dialogue_id = src.has_dialogue_id ? 1 : 0;
+                    CopyTruncated(dst.dialogue_node, sizeof(dst.dialogue_node), src.dialogue_node);
+                    dst.has_dialogue_node = src.has_dialogue_node ? 1 : 0;
+                    dst.provoked = src.provoked ? 1 : 0;
+                    dst.has_provoked = src.has_provoked ? 1 : 0;
+                    dst.skinnum = src.skinnum;
+                    dst.has_skinnum = src.has_skinnum ? 1 : 0;
                 }
                 out_result->directives = arr;
                 out_result->directive_count = count;
@@ -154,6 +164,9 @@ int dequake_patch_entities(
                 << " +" << report.added_count
                 << " ~" << report.modified_count
                 << " -" << report.deleted_count;
+            if (report.skipped_by_rpg_count > 0) {
+                log << " rpg_skip:" << report.skipped_by_rpg_count;
+            }
             if (out_result->directive_count > 0) {
                 log << ", npc/wep:" << out_result->directive_count;
             }

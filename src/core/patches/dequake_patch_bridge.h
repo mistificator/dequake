@@ -52,6 +52,16 @@ typedef struct DequakeEntityDirective {
     int has_custom_model;
     DequakeActorAnimLayout anim_layout;
     int has_anim_layout;
+    char npc_id[64];           /* Глобальный ID именного NPC (dequake_npc_id) */
+    int has_npc_id;
+    char dialogue_id[64];      /* ID файла диалога (dequake_dialogue) */
+    int has_dialogue_id;
+    char dialogue_node[64];    /* Текущий узел диалога (из RpgStateStore) */
+    int has_dialogue_node;
+    int provoked;              /* Состояние провокации нейтрального NPC (из RpgStateStore) */
+    int has_provoked;
+    int32_t skinnum;           /* Номер скина (из ключа skin или RpgStateStore) */
+    int has_skinnum;
 } DequakeEntityDirective;
 
 typedef struct DequakePatchResult {
@@ -67,6 +77,7 @@ typedef struct DequakePatchResult {
     size_t modified_count;
     size_t added_count;
     size_t deleted_count;
+    size_t skipped_by_rpg_count;
     DequakeEntityDirective* directives;
     size_t directive_count;
 } DequakePatchResult;

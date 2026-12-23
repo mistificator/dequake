@@ -4,6 +4,8 @@
 #include "patches/GlobalRemapRules.hpp"
 #include "patches/MapOverridePatch.hpp"
 #include "patches/PatchKeys.h"
+#include "rpg/RpgStateStore.hpp"
+#include "util/ParseUtil.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -31,7 +33,21 @@ bool IsCustomRuntimeKey(std::string_view key) noexcept {
            util::EqualsIgnoreCase(key, DEQ_KEY_MODEL2) ||
            util::EqualsIgnoreCase(key, DEQ_KEY_WEAPON_MODEL) ||
            util::EqualsIgnoreCase(key, DEQ_KEY_PLAYER_SKIN) ||
-           util::EqualsIgnoreCase(key, DEQ_KEY_ALT_SKIN);
+           util::EqualsIgnoreCase(key, DEQ_KEY_ALT_SKIN) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_NPC_ID) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_DIALOGUE) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_SPAWN_IF);
+}
+
+NpcDisposition NpcDispositionFromC(int raw) noexcept {
+    switch (raw) {
+    case DEQUAKE_DISP_HOSTILE:  return NpcDisposition::Hostile;
+    case DEQUAKE_DISP_PASSIVE:  return NpcDisposition::Passive;
+    case DEQUAKE_DISP_NEUTRAL:  return NpcDisposition::Neutral;
+    case DEQUAKE_DISP_FRIENDLY: return NpcDisposition::Friendly;
+    case DEQUAKE_DISP_DEFAULT:
+    default:                    return NpcDisposition::Default;
+    }
 }
 
 std::string DefaultSkinStemForPlayerModel(std::string_view model_dir) {
@@ -197,9 +213,43 @@ std::optional<BakedActorManifest> LoadBakedActorManifestFromDisk(
     }
 }
 
+// Отфильтровывает сущности с ложным dequake_spawn_if и ранее убитых именных NPC
+std::size_t FilterEntitiesByRpgState(
+    std::vector<bsp::Entity>& entities,
+    const rpg::RpgStateStore& rpg_store) {
+    std::size_t skipped = 0;
+
+    entities.erase(
+        std::remove_if(entities.begin(), entities.end(), [&](const bsp::Entity& ent) {
+            if (ent.classname.empty() || util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_WORLDSPAWN)) {
+                return false;
+            }
+
+            if (const auto cond = ent.FindProperty(DEQ_KEY_SPAWN_IF); cond && !cond->empty()) {
+                if (!rpg_store.EvaluateCondition(*cond)) {
+                    ++skipped;
+                    return true;
+                }
+            }
+
+            if (const auto npc_id = ent.FindProperty(DEQ_KEY_NPC_ID); npc_id && !npc_id->empty()) {
+                if (const auto* st = rpg_store.FindNpc(*npc_id); st && st->dead) {
+                    ++skipped;
+                    return true;
+                }
+            }
+
+            return false;
+        }),
+        entities.end());
+
+    return skipped;
+}
+
 std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(
     std::vector<bsp::Entity>& entities,
-    const std::vector<std::filesystem::path>& search_dirs) {
+    const std::vector<std::filesystem::path>& search_dirs,
+    const rpg::RpgStateStore& rpg_store) {
     std::vector<EntityRuntimeDirective> directives;
     std::unordered_map<std::string, std::optional<BakedActorManifest>> manifest_cache;
     std::size_t actor_auto_id = 1;
@@ -273,6 +323,23 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(
             }
         }
 
+        if (const auto skin_num_prop = ent.FindProperty(DEQ_KEY_SKIN); skin_num_prop && !skin_num_prop->empty()) {
+            if (const auto parsed_skin = util::ParseInt(*skin_num_prop); parsed_skin && *parsed_skin >= 0) {
+                dir.skinnum = static_cast<std::int32_t>(*parsed_skin);
+                dir.has_skinnum = true;
+            }
+        }
+
+        if (const auto npc_prop = ent.FindProperty(DEQ_KEY_NPC_ID); npc_prop && !npc_prop->empty()) {
+            dir.npc_id = util::ToLowerTrimmed(*npc_prop);
+            dir.has_npc_id = !dir.npc_id.empty();
+        }
+
+        if (const auto dlg_prop = ent.FindProperty(DEQ_KEY_DIALOGUE); dlg_prop && !dlg_prop->empty()) {
+            dir.dialogue_id = util::ToLowerTrimmed(*dlg_prop);
+            dir.has_dialogue_id = !dir.dialogue_id.empty();
+        }
+
         if (baked) {
             dir.has_custom_model = true;
             dir.custom_model = baked->model_path;
@@ -321,6 +388,32 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(
             }
         }
 
+        // Накладываем сохранённое глобальное состояние именного NPC из RpgStateStore (переживает смену карт)
+        if (dir.has_npc_id) {
+            if (const auto* saved = rpg_store.FindNpc(dir.npc_id)) {
+                if (saved->has_disposition) {
+                    dir.disposition = NpcDispositionFromC(saved->disposition);
+                    dir.has_disposition = true;
+                }
+                if (saved->has_immortal) {
+                    dir.immortal = saved->immortal;
+                    dir.has_immortal = true;
+                }
+                if (saved->provoked) {
+                    dir.provoked = true;
+                    dir.has_provoked = true;
+                }
+                if (saved->has_skinnum) {
+                    dir.skinnum = saved->skinnum;
+                    dir.has_skinnum = true;
+                }
+                if (!saved->dialogue_node.empty()) {
+                    dir.dialogue_node = saved->dialogue_node;
+                    dir.has_dialogue_node = true;
+                }
+            }
+        }
+
         ent.properties.erase(
             std::remove_if(ent.properties.begin(), ent.properties.end(), [](const auto& kv) {
                 return IsCustomRuntimeKey(kv.first);
@@ -328,7 +421,9 @@ std::vector<EntityRuntimeDirective> ExtractAndStripDirectives(
             ent.properties.end());
 
         if (dir.has_disposition || dir.has_immortal || dir.has_model2 ||
-            dir.has_player_skin || dir.has_custom_model || dir.has_anim_layout) {
+            dir.has_player_skin || dir.has_custom_model || dir.has_anim_layout ||
+            dir.has_npc_id || dir.has_dialogue_id || dir.has_dialogue_node ||
+            dir.has_provoked || dir.has_skinnum) {
             directives.push_back(std::move(dir));
         }
     }
@@ -426,7 +521,6 @@ EntityPatchReport EntityPatchRuntime::ApplyToEntityLump(
             map_name);
 
         report.remapped_count = applied.remapped_count;
-        report.final_entity_count = applied.active_entities.size();
 
         for (const auto& [_, st] : applied.status_by_index) {
             if (st == EntityPatchStatus::Modified) {
@@ -438,14 +532,19 @@ EntityPatchReport EntityPatchRuntime::ApplyToEntityLump(
             }
         }
 
+        const auto& rpg_store = rpg::RpgStateStore::Global();
+        report.skipped_by_rpg_count = FilterEntitiesByRpgState(applied.active_entities, rpg_store);
+        report.final_entity_count = applied.active_entities.size();
+
         const bool anything_changed =
             report.remapped_count > 0 ||
             report.modified_count > 0 ||
             report.added_count > 0 ||
-            report.deleted_count > 0;
+            report.deleted_count > 0 ||
+            report.skipped_by_rpg_count > 0;
 
         if (anything_changed) {
-            report.directives = ExtractAndStripDirectives(applied.active_entities, search_dirs);
+            report.directives = ExtractAndStripDirectives(applied.active_entities, search_dirs, rpg_store);
             report.patched_entities_text = MapOverridePatch::ExportEntText(applied.active_entities);
             report.patch_applied = true;
         }
