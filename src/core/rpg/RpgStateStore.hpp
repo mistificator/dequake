@@ -2,6 +2,7 @@
 
 #include "patches/dequake_patch_bridge.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -64,6 +65,8 @@ struct RpgLevelNpcSnapshot {
 class RpgStateStore {
 public:
     static constexpr int kSchemaVersion = 1;
+    static constexpr int kJournalPageCount = 2; // 0 = Quest Log, 1 = Inventory & Stats
+    static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
 
     static RpgStateStore& Global();
 
@@ -106,8 +109,6 @@ public:
     const std::unordered_map<std::string, RpgNamedNpcState>& NamedNpcs() const noexcept { return named_npcs_; }
 
     // --- Вычислитель выражений (для dequake_spawn_if и условий диалогов) ---
-    // Поддерживает: ||, &&, !, (), ==, !=, >=, <=, >, <
-    // Префиксы: flag:x, var:x, item:x, quest:id (stage), quest_status:id, npc_dead:id, npc_disp:id
     bool EvaluateCondition(std::string_view expr) const;
 
     // --- Снимки текущей локации (для Save/Load и возврата на карту в хабе) ---
@@ -145,11 +146,13 @@ public:
         const std::filesystem::path& base_save_path,
         std::string& out_payload_json);
 
+    // Генерация окна журнала Quake II (SVC_LAYOUT): page 0 = Quest Log, page 1 = Inventory & Stats
+    std::string BuildQuake2JournalLayout(int page) const;
+
     std::string FormatStatusReport() const;
 
 private:
     RpgNamedNpcState& GetOrCreateNpc(std::string_view npc_id);
-    std::int32_t ResolveAtomValue(std::string_view token) const;
 
     std::unordered_map<std::string, bool> flags_;
     std::unordered_map<std::string, std::int32_t> vars_;

@@ -59,6 +59,8 @@ typedef struct DequakeNpcSlot {
 typedef struct DequakeClientUiState {
     int last_prompt_npc;
     unsigned int last_prompt_frame;
+    int journal_open;
+    int journal_page;
 } DequakeClientUiState;
 
 static game_import_t s_import;
@@ -315,19 +317,12 @@ static int FindTalkTargetForPlayer(edict_t *player) {
     return best_idx;
 }
 
-static void SendDialogueLayout(edict_t *player, int client_idx) {
-    if (!player || !player->client || !s_has_import ||
+static void SendRawCustomLayout(edict_t *player, const char *layout) {
+    if (!player || !player->client || !layout || !s_has_import ||
         !s_import.WriteByte || !s_import.WriteString || !s_import.unicast) {
         return;
     }
 
-    char layout[1024];
-    if (dequake_dlg_build_layout(client_idx, layout, sizeof(layout)) == 0) {
-        return;
-    }
-
-    /* Держим showscores=false, чтобы ClientEndServerFrame не перезаписал layout таблицей счёта;
-     * видимость окна поддерживается напрямую через STAT_LAYOUTS |= 1 в пост-кадре. */
     player->client->showscores = false;
     player->client->showinventory = false;
     player->client->showhelp = false;
@@ -338,18 +333,96 @@ static void SendDialogueLayout(edict_t *player, int client_idx) {
     s_import.unicast(player, true);
 }
 
+static void ClearCustomLayout(edict_t *player) {
+    if (!player || !player->client) {
+        return;
+    }
+    player->client->showscores = false;
+    player->client->ps.stats[STAT_LAYOUTS] &= (short)(~1);
+    if (s_has_import && s_import.WriteByte && s_import.WriteString && s_import.unicast) {
+        s_import.WriteByte(svc_layout);
+        s_import.WriteString("");
+        s_import.unicast(player, true);
+    }
+}
+
+static void SendDialogueLayout(edict_t *player, int client_idx) {
+    char layout[1024];
+    if (dequake_dlg_build_layout(client_idx, layout, sizeof(layout)) == 0) {
+        return;
+    }
+    SendRawCustomLayout(player, layout);
+}
+
 static void ClosePlayerDialogue(edict_t *player, int client_idx) {
     dequake_dlg_close(client_idx);
     if (client_idx >= 0 && client_idx < DEQ_MAX_DIALOGUE_CLIENTS) {
         s_client_ui[client_idx].last_prompt_npc = 0;
+        if (!s_client_ui[client_idx].journal_open) {
+            ClearCustomLayout(player);
+        }
+    } else {
+        ClearCustomLayout(player);
     }
-    if (player && player->client) {
-        player->client->showscores = false;
-        player->client->ps.stats[STAT_LAYOUTS] &= (short)(~1);
-        if (s_has_import && s_import.WriteByte && s_import.WriteString && s_import.unicast) {
-            s_import.WriteByte(svc_layout);
-            s_import.WriteString("");
-            s_import.unicast(player, true);
+}
+
+static void SendJournalLayout(edict_t *player, int client_idx) {
+    if (client_idx < 0 || client_idx >= DEQ_MAX_DIALOGUE_CLIENTS) {
+        return;
+    }
+    char layout[1024];
+    if (dequake_rpg_build_journal_layout(
+            s_client_ui[client_idx].journal_page, layout, sizeof(layout)) == 0) {
+        return;
+    }
+    SendRawCustomLayout(player, layout);
+}
+
+static void ClosePlayerJournal(edict_t *player, int client_idx) {
+    if (client_idx >= 0 && client_idx < DEQ_MAX_DIALOGUE_CLIENTS) {
+        s_client_ui[client_idx].journal_open = 0;
+        s_client_ui[client_idx].last_prompt_npc = 0;
+    }
+    if (!dequake_dlg_is_open(client_idx)) {
+        ClearCustomLayout(player);
+    }
+}
+
+static void OpenPlayerJournal(edict_t *player, int client_idx, int page) {
+    if (client_idx < 0 || client_idx >= DEQ_MAX_DIALOGUE_CLIENTS ||
+        !player || player->deadflag != DEAD_NO || player->health <= 0) {
+        return;
+    }
+    if (dequake_dlg_is_open(client_idx)) {
+        dequake_dlg_close(client_idx);
+    }
+    int pages = dequake_rpg_journal_page_count();
+    if (pages < 1) {
+        pages = 1;
+    }
+    DequakeClientUiState *ui = &s_client_ui[client_idx];
+    ui->journal_open = 1;
+    ui->journal_page = ((page % pages) + pages) % pages;
+    ui->last_prompt_npc = 0;
+    ClientCenterPrint(player, "");
+    SendJournalLayout(player, client_idx);
+}
+
+static void RefreshOpenJournals(void) {
+    if (!g_edicts || globals.num_edicts <= 0) {
+        return;
+    }
+    int max_cl = game.maxclients;
+    if (max_cl > DEQ_MAX_DIALOGUE_CLIENTS) {
+        max_cl = DEQ_MAX_DIALOGUE_CLIENTS;
+    }
+    if (max_cl >= globals.num_edicts) {
+        max_cl = globals.num_edicts - 1;
+    }
+    for (int i = 1; i <= max_cl; ++i) {
+        const int c_idx = i - 1;
+        if (s_client_ui[c_idx].journal_open && g_edicts[i].inuse && g_edicts[i].client) {
+            SendJournalLayout(&g_edicts[i], c_idx);
         }
     }
 }
@@ -370,7 +443,8 @@ static void SuppressVanillaLayoutsForDialogue(void) {
     for (int i = 1; i <= max_cl; ++i) {
         edict_t *player = &g_edicts[i];
         const int c_idx = i - 1;
-        if (player->inuse && player->client && dequake_dlg_is_open(c_idx)) {
+        if (player->inuse && player->client &&
+            (dequake_dlg_is_open(c_idx) || s_client_ui[c_idx].journal_open)) {
             player->client->showscores = false;
             player->client->showinventory = false;
             player->client->showhelp = false;
@@ -571,6 +645,7 @@ static void TryOpenDialogueForPlayer(edict_t *player, const char *explicit_dialo
         return;
     }
 
+    s_client_ui[client_idx].journal_open = 0;
     ClientCenterPrint(player, "");
     ApplyDialogueEffects(player, client_idx, npc_edict_num, &eff);
 }
@@ -610,63 +685,123 @@ static int HandleDialogueClientCommand(edict_t *player) {
         return 1;
     }
 
-    if (!dequake_dlg_is_open(client_idx)) {
-        return 0;
-    }
-
-    const int32_t speaker_edict = dequake_dlg_get_npc_edict(client_idx);
-
-    if (Q_stricmp(cmd, "dq_close") == 0 ||
-        Q_stricmp(cmd, "score") == 0 ||
-        Q_stricmp(cmd, "help") == 0 ||
-        Q_stricmp(cmd, "inven") == 0) {
-        ClosePlayerDialogue(player, client_idx);
-        return 1;
-    }
-
-    if (Q_stricmp(cmd, "invprev") == 0 || Q_stricmp(cmd, "weapprev") == 0) {
-        if (dequake_dlg_move_selection(client_idx, -1)) {
-            SendDialogueLayout(player, client_idx);
+    if (Q_stricmp(cmd, "journal") == 0 || Q_stricmp(cmd, "dq_journal") == 0) {
+        if (s_client_ui[client_idx].journal_open) {
+            ClosePlayerJournal(player, client_idx);
+        } else {
+            OpenPlayerJournal(player, client_idx, 0);
         }
         return 1;
     }
 
-    if (Q_stricmp(cmd, "invnext") == 0 || Q_stricmp(cmd, "weapnext") == 0) {
-        if (dequake_dlg_move_selection(client_idx, 1)) {
-            SendDialogueLayout(player, client_idx);
-        }
-        return 1;
-    }
+    /* 1. Обработка команд, когда открыт диалог */
+    if (dequake_dlg_is_open(client_idx)) {
+        const int32_t speaker_edict = dequake_dlg_get_npc_edict(client_idx);
 
-    if (Q_stricmp(cmd, "invuse") == 0 || Q_stricmp(cmd, "dq_choose") == 0) {
-        DequakeDialogueEffects eff;
-        if (dequake_dlg_select_choice(client_idx, -1, &eff)) {
-            ApplyDialogueEffects(player, client_idx, speaker_edict, &eff);
+        if (Q_stricmp(cmd, "dq_close") == 0 ||
+            Q_stricmp(cmd, "score") == 0 ||
+            Q_stricmp(cmd, "help") == 0 ||
+            Q_stricmp(cmd, "inven") == 0) {
+            ClosePlayerDialogue(player, client_idx);
+            return 1;
         }
-        return 1;
-    }
 
-    if (Q_stricmp(cmd, "dq_choice") == 0 && s_import.argc() > 1) {
-        const int num = (int)strtol(s_import.argv(1), NULL, 10);
-        if (num >= 1 && num <= 9) {
-            DequakeDialogueEffects eff;
-            if (dequake_dlg_select_choice(client_idx, num - 1, &eff)) {
-                ApplyDialogueEffects(player, client_idx, speaker_edict, &eff);
+        if (Q_stricmp(cmd, "invprev") == 0 || Q_stricmp(cmd, "weapprev") == 0) {
+            if (dequake_dlg_move_selection(client_idx, -1)) {
+                SendDialogueLayout(player, client_idx);
             }
+            return 1;
         }
-        return 1;
-    }
 
-    if (Q_stricmp(cmd, "use") == 0) {
-        const char *arg = (s_import.argc() > 1) ? s_import.argv(1) : NULL;
-        const int choice = ParseQuickChoiceFromUseArg(arg);
-        if (choice >= -1) {
+        if (Q_stricmp(cmd, "invnext") == 0 || Q_stricmp(cmd, "weapnext") == 0) {
+            if (dequake_dlg_move_selection(client_idx, 1)) {
+                SendDialogueLayout(player, client_idx);
+            }
+            return 1;
+        }
+
+        if (Q_stricmp(cmd, "invuse") == 0 || Q_stricmp(cmd, "dq_choose") == 0) {
             DequakeDialogueEffects eff;
-            if (dequake_dlg_select_choice(client_idx, choice, &eff)) {
+            if (dequake_dlg_select_choice(client_idx, -1, &eff)) {
                 ApplyDialogueEffects(player, client_idx, speaker_edict, &eff);
             }
             return 1;
         }
+
+        if (Q_stricmp(cmd, "dq_choice") == 0 && s_import.argc() > 1) {
+            const int num = (int)strtol(s_import.argv(1), NULL, 10);
+            if (num >= 1 && num <= 9) {
+                DequakeDialogueEffects eff;
+                if (dequake_dlg_select_choice(client_idx, num - 1, &eff)) {
+                    ApplyDialogueEffects(player, client_idx, speaker_edict, &eff);
+                }
+            }
+            return 1;
+        }
+
+        if (Q_stricmp(cmd, "use") == 0) {
+            const char *arg = (s_import.argc() > 1) ? s_import.argv(1) : NULL;
+            const int choice = ParseQuickChoiceFromUseArg(arg);
+            if (choice >= -1) {
+                DequakeDialogueEffects eff;
+                if (dequake_dlg_select_choice(client_idx, choice, &eff)) {
+                    ApplyDialogueEffects(player, client_idx, speaker_edict, &eff);
+                }
+                return 1;
+            }
+        }
+
+        return 0;
+    }
+
+    /* 2. Обработка команд, когда открыт журнал квестов (F1 / journal) */
+    if (s_client_ui[client_idx].journal_open) {
+        if (Q_stricmp(cmd, "help") == 0 ||
+            Q_stricmp(cmd, "score") == 0 ||
+            Q_stricmp(cmd, "inven") == 0 ||
+            Q_stricmp(cmd, "dq_close") == 0) {
+            ClosePlayerJournal(player, client_idx);
+            return 1;
+        }
+
+        if (Q_stricmp(cmd, "invprev") == 0 || Q_stricmp(cmd, "weapprev") == 0) {
+            int pages = dequake_rpg_journal_page_count();
+            if (pages < 1) pages = 1;
+            DequakeClientUiState *ui = &s_client_ui[client_idx];
+            ui->journal_page = ((ui->journal_page - 1) % pages + pages) % pages;
+            SendJournalLayout(player, client_idx);
+            return 1;
+        }
+
+        if (Q_stricmp(cmd, "invnext") == 0 || Q_stricmp(cmd, "weapnext") == 0 ||
+            Q_stricmp(cmd, "invuse") == 0) {
+            int pages = dequake_rpg_journal_page_count();
+            if (pages < 1) pages = 1;
+            DequakeClientUiState *ui = &s_client_ui[client_idx];
+            ui->journal_page = ((ui->journal_page + 1) % pages + pages) % pages;
+            SendJournalLayout(player, client_idx);
+            return 1;
+        }
+
+        if (Q_stricmp(cmd, "use") == 0) {
+            const char *arg = (s_import.argc() > 1) ? s_import.argv(1) : NULL;
+            const int pick = ParseQuickChoiceFromUseArg(arg);
+            int pages = dequake_rpg_journal_page_count();
+            if (pages < 1) pages = 1;
+            if (pick >= 0 && pick < pages) {
+                s_client_ui[client_idx].journal_page = pick;
+                SendJournalLayout(player, client_idx);
+                return 1;
+            }
+        }
+
+        return 0;
+    }
+
+    /* 3. Перехват F1 (help) для открытия RPG-журнала квестов */
+    if (Q_stricmp(cmd, "help") == 0) {
+        OpenPlayerJournal(player, client_idx, 0);
+        return 1;
     }
 
     return 0;
@@ -692,6 +827,7 @@ static void UpdatePlayerDialogues(void) {
             if (dequake_dlg_is_open(c_idx)) {
                 dequake_dlg_close(c_idx);
             }
+            s_client_ui[c_idx].journal_open = 0;
             continue;
         }
 
@@ -719,7 +855,15 @@ static void UpdatePlayerDialogues(void) {
                     M_ChangeYaw(npc);
                 }
             }
-            /* Поддерживаем активный флаг отображения layout поверх снимка кадра без showscores */
+            player->client->ps.stats[STAT_LAYOUTS] |= 1;
+            continue;
+        }
+
+        if (s_client_ui[c_idx].journal_open) {
+            if (player->deadflag != DEAD_NO || player->health <= 0) {
+                ClosePlayerJournal(player, c_idx);
+                continue;
+            }
             player->client->ps.stats[STAT_LAYOUTS] |= 1;
             continue;
         }
@@ -1358,6 +1502,7 @@ static void HandleRpgCommand(int arg_offset) {
         char buf[160];
         snprintf(buf, sizeof(buf), "[Dequake RPG] flag '%s' = %d\n", name, val ? 1 : 0);
         DequakePrint(buf);
+        RefreshOpenJournals();
         return;
     }
 
@@ -1373,6 +1518,7 @@ static void HandleRpgCommand(int arg_offset) {
         char buf[160];
         snprintf(buf, sizeof(buf), "[Dequake RPG] var '%s' = %d\n", name, (int)result);
         DequakePrint(buf);
+        RefreshOpenJournals();
         return;
     }
 
@@ -1383,6 +1529,7 @@ static void HandleRpgCommand(int arg_offset) {
         char buf[160];
         snprintf(buf, sizeof(buf), "[Dequake RPG] item '%s' count = %d\n", item, (int)count);
         DequakePrint(buf);
+        RefreshOpenJournals();
         return;
     }
 
@@ -1397,10 +1544,12 @@ static void HandleRpgCommand(int arg_offset) {
             else if (Q_stricmp(st, "inactive") == 0) status = DEQUAKE_QUEST_INACTIVE;
         }
         const char *title = (argc > arg_offset + 4) ? s_import.argv(arg_offset + 4) : "";
-        dequake_rpg_set_quest(qid, stage, status, title, "");
+        const char *summary = (argc > arg_offset + 5) ? s_import.argv(arg_offset + 5) : "";
+        dequake_rpg_set_quest(qid, stage, status, title, summary);
         char buf[192];
         snprintf(buf, sizeof(buf), "[Dequake RPG] quest '%s' stage=%d status=%d\n", qid, (int)stage, status);
         DequakePrint(buf);
+        RefreshOpenJournals();
         return;
     }
 
@@ -1431,10 +1580,11 @@ static void HandleRpgCommand(int arg_offset) {
     if (Q_stricmp(sub, "reset") == 0) {
         dequake_rpg_reset_campaign();
         DequakePrint("[Dequake RPG] Campaign state reset\n");
+        RefreshOpenJournals();
         return;
     }
 
-    DequakePrint("Usage: dq_rpg <status | setflag <k> [0|1] | setvar <k> <n> | addvar <k> <n> | give <item> [n] | quest <id> <stage> [active|completed|failed] [title] | eval <expr> | reset>\n");
+    DequakePrint("Usage: dq_rpg <status | setflag <k> [0|1] | setvar <k> <n> | addvar <k> <n> | give <item> [n] | quest <id> <stage> [active|completed|failed] [title] [summary] | eval <expr> | reset>\n");
 }
 
 static void Dequake_Init(void) {
@@ -1527,6 +1677,7 @@ static void Dequake_ReadLevel(const char *filename) {
         RestoreLevelSnapshots();
     } else {
         memset(s_npc_slots, 0, sizeof(s_npc_slots));
+        memset(s_client_ui, 0, sizeof(s_client_ui));
         dequake_dlg_reset_all();
         s_has_active_npcs = 0;
     }
@@ -1637,6 +1788,6 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
         ge->RunFrame = &Dequake_RunFrame;
     }
 
-    DequakePrint("[Dequake] Classic gamex86_64.dll hook initialized (RPG + Dialogues + cvar: " DEQ_CVAR_OVERRIDES ")\n");
+    DequakePrint("[Dequake] Classic gamex86_64.dll hook initialized (RPG + Dialogues + Journal F1 + cvar: " DEQ_CVAR_OVERRIDES ")\n");
     return ge;
 }

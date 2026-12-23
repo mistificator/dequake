@@ -244,21 +244,27 @@ void EntityInspectorDock::BuildUi() {
     rpg_npc_id_edit_->setToolTip("Global persistent NPC ID (dequake_npc_id): remembers death, disposition, skin & dialogue node");
     rpg_grid->addWidget(rpg_npc_id_edit_, 0, 1);
     rpg_npc_id_apply_btn_ = new QPushButton("Set", rpg_widget_);
-    rpg_npc_id_apply_btn_->setFixedWidth(44);
-    rpg_grid->addWidget(rpg_npc_id_apply_btn_, 0, 2);
+    rpg_npc_id_apply_btn_->setFixedWidth(84);
+    rpg_grid->addWidget(rpg_npc_id_apply_btn_, 0, 2, 1, 2);
 
     rpg_grid->addWidget(new QLabel("Dialogue:", rpg_widget_), 1, 0);
     rpg_dialogue_combo_ = new QComboBox(rpg_widget_);
     rpg_dialogue_combo_->setEditable(true);
     rpg_dialogue_combo_->setInsertPolicy(QComboBox::NoInsert);
     rpg_dialogue_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    rpg_dialogue_combo_->setMinimumContentsLength(12);
+    rpg_dialogue_combo_->setMinimumContentsLength(10);
     rpg_dialogue_combo_->setToolTip("Dialogue file ID from dialogues/<id>.dlg.json (dequake_dialogue)");
     rpg_grid->addWidget(rpg_dialogue_combo_, 1, 1);
-    rpg_dialogue_new_btn_ = new QPushButton("+ New", rpg_widget_);
-    rpg_dialogue_new_btn_->setFixedWidth(44);
-    rpg_dialogue_new_btn_->setToolTip("Create starter dialogues/<id>.dlg.json in workspace and assign it to this NPC");
-    rpg_grid->addWidget(rpg_dialogue_new_btn_, 1, 2);
+
+    rpg_dialogue_edit_btn_ = new QPushButton("Edit", rpg_widget_);
+    rpg_dialogue_edit_btn_->setFixedWidth(38);
+    rpg_dialogue_edit_btn_->setToolTip("Open this dialogue in the Dialogue Editor tab (Ctrl+3)");
+    rpg_grid->addWidget(rpg_dialogue_edit_btn_, 1, 2);
+
+    rpg_dialogue_new_btn_ = new QPushButton("+New", rpg_widget_);
+    rpg_dialogue_new_btn_->setFixedWidth(42);
+    rpg_dialogue_new_btn_->setToolTip("Create starter dialogues/<id>.dlg.json, assign it to this NPC and open in Dialogue Editor");
+    rpg_grid->addWidget(rpg_dialogue_new_btn_, 1, 3);
 
     rpg_grid->addWidget(new QLabel("Spawn If:", rpg_widget_), 2, 0);
     rpg_spawn_if_edit_ = new QLineEdit(rpg_widget_);
@@ -269,8 +275,8 @@ void EntityInspectorDock::BuildUi() {
         "Prefixes: flag:x, var:x, item:x, quest:id, quest_status:id, npc_dead:id, npc_disp:id");
     rpg_grid->addWidget(rpg_spawn_if_edit_, 2, 1);
     rpg_spawn_if_apply_btn_ = new QPushButton("Set", rpg_widget_);
-    rpg_spawn_if_apply_btn_->setFixedWidth(44);
-    rpg_grid->addWidget(rpg_spawn_if_apply_btn_, 2, 2);
+    rpg_spawn_if_apply_btn_->setFixedWidth(84);
+    rpg_grid->addWidget(rpg_spawn_if_apply_btn_, 2, 2, 1, 2);
 
     rpg_grid->setColumnStretch(1, 1);
     rpg_widget_->setVisible(false);
@@ -533,6 +539,10 @@ void EntityInspectorDock::BuildUi() {
                                 : rpg_dialogue_combo_->currentText();
         ApplyRpgTextField(DEQ_KEY_DIALOGUE, val);
     });
+    connect(rpg_dialogue_combo_, &QComboBox::currentTextChanged, this, [this](const QString& txt) {
+        const QString t = txt.trimmed();
+        rpg_dialogue_edit_btn_->setEnabled(selected_entity_index_ > 0 && !t.isEmpty() && t != "<none>");
+    });
     if (QLineEdit* dle = rpg_dialogue_combo_->lineEdit()) {
         connect(dle, &QLineEdit::returnPressed, this, [this]() {
             const QString txt = rpg_dialogue_combo_->currentText().trimmed();
@@ -543,6 +553,13 @@ void EntityInspectorDock::BuildUi() {
             }
         });
     }
+
+    connect(rpg_dialogue_edit_btn_, &QPushButton::clicked, this, [this]() {
+        const QString dlg = rpg_dialogue_combo_->currentText().trimmed();
+        if (!dlg.isEmpty() && dlg != "<none>") {
+            emit editDialogueRequested(dlg);
+        }
+    });
 
     connect(rpg_dialogue_new_btn_, &QPushButton::clicked, this, [this]() {
         if (read_only_ || selected_entity_index_ <= 0) return;
@@ -1030,7 +1047,6 @@ void EntityInspectorDock::PopulateActorAppearanceControls(const bsp::Entity* ent
         return;
     }
 
-    // 1. Проверяем мультискины запечённого актёра (из actor.dqmodel.json)
     const std::vector<std::string>* baked_skins = nullptr;
     const std::string lower_cls = util::ToLowerAscii(entity->classname);
     if (const auto it = baked_actor_skins_.find(lower_cls); it != baked_actor_skins_.end()) {
@@ -1060,7 +1076,6 @@ void EntityInspectorDock::PopulateActorAppearanceControls(const bsp::Entity* ent
         return;
     }
 
-    // 2. Стандартные модели игроков players/* (CS_PLAYERSKINS + VWeap)
     if (!IsActorClassname(entity->classname)) {
         return;
     }
@@ -1395,6 +1410,9 @@ void EntityInspectorDock::UpdateEditButtonsState(const bsp::Entity* entity) {
     rpg_npc_id_edit_->setEnabled(is_non_world);
     rpg_npc_id_apply_btn_->setEnabled(is_non_world);
     rpg_dialogue_combo_->setEnabled(is_non_world);
+    const QString cur_dlg = rpg_dialogue_combo_->currentText().trimmed();
+    rpg_dialogue_edit_btn_->setEnabled(
+        has_ent && entity->index > 0 && !cur_dlg.isEmpty() && cur_dlg != "<none>");
     rpg_dialogue_new_btn_->setEnabled(is_non_world);
     rpg_spawn_if_edit_->setEnabled(is_non_world);
     rpg_spawn_if_apply_btn_->setEnabled(is_non_world);

@@ -29,14 +29,31 @@ class DialogueEngine {
 public:
     static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
 
+    static std::string_view ActionTypeName(DialogueActionType type) noexcept;
+
     // Ищет dialogues/<id>.dlg.json (или .json) по каталогам search_dirs
     static std::filesystem::path FindDialogueFile(
         std::string_view dialogue_id,
         const std::vector<std::filesystem::path>& search_dirs);
 
+    static std::optional<DialogueAsset> ParseFromJsonText(
+        std::string_view json_text,
+        std::string_view fallback_id = {});
+
     static std::optional<DialogueAsset> LoadFromFile(
         const std::filesystem::path& file_path,
         std::string_view fallback_id = {});
+
+    static std::string SerializeToJson(
+        const DialogueAsset& asset,
+        int indent = 2);
+
+    static bool SaveToFile(
+        const std::filesystem::path& file_path,
+        const DialogueAsset& asset);
+
+    // Проверяет граф диалога (наличие start_node, битые ссылки next, недостижимые узлы)
+    static std::vector<std::string> ValidateAsset(const DialogueAsset& asset);
 
     // Открывает диалог в сессии, выбирает стартовый узел и выполняет его on_enter действия
     static bool OpenSession(
@@ -55,8 +72,7 @@ public:
         int delta,
         const RpgStateStore& store);
 
-    // Выбирает вариант ответа (visible_choice_idx < 0 -> текущий выделенный),
-    // выполняет actions и переходит к следующему узлу (или закрывает диалог)
+    // Выбирает вариант ответа (visible_choice_idx < 0 -> текущий выделенный)
     static bool Choose(
         DialogueSession& session,
         int visible_choice_idx,
@@ -69,6 +85,11 @@ public:
     static std::string BuildQuake2Layout(
         const DialogueSession& session,
         const RpgStateStore& store);
+
+    // Утилита переноса текста по правилам окна Quake II (используется и для превью в Студии)
+    static std::vector<std::string> WrapTextForQuake2(
+        std::string_view text,
+        bool has_portrait);
 
 private:
     static void ExecuteActions(

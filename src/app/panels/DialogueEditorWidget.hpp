@@ -1,0 +1,140 @@
+#pragma once
+
+#include "rpg/DialogueTypes.hpp"
+#include "vfs/VirtualFileSystem.hpp"
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QWidget>
+
+namespace dequake::app {
+
+class DialogueEditorWidget final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit DialogueEditorWidget(QWidget* parent = nullptr);
+
+    void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
+    void RefreshCatalog();
+    bool OpenDialogueById(const std::string& dialogue_id);
+    bool SaveCurrentDialogue();
+    bool MaybeSaveDirty();
+    bool IsDirty() const noexcept { return dirty_; }
+
+signals:
+    void dialogueSaved(const QString& dialogue_id, const QString& saved_path);
+    void statusMessageRequested(const QString& message, int timeout_ms = 4000);
+    void editorStatusUpdated(const QString& text);
+
+private:
+    struct DialogueEntry {
+        std::string id;
+        std::filesystem::path disk_path;
+        std::string vfs_path;
+    };
+
+    void BuildUi();
+    void ScanDialoguesAndPortraits();
+    void PopulateDialogueList();
+    void PopulatePortraitCombos();
+    void PopulateNodeList(const std::string& select_node_id = {});
+    void PopulateNodeEditor();
+    void PopulateChoicesTable(int select_row = -1);
+    void PopulateSelectedChoiceEditor();
+    void RefreshValidationAndPreview();
+    void UpdatePortraitPreview(const std::string& portrait_id);
+    void UpdateDirtyUi();
+
+    void OnNewDialogue();
+    void OnReloadDialogue();
+    void OnOpenExternalJson();
+    void OnAddNode();
+    void OnRenameNode();
+    void OnDeleteNode();
+    void OnEditNodeOnEnterActions();
+
+    void OnAddChoice();
+    void OnRemoveChoice();
+    void OnMoveChoice(int delta);
+    void OnEditSelectedChoiceActions();
+    void OnJumpToChoiceTarget();
+
+    void ApplyMetaFromUi();
+    void ApplyNodeFieldsFromUi();
+    void ApplySelectedChoiceFromUi();
+
+    rpg::DialogueNode* CurrentNode() noexcept;
+    const rpg::DialogueNode* CurrentNode() const noexcept;
+    rpg::DialogueChoice* CurrentChoice() noexcept;
+
+    std::filesystem::path WorkspaceDialoguePath(std::string_view id) const;
+    QPixmap LoadPortraitPixmap(std::string_view portrait_id, int size_px) const;
+
+    const vfs::VirtualFileSystem* vfs_ = nullptr;
+    std::filesystem::path workspace_output_dir_;
+    std::vector<DialogueEntry> entries_;
+    std::vector<std::string> available_portraits_;
+
+    std::optional<rpg::DialogueAsset> current_asset_;
+    std::filesystem::path current_save_path_;
+    std::string current_node_id_;
+    int selected_choice_row_ = -1;
+    bool dirty_ = false;
+    bool updating_ui_ = false;
+
+    // Левая колонка: список диалогов
+    QLineEdit* dlg_filter_edit_ = nullptr;
+    QListWidget* dlg_list_ = nullptr;
+    QPushButton* new_dlg_btn_ = nullptr;
+    QPushButton* save_dlg_btn_ = nullptr;
+    QPushButton* reload_dlg_btn_ = nullptr;
+    QPushButton* open_json_btn_ = nullptr;
+
+    // Средняя колонка: метаданные + список узлов + валидация
+    QLabel* active_file_label_ = nullptr;
+    QLineEdit* default_speaker_edit_ = nullptr;
+    QComboBox* default_portrait_combo_ = nullptr;
+    QComboBox* start_node_combo_ = nullptr;
+    QLabel* portrait_preview_label_ = nullptr;
+
+    QListWidget* node_list_ = nullptr;
+    QPushButton* add_node_btn_ = nullptr;
+    QPushButton* rename_node_btn_ = nullptr;
+    QPushButton* delete_node_btn_ = nullptr;
+    QListWidget* validation_list_ = nullptr;
+
+    // Правая колонка: редактор выбранного узла + ответы + Q2-превью
+    QLineEdit* node_speaker_edit_ = nullptr;
+    QComboBox* node_portrait_combo_ = nullptr;
+    QLineEdit* node_sound_edit_ = nullptr;
+    QPushButton* node_on_enter_btn_ = nullptr;
+    QPlainTextEdit* node_text_edit_ = nullptr;
+
+    QTableWidget* choices_table_ = nullptr;
+    QPushButton* add_choice_btn_ = nullptr;
+    QPushButton* del_choice_btn_ = nullptr;
+    QPushButton* move_choice_up_btn_ = nullptr;
+    QPushButton* move_choice_down_btn_ = nullptr;
+
+    QLineEdit* choice_text_edit_ = nullptr;
+    QLineEdit* choice_cond_edit_ = nullptr;
+    QComboBox* choice_next_combo_ = nullptr;
+    QPushButton* choice_jump_btn_ = nullptr;
+    QPushButton* choice_actions_btn_ = nullptr;
+
+    QLabel* q2_preview_label_ = nullptr;
+    QLabel* q2_budget_label_ = nullptr;
+};
+
+} // namespace dequake::app

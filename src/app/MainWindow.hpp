@@ -4,6 +4,7 @@
 #include "bsp/BspTypes.hpp"
 #include "config/EntityDefRegistry.hpp"
 #include "models/PlayerModelCatalog.hpp"
+#include "panels/DialogueEditorWidget.hpp"
 #include "panels/EntityInspectorDock.hpp"
 #include "panels/ModelStudioWidget.hpp"
 #include "patches/GlobalRemapRules.hpp"
@@ -45,7 +46,8 @@ protected:
 private:
     enum WorkspaceTab : int {
         TabMapViewer = 0,
-        TabModelStudio = 1
+        TabModelStudio = 1,
+        TabDialogueEditor = 2
     };
 
     enum LogicLinkUiMode : int {
@@ -66,6 +68,8 @@ private:
     void OnActorBaked(const QString& output_root_dir,
                       const QString& actor_id,
                       const QString& baked_model_vpath);
+    void OnEditDialogueRequested(const QString& dialogue_id);
+    void OnDialogueSaved(const QString& dialogue_id, const QString& saved_path);
     void LoadConfig(const std::filesystem::path& config_path);
     void PopulateMapList(const QString& filter = {});
     void OpenMap(const std::string& virtual_path);
@@ -152,11 +156,13 @@ private:
     QString last_map_stats_text_;
     QString last_map_camera_text_;
     QString last_studio_status_text_;
+    QString last_dialogue_status_text_;
 
     QTabWidget* workspace_tabs_ = nullptr;
     QMainWindow* map_workspace_ = nullptr;
     ViewportWidget* viewport_ = nullptr;
     ModelStudioWidget* model_studio_ = nullptr;
+    DialogueEditorWidget* dialogue_editor_ = nullptr;
 
     QToolBar* viewport_toolbar_ = nullptr;
     QDockWidget* maps_dock_ = nullptr;

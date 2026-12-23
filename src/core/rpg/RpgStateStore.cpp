@@ -7,6 +7,8 @@
 #include <charconv>
 #include <fstream>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -20,11 +22,31 @@ std::string NormalizeKey(std::string_view raw) {
 
 const char* QuestStatusName(RpgQuestStatus st) noexcept {
     switch (st) {
-        case RpgQuestStatus::Active:    return "active";
-        case RpgQuestStatus::Completed: return "completed";
-        case RpgQuestStatus::Failed:    return "failed";
-        case RpgQuestStatus::Inactive:
-        default:                        return "inactive";
+    case RpgQuestStatus::Active:    return "active";
+    case RpgQuestStatus::Completed: return "completed";
+    case RpgQuestStatus::Failed:    return "failed";
+    case RpgQuestStatus::Inactive:
+    default:                        return "inactive";
+    }
+}
+
+const char* QuestStatusTag(RpgQuestStatus st) noexcept {
+    switch (st) {
+    case RpgQuestStatus::Active:    return "[ACT]";
+    case RpgQuestStatus::Completed: return "[OK]";
+    case RpgQuestStatus::Failed:    return "[FAIL]";
+    case RpgQuestStatus::Inactive:
+    default:                        return "[--]";
+    }
+}
+
+int QuestStatusSortOrder(RpgQuestStatus st) noexcept {
+    switch (st) {
+    case RpgQuestStatus::Active:    return 0;
+    case RpgQuestStatus::Completed: return 1;
+    case RpgQuestStatus::Failed:    return 2;
+    case RpgQuestStatus::Inactive:
+    default:                        return 3;
     }
 }
 
@@ -34,6 +56,24 @@ RpgQuestStatus ParseQuestStatus(std::string_view raw) noexcept {
     if (lower == "completed" || lower == "2") return RpgQuestStatus::Completed;
     if (lower == "failed" || lower == "3")    return RpgQuestStatus::Failed;
     return RpgQuestStatus::Inactive;
+}
+
+std::string SanitizeLayoutText(std::string_view raw, std::size_t max_chars) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_chars));
+    for (unsigned char c : raw) {
+        if (out.size() >= max_chars) {
+            break;
+        }
+        if (c == '"') {
+            out.push_back('\'');
+        } else if (c == '\r' || c == '\n' || c == '\t') {
+            out.push_back(' ');
+        } else if (c >= 32) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 nlohmann::json RangeToJson(const DequakeAnimRange& r) {
@@ -113,7 +153,6 @@ std::filesystem::path BuildSidecarPath(const std::filesystem::path& base_save_pa
     return out;
 }
 
-// Рекурсивный парсер булевых выражений для dequake_spawn_if и условий диалогов
 class ConditionEvaluator {
 public:
     ConditionEvaluator(std::string_view src, const RpgStateStore& store)
@@ -164,7 +203,6 @@ private:
     bool ParseUnary() {
         SkipWs();
         if (pos_ < src_.size() && src_[pos_] == '!') {
-            // Отличаем '!' от '!=' (в унарной позиции всегда отрицание)
             ++pos_;
             return !ParseUnary();
         }
@@ -244,7 +282,6 @@ private:
             return (n && n->has_disposition) ? static_cast<std::int32_t>(n->disposition) : DEQUAKE_DISP_DEFAULT;
         }
 
-        // Голый идентификатор: проверяем vars -> flags -> inventory -> quest stage -> символические константы
         if (const auto it = store_.Vars().find(lower); it != store_.Vars().end()) {
             return it->second;
         }
@@ -258,7 +295,6 @@ private:
             return q->stage;
         }
 
-        // Символические имена для читаемых сравнений (npc_disp:doc == friendly, quest_status:q1 == completed)
         if (lower == "default" || lower == "inactive") return 0;
         if (lower == "hostile" || lower == "active")   return 1;
         if (lower == "passive" || lower == "completed") return 2;
@@ -724,6 +760,126 @@ bool RpgStateStore::LoadSidecarFile(
     ss << in.rdbuf();
     out_payload_json = ss.str();
     return !out_payload_json.empty();
+}
+
+std::string RpgStateStore::BuildQuake2JournalLayout(int page) const {
+    const int p = ((page % kJournalPageCount) + kJournalPageCount) % kJournalPageCount;
+
+    std::string layout;
+    layout.reserve(768U);
+
+    auto append_checked = [&](const std::string& chunk) {
+        if (layout.size() + chunk.size() < kMaxSafeLayoutBytes) {
+            layout += chunk;
+        }
+    };
+
+    // Стандартная панель Quake II 256x192 (внутреннее поле: x 44..276, y 24..170)
+    append_checked("xv 32 yv 8 picn inventory ");
+
+    if (p == 0) {
+        // --- Страница 1/2: Журнал квестов ---
+        std::string hdr = "QUEST LOG (1/2)";
+        if (!current_map_.empty()) {
+            hdr += " [" + SanitizeLayoutText(current_map_, 10U) + "]";
+        }
+        append_checked("xv 44 yv 24 string2 \"" + SanitizeLayoutText(hdr, 28U) + "\" ");
+
+        std::vector<const RpgQuestEntry*> sorted_quests;
+        sorted_quests.reserve(quests_.size());
+        for (const auto& [_, q] : quests_) {
+            if (q.status != RpgQuestStatus::Inactive) {
+                sorted_quests.push_back(&q);
+            }
+        }
+        std::sort(sorted_quests.begin(), sorted_quests.end(), [](const RpgQuestEntry* a, const RpgQuestEntry* b) {
+            const int oa = QuestStatusSortOrder(a->status);
+            const int ob = QuestStatusSortOrder(b->status);
+            if (oa != ob) return oa < ob;
+            return a->id < b->id;
+        });
+
+        int y = 40;
+        if (sorted_quests.empty()) {
+            append_checked("xv 44 yv 48 string \"No active quests yet.\" ");
+            append_checked("xv 44 yv 62 string \"Talk to NPCs on the map.\" ");
+        } else {
+            for (const RpgQuestEntry* q : sorted_quests) {
+                if (y > 152) {
+                    break;
+                }
+                const char* cmd = (q->status == RpgQuestStatus::Active) ? "string2" : "string";
+                const std::string line =
+                    std::string(QuestStatusTag(q->status)) + " " +
+                    SanitizeLayoutText(q->title.empty() ? q->id : q->title, 22U);
+                append_checked("xv 44 yv " + std::to_string(y) + " " + cmd + " \"" + line + "\" ");
+                y += 10;
+
+                if (!q->summary.empty() && y <= 156) {
+                    const std::string sub = "  " + SanitizeLayoutText(q->summary, 26U);
+                    append_checked("xv 44 yv " + std::to_string(y) + " string \"" + sub + "\" ");
+                    y += 10;
+                }
+                y += 3;
+            }
+        }
+    } else {
+        // --- Страница 2/2: RPG-инвентарь и переменные ---
+        append_checked("xv 44 yv 24 string2 \"RPG INVENTORY & STATS (2/2)\" ");
+
+        std::vector<std::pair<std::string, std::int32_t>> items(inventory_.begin(), inventory_.end());
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+
+        int y = 40;
+        append_checked("xv 44 yv " + std::to_string(y) + " string2 \"Items:\" ");
+        y += 11;
+
+        if (items.empty()) {
+            append_checked("xv 44 yv " + std::to_string(y) + " string \"  (none)\" ");
+            y += 12;
+        } else {
+            int shown = 0;
+            for (const auto& [item_id, cnt] : items) {
+                if (y > 106 || shown >= 5) {
+                    break;
+                }
+                const std::string line =
+                    "  " + SanitizeLayoutText(item_id, 20U) + " x" + std::to_string(cnt);
+                append_checked("xv 44 yv " + std::to_string(y) + " string \"" + line + "\" ");
+                y += 10;
+                ++shown;
+            }
+            y += 4;
+        }
+
+        std::vector<std::pair<std::string, std::int32_t>> sorted_vars(vars_.begin(), vars_.end());
+        std::sort(sorted_vars.begin(), sorted_vars.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+
+        if (y <= 146) {
+            append_checked("xv 44 yv " + std::to_string(y) + " string2 \"Stats / Rep:\" ");
+            y += 11;
+            if (sorted_vars.empty()) {
+                append_checked("xv 44 yv " + std::to_string(y) + " string \"  (none)\" ");
+            } else {
+                for (const auto& [k, v] : sorted_vars) {
+                    if (y > 156) {
+                        break;
+                    }
+                    const std::string line =
+                        "  " + SanitizeLayoutText(k, 18U) + ": " + std::to_string(v);
+                    append_checked("xv 44 yv " + std::to_string(y) + " string \"" + line + "\" ");
+                    y += 10;
+                }
+            }
+        }
+    }
+
+    append_checked("xv 44 yv 170 string \"Wheel: Page | F1/Tab: Close\" ");
+    return layout;
 }
 
 std::string RpgStateStore::FormatStatusReport() const {

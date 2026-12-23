@@ -16,9 +16,9 @@
 #include <locale>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
 #include <QActionGroup>
-#include <QDesktopServices>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QKeySequence>
@@ -27,7 +27,6 @@
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolButton>
-#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -237,10 +236,17 @@ MainWindow::~MainWindow() {
     if (model_studio_) {
         model_studio_->SetVfs(nullptr);
     }
+    if (dialogue_editor_) {
+        dialogue_editor_->SetVfs(nullptr);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (!MaybeSaveDirtyPatch()) {
+        event->ignore();
+        return;
+    }
+    if (dialogue_editor_ && !dialogue_editor_->MaybeSaveDirty()) {
         event->ignore();
         return;
     }
@@ -260,9 +266,11 @@ void MainWindow::BuildUi() {
     map_workspace_->setCentralWidget(viewport_);
 
     model_studio_ = new ModelStudioWidget(workspace_tabs_);
+    dialogue_editor_ = new DialogueEditorWidget(workspace_tabs_);
 
     workspace_tabs_->addTab(map_workspace_, "Map Viewer");
     workspace_tabs_->addTab(model_studio_, "Model Studio");
+    workspace_tabs_->addTab(dialogue_editor_, "Dialogue Editor");
     setCentralWidget(workspace_tabs_);
 
     connect(viewport_, &ViewportWidget::renderError, this, [this](const QString& msg) {
@@ -276,6 +284,13 @@ void MainWindow::BuildUi() {
                 statusBar()->showMessage(msg, timeout_ms);
             });
     connect(model_studio_, &ModelStudioWidget::actorBaked, this, &MainWindow::OnActorBaked);
+
+    connect(dialogue_editor_, &DialogueEditorWidget::statusMessageRequested, this,
+            [this](const QString& msg, int timeout_ms) {
+                statusBar()->showMessage(msg, timeout_ms);
+            });
+    connect(dialogue_editor_, &DialogueEditorWidget::dialogueSaved,
+            this, &MainWindow::OnDialogueSaved);
 
     // --- Левый док: список карт VFS ---
     maps_dock_ = new QDockWidget("VFS Maps (.bsp)", map_workspace_);
@@ -328,6 +343,8 @@ void MainWindow::BuildUi() {
             this, &MainWindow::OnNpcDispositionChanged);
     connect(entity_inspector_dock_, &EntityInspectorDock::npcImmortalChanged,
             this, &MainWindow::OnNpcImmortalChanged);
+    connect(entity_inspector_dock_, &EntityInspectorDock::editDialogueRequested,
+            this, &MainWindow::OnEditDialogueRequested);
     connect(entity_inspector_dock_, &EntityInspectorDock::createDialogueTemplateRequested,
             this, &MainWindow::OnCreateDialogueTemplateRequested);
     connect(entity_inspector_dock_, &EntityInspectorDock::moveToCameraRequested,
@@ -561,6 +578,12 @@ void MainWindow::BuildUi() {
         workspace_tabs_->setCurrentIndex(TabModelStudio);
     });
 
+    auto* tab_dlg_act = view_menu->addAction("Switch to &Dialogue Editor");
+    tab_dlg_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_3));
+    connect(tab_dlg_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(TabDialogueEditor);
+    });
+
     view_menu->addSeparator();
 
     QAction* toggle_maps_act = maps_dock_->toggleViewAction();
@@ -691,6 +714,7 @@ void MainWindow::BuildUi() {
     // --- Статус-бар ---
     last_map_stats_text_ = "No map loaded | LMB: pick entity | RMB+WASD/QE(C): fly | F: focus";
     last_studio_status_text_ = "Model Studio | Select any model on the left (Auto-Assemble is ON)";
+    last_dialogue_status_text_ = "Dialogue Editor | Double-click a dialogue on the left or click + New";
 
     map_stats_label_ = new QLabel(last_map_stats_text_, this);
     camera_status_label_ = new QLabel("", this);
@@ -716,6 +740,14 @@ void MainWindow::BuildUi() {
                 last_studio_status_text_ = text;
                 if (workspace_tabs_->currentIndex() == TabModelStudio) {
                     camera_status_label_->setText(last_studio_status_text_);
+                }
+            });
+
+    connect(dialogue_editor_, &DialogueEditorWidget::editorStatusUpdated, this,
+            [this](const QString& text) {
+                last_dialogue_status_text_ = text;
+                if (workspace_tabs_->currentIndex() == TabDialogueEditor) {
+                    camera_status_label_->setText(last_dialogue_status_text_);
                 }
             });
 
@@ -825,12 +857,18 @@ void MainWindow::OnWorkspaceTabChanged(int new_index) {
     entities_menu_->setEnabled(in_map_mode);
     patch_menu_->setEnabled(in_map_mode);
 
-    if (in_map_mode) {
+    if (new_index == TabMapViewer) {
         map_stats_label_->setText(last_map_stats_text_);
         camera_status_label_->setText(last_map_camera_text_);
-    } else {
+    } else if (new_index == TabModelStudio) {
         map_stats_label_->setText("Model Studio | Double-click model to open | Space: Play/Pause | Left/Right: Step");
         camera_status_label_->setText(last_studio_status_text_);
+    } else {
+        if (dialogue_editor_) {
+            dialogue_editor_->RefreshCatalog();
+        }
+        map_stats_label_->setText("Dialogue Editor | Visual node & action editor | Ctrl+S: Save dialogue");
+        camera_status_label_->setText(last_dialogue_status_text_);
     }
 
     last_tab_index_ = new_index;
@@ -877,6 +915,9 @@ void MainWindow::OnActorBaked(
 
     RefreshVfsCatalogs();
     model_studio_->RefreshModelList();
+    if (dialogue_editor_) {
+        dialogue_editor_->SetVfs(&vfs_, workspace_output_dir_);
+    }
 
     if (current_map_) {
         RebuildActiveEntities(true);
@@ -886,6 +927,25 @@ void MainWindow::OnActorBaked(
         QString("Mounted baked actor 'misc_actor_%1' in VFS (ready in Model Studio & Map Viewer)")
             .arg(actor_id),
         6000);
+}
+
+void MainWindow::OnEditDialogueRequested(const QString& dialogue_id) {
+    if (!dialogue_editor_ || dialogue_id.trimmed().isEmpty()) {
+        return;
+    }
+    workspace_tabs_->setCurrentIndex(TabDialogueEditor);
+    dialogue_editor_->OpenDialogueById(dialogue_id.trimmed().toStdString());
+}
+
+void MainWindow::OnDialogueSaved(const QString& dialogue_id, const QString& /*saved_path*/) {
+    const std::filesystem::path out_root = workspace_output_dir_.empty()
+    ? (std::filesystem::current_path() / "overrides")
+    : workspace_output_dir_;
+    vfs_.MountOrRefreshDirectory("workspace", out_root, "");
+    RefreshVfsCatalogs();
+    statusBar()->showMessage(
+        QString("Dialogue '%1' saved and indexed in VFS (ready for hot-reload in game)").arg(dialogue_id),
+        5000);
 }
 
 std::filesystem::path MainWindow::DefaultRemapRulesPath() const {
@@ -978,6 +1038,9 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
     if (!MaybeSaveDirtyPatch()) {
         return;
     }
+    if (dialogue_editor_ && !dialogue_editor_->MaybeSaveDirty()) {
+        return;
+    }
 
     try {
         auto cfg = config::ResourceConfig::LoadFromFile(config_path);
@@ -999,9 +1062,11 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         UpdatePatchActionsState();
 
         model_studio_->SetVfs(nullptr);
+        dialogue_editor_->SetVfs(nullptr);
         vfs_ = std::move(new_vfs);
         const std::size_t discovered = RefreshVfsCatalogs();
         model_studio_->SetVfs(&vfs_, workspace_output_dir_);
+        dialogue_editor_->SetVfs(&vfs_, workspace_output_dir_);
 
         bsp_entries_ = vfs_.FindByExtension(".bsp");
         PopulateMapList(map_filter_edit_->text());
@@ -1589,9 +1654,15 @@ void MainWindow::OnCreateDialogueTemplateRequested(int entity_index, const QStri
     patch_dirty_ = true;
     RebuildActiveEntities(true, entity_index);
 
-    QDesktopServices::openUrl(QUrl::fromLocalFile(PathToQString(dlg_path)));
+    if (dialogue_editor_) {
+        workspace_tabs_->setCurrentIndex(TabDialogueEditor);
+        dialogue_editor_->RefreshCatalog();
+        dialogue_editor_->OpenDialogueById(dlg_id);
+    }
+
     statusBar()->showMessage(
-        QString(created_new ? "Created & assigned dialogue: %1" : "Assigned & opened dialogue: %1")
+        QString(created_new ? "Created & opened dialogue in Dialogue Editor: %1"
+                            : "Assigned & opened dialogue in Dialogue Editor: %1")
             .arg(PathToQString(dlg_path)),
         6000);
 }

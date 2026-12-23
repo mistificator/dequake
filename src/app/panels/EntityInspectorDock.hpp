@@ -54,6 +54,7 @@ signals:
     void propertyRemoveRequested(int entity_index, const QString& key);
     void npcDispositionChanged(int entity_index, const QString& disposition);
     void npcImmortalChanged(int entity_index, bool immortal);
+    void editDialogueRequested(const QString& dialogue_id);
     void createDialogueTemplateRequested(int entity_index, const QString& suggested_id);
     void moveToCameraRequested(int entity_index);
     void snapToFloorRequested(int entity_index);
@@ -131,6 +132,7 @@ private:
     QLineEdit* rpg_npc_id_edit_ = nullptr;
     QPushButton* rpg_npc_id_apply_btn_ = nullptr;
     QComboBox* rpg_dialogue_combo_ = nullptr;
+    QPushButton* rpg_dialogue_edit_btn_ = nullptr;
     QPushButton* rpg_dialogue_new_btn_ = nullptr;
     QLineEdit* rpg_spawn_if_edit_ = nullptr;
     QPushButton* rpg_spawn_if_apply_btn_ = nullptr;

@@ -357,7 +357,7 @@ int dequake_rpg_save_campaign_file(const char* base_save_filename) {
     try {
         const std::string payload = dequake::rpg::RpgStateStore::Global().SerializeCampaignJson();
         return dequake::rpg::RpgStateStore::SaveSidecarFile(
-            std::filesystem::u8path(base_save_filename), payload) ? 1 : 0;
+                   std::filesystem::u8path(base_save_filename), payload) ? 1 : 0;
     } catch (...) {
         return 0;
     }
@@ -389,7 +389,7 @@ int dequake_rpg_save_level_file(const char* base_save_filename) {
     try {
         const std::string payload = dequake::rpg::RpgStateStore::Global().SerializeLevelJson();
         return dequake::rpg::RpgStateStore::SaveSidecarFile(
-            std::filesystem::u8path(base_save_filename), payload) ? 1 : 0;
+                   std::filesystem::u8path(base_save_filename), payload) ? 1 : 0;
     } catch (...) {
         return 0;
     }
@@ -409,6 +409,30 @@ int dequake_rpg_load_level_file(const char* base_save_filename) {
             return 0;
         }
         return store.DeserializeLevelJson(payload) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int dequake_rpg_journal_page_count(void) {
+    return dequake::rpg::RpgStateStore::kJournalPageCount;
+}
+
+size_t dequake_rpg_build_journal_layout(int page, char* out_buf, size_t out_buf_size) {
+    if (!out_buf || out_buf_size == 0) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+    try {
+        const std::string layout =
+            dequake::rpg::RpgStateStore::Global().BuildQuake2JournalLayout(page);
+        if (layout.empty()) {
+            return 0;
+        }
+        const std::size_t n = std::min(layout.size(), out_buf_size - 1U);
+        std::memcpy(out_buf, layout.data(), n);
+        out_buf[n] = '\0';
+        return n;
     } catch (...) {
         return 0;
     }
