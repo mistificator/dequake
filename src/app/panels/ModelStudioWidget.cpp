@@ -1933,10 +1933,7 @@ void ModelStudioWidget::OnRenderPortrait() {
     preview_label->setAlignment(Qt::AlignCenter);
     preview_label->setStyleSheet("QLabel { background: #101318; border: 1px solid #444; }");
 
-    QImage preview_img = viewport_->CapturePortraitImage(128);
-    if (!preview_img.isNull()) {
-        preview_label->setPixmap(QPixmap::fromImage(preview_img));
-    }
+    const QImage base_preview = viewport_->CapturePortraitImage(128);
 
     auto* preview_row = new QHBoxLayout();
     preview_row->addStretch(1);
@@ -1949,9 +1946,14 @@ void ModelStudioWidget::OnRenderPortrait() {
     form->addRow("Portrait ID:", id_edit);
 
     auto* size_combo = new QComboBox(&dlg);
-    size_combo->addItem("64 x 64 (Standard Q2 dialogue)", 64);
-    size_combo->addItem("128 x 128 (HD portrait)", 128);
+    size_combo->addItem("64 x 64 (Standard RPG — recommended)", 64);
+    size_combo->addItem("80 x 80 (Large RPG portrait)", 80);
+    size_combo->addItem("96 x 96 (XL portrait)", 96);
     form->addRow("Resolution:", size_combo);
+
+    auto* frame_check = new QCheckBox("Add Quake II metallic frame", &dlg);
+    frame_check->setChecked(true);
+    form->addRow("Border:", frame_check);
 
     auto* dir_row = new QHBoxLayout();
     auto* dir_edit = new QLineEdit(PathToQString(default_root), &dlg);
@@ -1961,6 +1963,44 @@ void ModelStudioWidget::OnRenderPortrait() {
     dir_row->addWidget(browse_btn);
     form->addRow("Mod / Overrides Dir:", dir_row);
     main_layout->addLayout(form);
+
+    auto qimage_to_rgba = [](const QImage& img) -> textures::RgbaImage {
+        textures::RgbaImage rgba;
+        rgba.width = static_cast<std::uint32_t>(img.width());
+        rgba.height = static_cast<std::uint32_t>(img.height());
+        rgba.pixels.resize(static_cast<std::size_t>(rgba.width) * rgba.height * 4U);
+        for (int y = 0; y < img.height(); ++y) {
+            std::memcpy(
+                rgba.pixels.data() + static_cast<std::size_t>(y) * rgba.width * 4U,
+                img.constScanLine(y),
+                static_cast<std::size_t>(rgba.width) * 4U);
+        }
+        return rgba;
+    };
+
+    auto update_preview = [&]() {
+        if (base_preview.isNull()) return;
+        const int target_sz = size_combo->currentData().toInt();
+        const QImage scaled = base_preview
+                                  .scaled(target_sz, target_sz, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                                  .convertToFormat(QImage::Format_RGBA8888);
+        textures::RgbaImage rgba = qimage_to_rgba(scaled);
+        if (frame_check->isChecked()) {
+            const int border = (target_sz >= 80) ? 4 : 3;
+            textures::TextureAtlasPacker::ApplyQuake2PortraitFrame(rgba, border);
+        }
+        QImage out_img(rgba.pixels.data(),
+                       static_cast<int>(rgba.width),
+                       static_cast<int>(rgba.height),
+                       static_cast<int>(rgba.width * 4U),
+                       QImage::Format_RGBA8888);
+        preview_label->setPixmap(QPixmap::fromImage(
+            out_img.copy().scaled(128, 128, Qt::KeepAspectRatio, Qt::FastTransformation)));
+    };
+
+    connect(frame_check, &QCheckBox::toggled, &dlg, [&](bool) { update_preview(); });
+    connect(size_combo, &QComboBox::currentIndexChanged, &dlg, [&](int) { update_preview(); });
+    update_preview();
 
     connect(browse_btn, &QPushButton::clicked, &dlg, [&]() {
         const QString chosen = QFileDialog::getExistingDirectory(
@@ -2001,18 +2041,13 @@ void ModelStudioWidget::OnRenderPortrait() {
         return;
     }
 
-    textures::RgbaImage rgba;
-    rgba.width = static_cast<std::uint32_t>(shot.width());
-    rgba.height = static_cast<std::uint32_t>(shot.height());
-    rgba.pixels.resize(static_cast<std::size_t>(rgba.width) * rgba.height * 4U);
-    for (int y = 0; y < shot.height(); ++y) {
-        std::memcpy(
-            rgba.pixels.data() + static_cast<std::size_t>(y) * rgba.width * 4U,
-            shot.constScanLine(y),
-            static_cast<std::size_t>(rgba.width) * 4U);
+    textures::RgbaImage rgba = qimage_to_rgba(shot);
+    if (frame_check->isChecked()) {
+        const int border = (size_px >= 80) ? 4 : 3;
+        textures::TextureAtlasPacker::ApplyQuake2PortraitFrame(rgba, border);
     }
 
-    // Берём палитру Quake II из VFS для фоллбэка .pcx
+    // Берём палитру Quake II из VFS для фоллбэка .pcx и генерации dlg_panel
     textures::Palette q2_palette;
     bool loaded_pal = false;
     if (const auto bytes = vfs_->ReadBytes("pics/colormap.pcx")) {
@@ -2047,6 +2082,7 @@ void ModelStudioWidget::OnRenderPortrait() {
     try {
         textures::TextureAtlasPacker::SavePng(png_path, rgba);
         textures::TextureAtlasPacker::SavePcx8(pcx_path, rgba, q2_palette);
+        textures::TextureAtlasPacker::EnsureDialoguePanelFiles(out_root, q2_palette);
     } catch (const std::exception& ex) {
         QMessageBox::critical(this, "Render Portrait Failed", QString::fromUtf8(ex.what()));
         return;
@@ -2060,12 +2096,14 @@ void ModelStudioWidget::OnRenderPortrait() {
     done_box.setWindowTitle("Portrait Saved");
     done_box.setTextFormat(Qt::RichText);
     done_box.setText(
-        QString("Saved dialogue portrait (%1x%1):<br>"
-                "<b>PNG:</b> %2<br>"
-                "<b>PCX:</b> %3<br><br>"
+        QString("Saved dialogue portrait (%1x%1%2):<br>"
+                "<b>PNG:</b> %3<br>"
+                "<b>PCX:</b> %4<br>"
+                "<b>RPG Panel:</b> pics/dequake/dlg_panel.png + .pcx (ensured)<br><br>"
                 "Use in <code>dialogues/*.dlg.json</code>:<br>"
-                "<code>%4</code>")
+                "<code>%5</code>")
             .arg(size_px)
+            .arg(frame_check->isChecked() ? ", framed" : "")
             .arg(PathToQString(png_path).toHtmlEscaped())
             .arg(PathToQString(pcx_path).toHtmlEscaped())
             .arg(json_line.toHtmlEscaped()));

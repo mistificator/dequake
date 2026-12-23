@@ -560,4 +560,160 @@ void TextureAtlasPacker::SavePcx8(
     out.write(reinterpret_cast<const char*>(out_bytes.data()), static_cast<std::streamsize>(out_bytes.size()));
 }
 
+void TextureAtlasPacker::ApplyQuake2PortraitFrame(RgbaImage& image, int border_px) {
+    if (image.width < 16U || image.height < 16U || image.pixels.empty()) {
+        return;
+    }
+
+    const int w = static_cast<int>(image.width);
+    const int h = static_cast<int>(image.height);
+    const int b = std::clamp(border_px, 2, std::min(w, h) / 6);
+
+    auto set_px = [&](int x, int y, int r, int g, int bl, int a = 255) {
+        if (x < 0 || x >= w || y < 0 || y >= h) return;
+        std::uint8_t* p = image.pixels.data() +
+                          (static_cast<std::size_t>(y) * image.width + static_cast<std::size_t>(x)) * 4U;
+        p[0] = static_cast<std::uint8_t>(std::clamp(r, 0, 255));
+        p[1] = static_cast<std::uint8_t>(std::clamp(g, 0, 255));
+        p[2] = static_cast<std::uint8_t>(std::clamp(bl, 0, 255));
+        p[3] = static_cast<std::uint8_t>(std::clamp(a, 0, 255));
+    };
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int dl = x;
+            const int dr = w - 1 - x;
+            const int dt = y;
+            const int db = h - 1 - y;
+            const int d = std::min({ dl, dr, dt, db });
+            if (d > b) {
+                continue;
+            }
+
+            // Тонкая внутренняя тень сразу за рамкой
+            if (d == b) {
+                std::uint8_t* p = image.pixels.data() +
+                                  (static_cast<std::size_t>(y) * image.width + static_cast<std::size_t>(x)) * 4U;
+                p[0] = static_cast<std::uint8_t>(p[0] / 2);
+                p[1] = static_cast<std::uint8_t>(p[1] / 2);
+                p[2] = static_cast<std::uint8_t>(p[2] / 2);
+                continue;
+            }
+
+            if (d == 0) {
+                // Внешний тёмный контур
+                set_px(x, y, 16, 18, 20);
+            } else if (d == 1) {
+                // Фаска: светлая сверху/слева, тёмная снизу/справа
+                const bool lit = (dt == 1 || dl == 1) && !(db == 1 || dr == 1);
+                if (lit) set_px(x, y, 128, 124, 114);
+                else     set_px(x, y, 42, 44, 46);
+            } else if (d == b - 1) {
+                // Внутренняя фаска рамки
+                const bool lit = (db == b - 1 || dr == b - 1);
+                if (lit) set_px(x, y, 108, 102, 92);
+                else     set_px(x, y, 28, 30, 32);
+            } else {
+                // Основная металлическая полоса (тёмная сталь с лёгким индустриальным шумом)
+                const int grain = (((x * 37) ^ (y * 17)) & 7) - 3;
+                set_px(x, y, 76 + grain, 74 + grain, 68 + grain);
+            }
+        }
+    }
+
+    // Угловые латунно-стальные заклёпки в духе HUD Quake II
+    const int r_ofs = std::max(2, b / 2);
+    const int corners[4][2] = {
+        { r_ofs, r_ofs },
+        { w - 1 - r_ofs, r_ofs },
+        { r_ofs, h - 1 - r_ofs },
+        { w - 1 - r_ofs, h - 1 - r_ofs }
+    };
+    for (const auto& c : corners) {
+        set_px(c[0], c[1], 168, 146, 104);
+    }
+}
+
+RgbaImage TextureAtlasPacker::GenerateDialoguePanelImage(
+    std::uint32_t width,
+    std::uint32_t height) {
+    width = std::clamp(width, 256U, 1024U);
+    height = std::clamp(height, 64U, 240U);
+
+    RgbaImage img;
+    img.width = width;
+    img.height = height;
+    img.pixels.resize(static_cast<std::size_t>(width) * height * 4U);
+
+    for (std::uint32_t y = 0; y < height; ++y) {
+        const float ty = static_cast<float>(y) / static_cast<float>(height - 1U);
+
+        for (std::uint32_t x = 0; x < width; ++x) {
+            std::uint8_t* p = img.pixels.data() +
+                              (static_cast<std::size_t>(y) * width + x) * 4U;
+
+            if (y == 0U) {
+                // Верхняя тёмная каёмка
+                p[0] = 18; p[1] = 20; p[2] = 22; p[3] = 250;
+            } else if (y == 1U) {
+                // Верхний металлический блик с тонким индустриальным оттенком
+                const int grain = static_cast<int>(((x * 13U) & 7U)) - 3;
+                p[0] = static_cast<std::uint8_t>(std::clamp(118 + grain, 0, 255));
+                p[1] = static_cast<std::uint8_t>(std::clamp(112 + grain, 0, 255));
+                p[2] = static_cast<std::uint8_t>(std::clamp(98 + grain, 0, 255));
+                p[3] = 255;
+            } else if (y == 2U) {
+                // Основная полоса стали
+                const int grain = static_cast<int>(((x * 29U) & 7U)) - 3;
+                p[0] = static_cast<std::uint8_t>(std::clamp(70 + grain, 0, 255));
+                p[1] = static_cast<std::uint8_t>(std::clamp(68 + grain, 0, 255));
+                p[2] = static_cast<std::uint8_t>(std::clamp(64 + grain, 0, 255));
+                p[3] = 255;
+            } else if (y == 3U) {
+                // Тёмная фаска под верхней планкой
+                p[0] = 26; p[1] = 28; p[2] = 32; p[3] = 248;
+            } else {
+                // Тёмная полупрозрачная RPG-подложка с мягким градиентом к низу
+                const int r = static_cast<int>(std::lround(12.0f - 5.0f * ty));
+                const int g = static_cast<int>(std::lround(14.0f - 5.0f * ty));
+                const int b = static_cast<int>(std::lround(18.0f - 6.0f * ty));
+                const int a = static_cast<int>(std::lround(216.0f + 24.0f * ty));
+                p[0] = static_cast<std::uint8_t>(std::clamp(r, 0, 255));
+                p[1] = static_cast<std::uint8_t>(std::clamp(g, 0, 255));
+                p[2] = static_cast<std::uint8_t>(std::clamp(b, 0, 255));
+                p[3] = static_cast<std::uint8_t>(std::clamp(a, 0, 255));
+            }
+        }
+    }
+
+    return img;
+}
+
+bool TextureAtlasPacker::EnsureDialoguePanelFiles(
+    const std::filesystem::path& mod_root_dir,
+    const Palette& palette,
+    bool force_overwrite) {
+    if (mod_root_dir.empty()) {
+        return false;
+    }
+    const std::filesystem::path png_path = mod_root_dir / "pics" / "dequake" / "dlg_panel.png";
+    const std::filesystem::path pcx_path = mod_root_dir / "pics" / "dequake" / "dlg_panel.pcx";
+
+    std::error_code ec;
+    const bool both_exist =
+        std::filesystem::exists(png_path, ec) && std::filesystem::exists(pcx_path, ec);
+    if (both_exist && !force_overwrite) {
+        return true;
+    }
+
+    try {
+        const RgbaImage panel = GenerateDialoguePanelImage(640U, 112U);
+        SavePng(png_path, panel);
+        SavePcx8(pcx_path, panel, palette);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace dequake::textures

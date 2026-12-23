@@ -26,6 +26,7 @@ typedef void (*DequakeWriteGameFn)(const char *filename, qboolean autosave);
 typedef void (*DequakeReadGameFn)(const char *filename);
 typedef void (*DequakeWriteLevelFn)(const char *filename);
 typedef void (*DequakeReadLevelFn)(const char *filename);
+typedef void (*DequakeClientThinkFn)(edict_t *ent, usercmd_t *ucmd);
 typedef void (*DequakeClientCommandFn)(edict_t *ent);
 typedef void (*DequakeServerCommandFn)(void);
 typedef void (*DequakeRunFrameFn)(void);
@@ -35,6 +36,7 @@ typedef void (*DequakeRunFrameFn)(void);
 #define DEQ_DLG_LOOK_MIN_DOT    0.88f
 #define DEQ_DLG_PI              3.14159265358979323846f
 #define DEQ_PROMPT_REPEAT_10HZ  15U /* ~1.5 с при 10 Гц */
+#define DEQ_NAV_REPEAT_10HZ     2U  /* ~200 мс антидребезг W/S при 10 Гц */
 
 typedef struct DequakeNpcSlot {
     int active;
@@ -61,7 +63,19 @@ typedef struct DequakeClientUiState {
     unsigned int last_prompt_frame;
     int journal_open;
     int journal_page;
+    int last_nav_dir;
+    unsigned int last_nav_frame;
+    int jump_was_held;
+    unsigned int dlg_open_frame;
 } DequakeClientUiState;
+
+typedef struct DequakeFrozenEdict {
+    int frozen;
+    int movetype;
+    vec3_t velocity;
+    vec3_t avelocity;
+    void (*touch)(edict_t *self, edict_t *other, cplane_t *plane, csurface_t *surf);
+} DequakeFrozenEdict;
 
 static game_import_t s_import;
 static int s_has_import = 0;
@@ -72,6 +86,7 @@ static DequakeWriteGameFn s_orig_write_game = NULL;
 static DequakeReadGameFn s_orig_read_game = NULL;
 static DequakeWriteLevelFn s_orig_write_level = NULL;
 static DequakeReadLevelFn s_orig_read_level = NULL;
+static DequakeClientThinkFn s_orig_client_think = NULL;
 static DequakeClientCommandFn s_orig_client_command = NULL;
 static DequakeServerCommandFn s_orig_server_command = NULL;
 static DequakeRunFrameFn s_orig_run_frame = NULL;
@@ -83,6 +98,11 @@ static DequakeNpcSlot s_npc_slots[MAX_EDICTS];
 static DequakeClientUiState s_client_ui[DEQ_MAX_DIALOGUE_CLIENTS];
 static int s_has_active_npcs = 0;
 static unsigned int s_frame_counter = 0;
+
+static int s_world_frozen_for_dialogue = 0;
+static DequakeFrozenEdict s_frozen_edicts[MAX_EDICTS];
+static int s_frozen_player_had_godmode = 0;
+static int s_frozen_player_had_notarget = 0;
 
 static void CopyCStr(char *dst, size_t dst_size, const char *src) {
     if (!dst || dst_size == 0) {
@@ -129,6 +149,142 @@ static int ClientIndexFromEdict(const edict_t *ent) {
         return -1;
     }
     return (int)idx;
+}
+
+static int AnyDialogueOpen(void) {
+    int max_cl = game.maxclients;
+    if (max_cl > DEQ_MAX_DIALOGUE_CLIENTS) {
+        max_cl = DEQ_MAX_DIALOGUE_CLIENTS;
+    }
+    for (int i = 0; i < max_cl; ++i) {
+        if (dequake_dlg_is_open(i)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void UnfreezeSingleEdict(int idx) {
+    if (idx <= 0 || idx >= MAX_EDICTS || !s_frozen_edicts[idx].frozen) {
+        return;
+    }
+    DequakeFrozenEdict *st = &s_frozen_edicts[idx];
+    if (g_edicts && idx < globals.num_edicts && g_edicts[idx].inuse) {
+        edict_t *ent = &g_edicts[idx];
+        ent->movetype = st->movetype;
+        VectorCopy(st->velocity, ent->velocity);
+        VectorCopy(st->avelocity, ent->avelocity);
+        ent->touch = st->touch;
+    }
+    st->frozen = 0;
+}
+
+static void FreezeWorldForDialogue(void) {
+    if (s_world_frozen_for_dialogue || game.maxclients > 1 || !g_edicts) {
+        return;
+    }
+
+    memset(s_frozen_edicts, 0, sizeof(s_frozen_edicts));
+
+    if (globals.num_edicts > 1 && g_edicts[1].inuse && g_edicts[1].client) {
+        edict_t *player = &g_edicts[1];
+        s_frozen_player_had_godmode = (player->flags & FL_GODMODE) ? 1 : 0;
+        s_frozen_player_had_notarget = (player->flags & FL_NOTARGET) ? 1 : 0;
+        player->flags |= (FL_GODMODE | FL_NOTARGET);
+    } else {
+        s_frozen_player_had_godmode = 0;
+        s_frozen_player_had_notarget = 0;
+    }
+
+    int limit = globals.num_edicts;
+    if (limit > MAX_EDICTS) {
+        limit = MAX_EDICTS;
+    }
+
+    for (int i = game.maxclients + 1; i < limit; ++i) {
+        edict_t *ent = &g_edicts[i];
+        if (!ent->inuse) {
+            continue;
+        }
+        DequakeFrozenEdict *st = &s_frozen_edicts[i];
+        st->frozen = 1;
+        st->movetype = ent->movetype;
+        VectorCopy(ent->velocity, st->velocity);
+        VectorCopy(ent->avelocity, st->avelocity);
+        st->touch = ent->touch;
+
+        ent->movetype = MOVETYPE_NONE;
+        VectorClear(ent->velocity);
+        VectorClear(ent->avelocity);
+        ent->touch = NULL;
+    }
+
+    s_world_frozen_for_dialogue = 1;
+}
+
+static void UnfreezeWorldForDialogue(void) {
+    if (!s_world_frozen_for_dialogue) {
+        return;
+    }
+
+    int limit = globals.num_edicts;
+    if (limit > MAX_EDICTS) {
+        limit = MAX_EDICTS;
+    }
+
+    for (int i = game.maxclients + 1; i < limit; ++i) {
+        UnfreezeSingleEdict(i);
+    }
+
+    if (g_edicts && globals.num_edicts > 1 && g_edicts[1].inuse && g_edicts[1].client) {
+        edict_t *player = &g_edicts[1];
+        if (!s_frozen_player_had_godmode) {
+            player->flags &= ~FL_GODMODE;
+        }
+        if (!s_frozen_player_had_notarget) {
+            player->flags &= ~FL_NOTARGET;
+        }
+    }
+
+    memset(s_frozen_edicts, 0, sizeof(s_frozen_edicts));
+    s_world_frozen_for_dialogue = 0;
+}
+
+static void MaintainFrozenWorldPreFrame(void) {
+    if (!s_world_frozen_for_dialogue || !g_edicts || globals.num_edicts <= 0) {
+        return;
+    }
+
+    if (globals.num_edicts > 1 && g_edicts[1].inuse && g_edicts[1].client) {
+        edict_t *player = &g_edicts[1];
+        player->flags |= (FL_GODMODE | FL_NOTARGET);
+        if (player->air_finished > 0.0f) {
+            player->air_finished += FRAMETIME;
+        }
+    }
+
+    int limit = globals.num_edicts;
+    if (limit > MAX_EDICTS) {
+        limit = MAX_EDICTS;
+    }
+
+    for (int i = game.maxclients + 1; i < limit; ++i) {
+        if (!s_frozen_edicts[i].frozen) {
+            continue;
+        }
+        edict_t *ent = &g_edicts[i];
+        if (!ent->inuse) {
+            s_frozen_edicts[i].frozen = 0;
+            continue;
+        }
+        ent->movetype = MOVETYPE_NONE;
+        VectorClear(ent->velocity);
+        VectorClear(ent->avelocity);
+        ent->touch = NULL;
+        if (ent->nextthink > 0.0f) {
+            ent->nextthink += FRAMETIME;
+        }
+    }
 }
 
 static int IsValidLiveMonster(const edict_t *ent) {
@@ -356,6 +512,9 @@ static void SendDialogueLayout(edict_t *player, int client_idx) {
 
 static void ClosePlayerDialogue(edict_t *player, int client_idx) {
     dequake_dlg_close(client_idx);
+    if (!AnyDialogueOpen()) {
+        UnfreezeWorldForDialogue();
+    }
     if (client_idx >= 0 && client_idx < DEQ_MAX_DIALOGUE_CLIENTS) {
         s_client_ui[client_idx].last_prompt_npc = 0;
         if (!s_client_ui[client_idx].journal_open) {
@@ -363,6 +522,9 @@ static void ClosePlayerDialogue(edict_t *player, int client_idx) {
         }
     } else {
         ClearCustomLayout(player);
+    }
+    if (player && player->client) {
+        player->client->ps.pmove.pm_type = PM_NORMAL;
     }
 }
 
@@ -394,7 +556,7 @@ static void OpenPlayerJournal(edict_t *player, int client_idx, int page) {
         return;
     }
     if (dequake_dlg_is_open(client_idx)) {
-        dequake_dlg_close(client_idx);
+        ClosePlayerDialogue(player, client_idx);
     }
     int pages = dequake_rpg_journal_page_count();
     if (pages < 1) {
@@ -517,6 +679,7 @@ static void ApplyDialogueEffects(
             if (!t->inuse || !t->targetname || Q_stricmp(t->targetname, tname) != 0) {
                 continue;
             }
+            UnfreezeSingleEdict(i);
             if (t->use) {
                 t->use(t, player, player);
             }
@@ -645,7 +808,21 @@ static void TryOpenDialogueForPlayer(edict_t *player, const char *explicit_dialo
         return;
     }
 
-    s_client_ui[client_idx].journal_open = 0;
+    DequakeClientUiState *ui = &s_client_ui[client_idx];
+    ui->journal_open = 0;
+    ui->last_nav_dir = 0;
+    ui->last_nav_frame = s_frame_counter;
+    ui->jump_was_held = 1;
+    ui->dlg_open_frame = s_frame_counter;
+
+    FreezeWorldForDialogue();
+    if (player->client) {
+        VectorClear(player->velocity);
+        player->client->ps.pmove.pm_type = PM_FREEZE;
+        player->client->ps.gunindex = 0;
+        player->client->ps.gunframe = 0;
+    }
+
     ClientCenterPrint(player, "");
     ApplyDialogueEffects(player, client_idx, npc_edict_num, &eff);
 }
@@ -694,7 +871,7 @@ static int HandleDialogueClientCommand(edict_t *player) {
         return 1;
     }
 
-    /* 1. Обработка команд, когда открыт диалог */
+    /* 1. Обработка команд, когда открыт диалог (блокируем все оружейные/игровые команды) */
     if (dequake_dlg_is_open(client_idx)) {
         const int32_t speaker_edict = dequake_dlg_get_npc_edict(client_idx);
 
@@ -706,14 +883,22 @@ static int HandleDialogueClientCommand(edict_t *player) {
             return 1;
         }
 
-        if (Q_stricmp(cmd, "invprev") == 0 || Q_stricmp(cmd, "weapprev") == 0) {
+        if (Q_stricmp(cmd, "invprev") == 0 ||
+            Q_stricmp(cmd, "weapprev") == 0 ||
+            Q_stricmp(cmd, "invprevw") == 0 ||
+            Q_stricmp(cmd, "invprevp") == 0 ||
+            Q_stricmp(cmd, "prevweap") == 0) {
             if (dequake_dlg_move_selection(client_idx, -1)) {
                 SendDialogueLayout(player, client_idx);
             }
             return 1;
         }
 
-        if (Q_stricmp(cmd, "invnext") == 0 || Q_stricmp(cmd, "weapnext") == 0) {
+        if (Q_stricmp(cmd, "invnext") == 0 ||
+            Q_stricmp(cmd, "weapnext") == 0 ||
+            Q_stricmp(cmd, "invnextw") == 0 ||
+            Q_stricmp(cmd, "invnextp") == 0 ||
+            Q_stricmp(cmd, "nextweap") == 0) {
             if (dequake_dlg_move_selection(client_idx, 1)) {
                 SendDialogueLayout(player, client_idx);
             }
@@ -747,11 +932,14 @@ static int HandleDialogueClientCommand(edict_t *player) {
                 if (dequake_dlg_select_choice(client_idx, choice, &eff)) {
                     ApplyDialogueEffects(player, client_idx, speaker_edict, &eff);
                 }
-                return 1;
             }
+            return 1;
         }
 
-        return 0;
+        if (Q_stricmp(cmd, "say") == 0 || Q_stricmp(cmd, "say_team") == 0) {
+            return 0;
+        }
+        return 1;
     }
 
     /* 2. Обработка команд, когда открыт журнал квестов (F1 / journal) */
@@ -764,7 +952,9 @@ static int HandleDialogueClientCommand(edict_t *player) {
             return 1;
         }
 
-        if (Q_stricmp(cmd, "invprev") == 0 || Q_stricmp(cmd, "weapprev") == 0) {
+        if (Q_stricmp(cmd, "invprev") == 0 ||
+            Q_stricmp(cmd, "weapprev") == 0 ||
+            Q_stricmp(cmd, "invprevw") == 0) {
             int pages = dequake_rpg_journal_page_count();
             if (pages < 1) pages = 1;
             DequakeClientUiState *ui = &s_client_ui[client_idx];
@@ -773,7 +963,9 @@ static int HandleDialogueClientCommand(edict_t *player) {
             return 1;
         }
 
-        if (Q_stricmp(cmd, "invnext") == 0 || Q_stricmp(cmd, "weapnext") == 0 ||
+        if (Q_stricmp(cmd, "invnext") == 0 ||
+            Q_stricmp(cmd, "weapnext") == 0 ||
+            Q_stricmp(cmd, "invnextw") == 0 ||
             Q_stricmp(cmd, "invuse") == 0) {
             int pages = dequake_rpg_journal_page_count();
             if (pages < 1) pages = 1;
@@ -791,8 +983,8 @@ static int HandleDialogueClientCommand(edict_t *player) {
             if (pick >= 0 && pick < pages) {
                 s_client_ui[client_idx].journal_page = pick;
                 SendJournalLayout(player, client_idx);
-                return 1;
             }
+            return 1;
         }
 
         return 0;
@@ -825,7 +1017,7 @@ static void UpdatePlayerDialogues(void) {
         const int c_idx = i - 1;
         if (!player->inuse || !player->client) {
             if (dequake_dlg_is_open(c_idx)) {
-                dequake_dlg_close(c_idx);
+                ClosePlayerDialogue(player, c_idx);
             }
             s_client_ui[c_idx].journal_open = 0;
             continue;
@@ -856,6 +1048,10 @@ static void UpdatePlayerDialogues(void) {
                 }
             }
             player->client->ps.stats[STAT_LAYOUTS] |= 1;
+            player->client->ps.pmove.pm_type = PM_FREEZE;
+            player->client->ps.gunindex = 0;
+            player->client->ps.gunframe = 0;
+            VectorClear(player->velocity);
             continue;
         }
 
@@ -990,6 +1186,7 @@ static void CaptureLevelSnapshots(void) {
 }
 
 static void RestoreLevelSnapshots(void) {
+    UnfreezeWorldForDialogue();
     memset(s_npc_slots, 0, sizeof(s_npc_slots));
     memset(s_client_ui, 0, sizeof(s_client_ui));
     dequake_dlg_reset_all();
@@ -1113,6 +1310,7 @@ static void RestoreLevelSnapshots(void) {
 }
 
 static void ApplyDirectivesAfterSpawn(const DequakePatchResult *res) {
+    UnfreezeWorldForDialogue();
     memset(s_npc_slots, 0, sizeof(s_npc_slots));
     memset(s_client_ui, 0, sizeof(s_client_ui));
     dequake_dlg_reset_all();
@@ -1388,7 +1586,7 @@ static void UpdateNpcDirectives(int post_frame) {
                     dequake_rpg_set_npc_dead(slot->npc_id, 1);
                 }
             }
-        } else {
+        } else if (!s_world_frozen_for_dialogue) {
             if (slot->immortal && !(slot->disposition == DEQUAKE_DISP_NEUTRAL && !slot->provoked)) {
                 ent->flags |= FL_GODMODE;
                 if (ent->max_health > 0 && ent->health < ent->max_health) {
@@ -1463,7 +1661,7 @@ static void UpdateNpcDirectives(int post_frame) {
         }
     }
 
-    if (any_passive && !post_frame) {
+    if (any_passive && !post_frame && !s_world_frozen_for_dialogue) {
         for (int i = start_idx; i < limit; ++i) {
             edict_t *ent = &g_edicts[i];
             if (!IsValidLiveMonster(ent) || !ent->enemy) {
@@ -1588,6 +1786,7 @@ static void HandleRpgCommand(int arg_offset) {
 }
 
 static void Dequake_Init(void) {
+    UnfreezeWorldForDialogue();
     dequake_rpg_reset_campaign();
     dequake_dlg_reset_all();
     memset(s_npc_slots, 0, sizeof(s_npc_slots));
@@ -1599,6 +1798,7 @@ static void Dequake_Init(void) {
 }
 
 static void Dequake_Shutdown(void) {
+    UnfreezeWorldForDialogue();
     memset(s_npc_slots, 0, sizeof(s_npc_slots));
     memset(s_client_ui, 0, sizeof(s_client_ui));
     s_has_active_npcs = 0;
@@ -1614,6 +1814,7 @@ static void Dequake_SpawnEntities(const char *mapname, char *entstring, const ch
         return;
     }
 
+    UnfreezeWorldForDialogue();
     dequake_dlg_reset_all();
     memset(s_client_ui, 0, sizeof(s_client_ui));
     dequake_rpg_set_current_map(mapname);
@@ -1662,14 +1863,22 @@ static void Dequake_ReadGame(const char *filename) {
 }
 
 static void Dequake_WriteLevel(const char *filename) {
+    const int was_frozen = s_world_frozen_for_dialogue;
+    if (was_frozen) {
+        UnfreezeWorldForDialogue();
+    }
     CaptureLevelSnapshots();
     if (s_orig_write_level) {
         s_orig_write_level(filename);
     }
     dequake_rpg_save_level_file(filename);
+    if (was_frozen && AnyDialogueOpen()) {
+        FreezeWorldForDialogue();
+    }
 }
 
 static void Dequake_ReadLevel(const char *filename) {
+    UnfreezeWorldForDialogue();
     if (s_orig_read_level) {
         s_orig_read_level(filename);
     }
@@ -1681,6 +1890,66 @@ static void Dequake_ReadLevel(const char *filename) {
         dequake_dlg_reset_all();
         s_has_active_npcs = 0;
     }
+}
+
+static void Dequake_ClientThink(edict_t *ent, usercmd_t *ucmd) {
+    if (!s_orig_client_think) {
+        return;
+    }
+
+    const int client_idx = ClientIndexFromEdict(ent);
+    if (client_idx >= 0 && ucmd && dequake_dlg_is_open(client_idx)) {
+        DequakeClientUiState *ui = &s_client_ui[client_idx];
+
+        if ((s_frame_counter - ui->dlg_open_frame) >= 2U) {
+            int nav_dir = 0;
+            if (ucmd->forwardmove > 50)       nav_dir = -1;
+            else if (ucmd->forwardmove < -50) nav_dir = 1;
+
+            if (nav_dir != 0) {
+                if (nav_dir != ui->last_nav_dir ||
+                    (s_frame_counter - ui->last_nav_frame) >= DEQ_NAV_REPEAT_10HZ) {
+                    if (dequake_dlg_move_selection(client_idx, nav_dir)) {
+                        SendDialogueLayout(ent, client_idx);
+                    }
+                    ui->last_nav_dir = nav_dir;
+                    ui->last_nav_frame = s_frame_counter;
+                }
+            } else {
+                ui->last_nav_dir = 0;
+            }
+
+            const int jump_now = (ucmd->upmove > 50) ? 1 : 0;
+            if (jump_now && !ui->jump_was_held) {
+                const int32_t speaker_edict = dequake_dlg_get_npc_edict(client_idx);
+                DequakeDialogueEffects eff;
+                if (dequake_dlg_select_choice(client_idx, -1, &eff)) {
+                    ApplyDialogueEffects(ent, client_idx, speaker_edict, &eff);
+                }
+            }
+            ui->jump_was_held = jump_now;
+        } else {
+            ui->jump_was_held = (ucmd->upmove > 50) ? 1 : 0;
+        }
+
+        usercmd_t frozen_cmd = *ucmd;
+        frozen_cmd.forwardmove = 0;
+        frozen_cmd.sidemove = 0;
+        frozen_cmd.upmove = 0;
+        frozen_cmd.buttons = 0;
+
+        s_orig_client_think(ent, &frozen_cmd);
+
+        if (dequake_dlg_is_open(client_idx) && ent->client) {
+            VectorClear(ent->velocity);
+            ent->client->ps.pmove.pm_type = PM_FREEZE;
+            ent->client->ps.gunindex = 0;
+            ent->client->ps.gunframe = 0;
+        }
+        return;
+    }
+
+    s_orig_client_think(ent, ucmd);
 }
 
 static void Dequake_ClientCommand(edict_t *ent) {
@@ -1718,6 +1987,7 @@ static void Dequake_RunFrame(void) {
     }
     ++s_frame_counter;
     SuppressVanillaLayoutsForDialogue();
+    MaintainFrozenWorldPreFrame();
     UpdateNpcDirectives(0);
     s_orig_run_frame();
     UpdateNpcDirectives(1);
@@ -1729,6 +1999,8 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     s_has_import = 1;
     s_overrides_cvar = NULL;
     s_game_cvar = NULL;
+    s_world_frozen_for_dialogue = 0;
+    memset(s_frozen_edicts, 0, sizeof(s_frozen_edicts));
     memset(s_npc_slots, 0, sizeof(s_npc_slots));
     memset(s_client_ui, 0, sizeof(s_client_ui));
     s_has_active_npcs = 0;
@@ -1775,6 +2047,10 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
         s_orig_read_level = ge->ReadLevel;
         ge->ReadLevel = &Dequake_ReadLevel;
     }
+    if (ge->ClientThink && ge->ClientThink != &Dequake_ClientThink) {
+        s_orig_client_think = ge->ClientThink;
+        ge->ClientThink = &Dequake_ClientThink;
+    }
     if (ge->ClientCommand && ge->ClientCommand != &Dequake_ClientCommand) {
         s_orig_client_command = ge->ClientCommand;
         ge->ClientCommand = &Dequake_ClientCommand;
@@ -1788,6 +2064,6 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
         ge->RunFrame = &Dequake_RunFrame;
     }
 
-    DequakePrint("[Dequake] Classic gamex86_64.dll hook initialized (RPG + Dialogues + Journal F1 + cvar: " DEQ_CVAR_OVERRIDES ")\n");
+    DequakePrint("[Dequake] Classic gamex86_64.dll hook initialized (RPG + Dialogues + Soft-Pause + Journal F1)\n");
     return ge;
 }

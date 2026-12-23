@@ -15,6 +15,7 @@ namespace dequake::rpg {
 
 struct DialogueSession {
     bool active = false;
+    bool has_wide_panel = true;
     std::int32_t npc_edict_num = 0;
     std::string npc_id;
     DialogueAsset asset;
@@ -28,6 +29,8 @@ struct DialogueSession {
 class DialogueEngine {
 public:
     static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
+    static constexpr std::size_t kDialogueLineWidth = 38U;
+    static constexpr std::size_t kDialogueMaxLines = 4U;
 
     static std::string_view ActionTypeName(DialogueActionType type) noexcept;
 
@@ -81,15 +84,15 @@ public:
 
     static void CloseSession(DialogueSession& session) noexcept;
 
-    // Генерирует валидную строку Quake II SVC_LAYOUT (работает в Remaster, Q2RTX, Yamagi и Q2PRO)
+    // Генерирует валидную строку Quake II SVC_LAYOUT (полноширинная нижняя RPG-панель + портрет сверху слева)
     static std::string BuildQuake2Layout(
         const DialogueSession& session,
         const RpgStateStore& store);
 
-    // Утилита переноса текста по правилам окна Quake II (используется и для превью в Студии)
+    // Утилита переноса текста по правилам нижней RPG-панели Quake II
     static std::vector<std::string> WrapTextForQuake2(
         std::string_view text,
-        bool has_portrait);
+        bool has_portrait = false);
 
 private:
     static void ExecuteActions(

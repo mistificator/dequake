@@ -52,6 +52,18 @@ public:
         const std::filesystem::path& file_path,
         const RgbaImage& image,
         const Palette& palette);
+
+    // Рисует металлическую рамку в стиле Quake II по краям портрета (прямо поверх RGBA)
+    static void ApplyQuake2PortraitFrame(RgbaImage& image, int border_px = 4);
+
+    // Генерирует полноширинную нижнюю RPG-панель диалогов (640x112) в стиле Quake II
+    static RgbaImage GenerateDialoguePanelImage(std::uint32_t width = 640, std::uint32_t height = 112);
+
+    // Создаёт <mod_root_dir>/pics/dequake/dlg_panel.png и dlg_panel.pcx, если их ещё нет
+    static bool EnsureDialoguePanelFiles(
+        const std::filesystem::path& mod_root_dir,
+        const Palette& palette,
+        bool force_overwrite = false);
 };
 
 } // namespace dequake::textures

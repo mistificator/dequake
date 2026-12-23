@@ -230,6 +230,26 @@ bool IsExitNodeId(std::string_view next_id) noexcept {
     return lower.empty() || lower == "exit" || lower == "close" || lower == "end";
 }
 
+bool HasWidePanelAsset(const std::vector<std::filesystem::path>& search_dirs) {
+    for (const auto& dir : search_dirs) {
+        if (dir.empty()) {
+            continue;
+        }
+        const std::filesystem::path base = dir / "pics" / "dequake";
+        if (util::IsExistingRegularFile(base / "dlg_panel.png") ||
+            util::IsExistingRegularFile(base / "dlg_panel.tga") ||
+            util::IsExistingRegularFile(base / "dlg_panel.pcx")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int CenterXvForChars(std::size_t char_count) noexcept {
+    // Центр виртуальной сетки Quake II = 160, ширина одного символа HUD = 8 виртуальных px
+    return 160 - static_cast<int>(char_count) * 4;
+}
+
 } // namespace
 
 const DialogueNode* DialogueSession::CurrentNode() const noexcept {
@@ -460,7 +480,6 @@ std::vector<std::string> DialogueEngine::ValidateAsset(const DialogueAsset& asse
         issues.push_back("Missing start_node '" + asset.start_node + "'.");
     }
 
-    // Проверяем битые ссылки next и собираем достижимые узлы (включая цели set_node)
     std::unordered_set<std::string> reachable;
     std::queue<std::string> q;
     if (asset.nodes.contains(start)) {
@@ -692,6 +711,7 @@ bool DialogueEngine::OpenSession(
     }
 
     session.active = true;
+    session.has_wide_panel = HasWidePanelAsset(search_dirs);
     session.npc_edict_num = npc_edict_num;
     session.npc_id = util::ToLowerTrimmed(npc_id);
     session.asset = std::move(*loaded);
@@ -790,6 +810,7 @@ bool DialogueEngine::Choose(
 
 void DialogueEngine::CloseSession(DialogueSession& session) noexcept {
     session.active = false;
+    session.has_wide_panel = true;
     session.npc_edict_num = 0;
     session.npc_id.clear();
     session.asset = DialogueAsset{};
@@ -893,8 +914,9 @@ std::vector<std::string> DialogueEngine::WrapText(
 
 std::vector<std::string> DialogueEngine::WrapTextForQuake2(
     std::string_view text,
-    bool has_portrait) {
-    return WrapText(text, has_portrait ? 22U : 28U, 4U, 28U, 6U);
+    bool /*has_portrait*/) {
+    // Портрет вынесен над текстовой рамкой, поэтому текст всегда занимает полную ширину
+    return WrapText(text, kDialogueLineWidth, kDialogueMaxLines, kDialogueLineWidth, kDialogueMaxLines);
 }
 
 std::string DialogueEngine::BuildQuake2Layout(
@@ -910,7 +932,6 @@ std::string DialogueEngine::BuildQuake2Layout(
 
     const std::string& speaker = node->speaker.empty() ? session.asset.default_speaker : node->speaker;
     const std::string& portrait = node->portrait.empty() ? session.asset.default_portrait : node->portrait;
-    const bool has_portrait = !portrait.empty();
 
     std::string layout;
     layout.reserve(768U);
@@ -921,52 +942,96 @@ std::string DialogueEngine::BuildQuake2Layout(
         }
     };
 
-    // Стандартная тёмная панель Quake II 256x192 (внутренняя чёрная область: x 42..278, y 22..180)
-    append_checked("xv 32 yv 8 picn inventory ");
-
-    if (has_portrait) {
-        append_checked("xv 232 yv 24 picn \"" + SanitizeLayoutText(portrait, 48U) + "\" ");
+    // 1. Полноширинная нижняя RPG-панель (высота 112px: yb -112 .. yb 0)
+    if (session.has_wide_panel) {
+        // 640x112 по центру (xv -160 .. +480) перекрывает 4:3, 16:9 и 21:9 от края до края
+        append_checked("xv -160 yb -112 picn dequake/dlg_panel ");
+    } else {
+        // Резервная подложка из стандартного backtile (64x64), если dlg_panel ещё не создан
+        for (int row_y : { -112, -64 }) {
+            for (int x = -64; x <= 320; x += 64) {
+                append_checked("xv " + std::to_string(x) + " yb " + std::to_string(row_y) + " picn backtile ");
+            }
+        }
     }
 
-    const std::size_t header_max = has_portrait ? 22U : 28U;
-    append_checked("xv 44 yv 24 string2 \"" + SanitizeLayoutText(speaker, header_max) + "\" ");
+    // 2. Портрет над верхней кромкой текстовой рамки с лёгким нахлёстом, ~10% от левого края (xl 40)
+    if (!portrait.empty()) {
+        append_checked("xl 40 yb -162 picn \"" + SanitizeLayoutText(portrait, 48U) + "\" ");
+    }
 
-    const auto lines = WrapTextForQuake2(node->text, has_portrait);
-    int y = 38;
+    // 3. Имя говорящего (по центру экрана)
+    const std::string spk = SanitizeLayoutText(speaker, 36U);
+    if (!spk.empty()) {
+        append_checked("xv " + std::to_string(CenterXvForChars(spk.size())) +
+                       " yb -104 string2 \"" + spk + "\" ");
+    }
+
+    // 4. Текст реплики NPC (до 4 строк, каждая отцентрована)
+    const auto lines = WrapTextForQuake2(node->text, !portrait.empty());
+    int y = -92;
     for (const auto& line : lines) {
         if (!line.empty()) {
-            append_checked("xv 44 yv " + std::to_string(y) + " string \"" + line + "\" ");
+            append_checked("xv " + std::to_string(CenterXvForChars(line.size())) +
+                           " yb " + std::to_string(y) + " string \"" + line + "\" ");
         }
-        y += 10;
+        y += 9;
     }
 
+    // 5. Варианты ответа: центрированный блок с ровным левым выравниванием номеров 1..5
     const auto visible = session.VisibleChoiceIndices(store);
-    int choice_y = std::max(y + 6, 102);
+    int choice_y = std::max(y + 4, -56);
 
     if (visible.empty()) {
-        append_checked("xv 42 yv " + std::to_string(choice_y) + " string2 \">1. [Continue]\" ");
+        const std::string cont = ">1. [Continue]";
+        append_checked("xv " + std::to_string(CenterXvForChars(cont.size())) +
+                       " yb " + std::to_string(choice_y) + " string2 \"" + cont + "\" ");
     } else {
         const int total = static_cast<int>(visible.size());
         const int sel = std::clamp(session.selected_choice, 0, total - 1);
-        constexpr int kMaxShown = 5;
+        const int max_shown = (choice_y <= -55) ? 5 : 4;
         int start = 0;
-        if (total > kMaxShown) {
-            start = std::clamp(sel - 2, 0, total - kMaxShown);
+        if (total > max_shown) {
+            start = std::clamp(sel - (max_shown / 2), 0, total - max_shown);
         }
-        const int end = std::min(total, start + kMaxShown);
+        const int end = std::min(total, start + max_shown);
 
+        struct FormattedChoice {
+            std::string full_text;
+            bool selected = false;
+        };
+        std::vector<FormattedChoice> rows;
+        rows.reserve(static_cast<std::size_t>(end - start));
+
+        std::size_t max_len = 0;
         for (int i = start; i < end; ++i) {
             const auto& ch = node->choices[visible[static_cast<std::size_t>(i)]];
             const bool is_sel = (i == sel);
             const std::string prefix = (is_sel ? ">" : " ") + std::to_string(i + 1) + ". ";
-            const std::string text = SanitizeLayoutText(ch.text, 29U - prefix.size());
-            const char* cmd = is_sel ? "string2" : "string";
-            append_checked("xv 42 yv " + std::to_string(choice_y) + " " + cmd + " \"" + prefix + text + "\" ");
-            choice_y += 11;
+            const std::string text = SanitizeLayoutText(ch.text, 38U - prefix.size());
+            std::string full = prefix + text;
+            max_len = std::max(max_len, full.size());
+            rows.push_back(FormattedChoice{ std::move(full), is_sel });
+        }
+
+        const int block_x = CenterXvForChars(max_len);
+        for (const auto& row : rows) {
+            if (choice_y > -18) {
+                break;
+            }
+            const char* cmd = row.selected ? "string2" : "string";
+            append_checked("xv " + std::to_string(block_x) +
+                           " yb " + std::to_string(choice_y) +
+                           " " + cmd + " \"" + row.full_text + "\" ");
+            choice_y += 9;
         }
     }
 
-    append_checked("xv 44 yv 170 string \"1-5 / Wheel+Enter / Tab\" ");
+    // 6. Нижняя строка подсказки по центру
+    const std::string hint = "1-5 | Wheel/WS | Enter/Space | Tab";
+    append_checked("xv " + std::to_string(CenterXvForChars(hint.size())) +
+                   " yb -10 string \"" + hint + "\" ");
+
     return layout;
 }
 

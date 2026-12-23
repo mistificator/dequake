@@ -1,6 +1,8 @@
 #include "DialogueEditorWidget.hpp"
 #include "rpg/DialogueEngine.hpp"
 #include "rpg/RpgStateStore.hpp"
+#include "textures/Palette.hpp"
+#include "textures/TextureAtlasPacker.hpp"
 #include "textures/TextureLoader.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
@@ -608,7 +610,7 @@ void DialogueEditorWidget::BuildUi() {
 
     q2_preview_label_ = new QLabel("Select a dialogue node to preview", prev_group);
     q2_preview_label_->setTextFormat(Qt::RichText);
-    q2_preview_label_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    q2_preview_label_->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
     q2_preview_label_->setStyleSheet(
         "QLabel { background: #0c0e12; color: #e2e8f0; border: 2px solid #4b5563; "
         "border-radius: 4px; padding: 8px; font-family: Consolas, monospace; font-size: 12px; }");
@@ -951,6 +953,16 @@ bool DialogueEditorWidget::SaveCurrentDialogue() {
             "Could not write: " + PathToQString(current_save_path_));
         return false;
     }
+
+    const std::filesystem::path ws_root = workspace_output_dir_.empty()
+                                              ? (std::filesystem::current_path() / "overrides")
+                                              : workspace_output_dir_;
+    textures::Palette q2_pal;
+    if (vfs_) {
+        textures::TextureLoader loader(*vfs_, {});
+        q2_pal = loader.DefaultPalette();
+    }
+    textures::TextureAtlasPacker::EnsureDialoguePanelFiles(ws_root, q2_pal);
 
     dirty_ = false;
     UpdateDirtyUi();
@@ -1641,11 +1653,12 @@ void DialogueEditorWidget::RefreshValidationAndPreview() {
 
     const QString color = (bytes > 900U) ? "#ffb84d" : "#6ee787";
     q2_budget_label_->setText(
-        QString("SVC_LAYOUT: <span style='color:%1;'><b>%2 / %3 bytes</b></span> | Wrapped lines: %4/6")
+        QString("SVC_LAYOUT: <span style='color:%1;'><b>%2 / %3 bytes</b></span> | Wrapped lines: %4/%5")
             .arg(color)
             .arg(bytes)
             .arg(rpg::DialogueEngine::kMaxSafeLayoutBytes)
-            .arg(wrapped.size()));
+            .arg(wrapped.size())
+            .arg(rpg::DialogueEngine::kDialogueMaxLines));
 }
 
 void DialogueEditorWidget::UpdateDirtyUi() {
