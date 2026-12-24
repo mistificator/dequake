@@ -5,6 +5,8 @@
 It lets you rework original campaign levels, bring in characters from other games in the series, customize NPC behavior, patch level textures, and build full RPG scenarios with branching dialogues, quests, and persistent world state—**without ever modifying a single original game file**.
 
 ---
+<img width="2560" height="1528" alt="image" src="https://github.com/user-attachments/assets/9a5a0be8-8729-47ca-9be7-b77be18d22e4" />
+---
 
 ## What You Can Achieve
 
