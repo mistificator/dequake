@@ -7,9 +7,12 @@
 #include <set>
 
 #include <QColor>
+#include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QScrollArea>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -58,6 +61,33 @@ void FillEditableCombo(QComboBox* cb, const std::vector<std::string>& items) {
     }
 }
 
+QComboBox* MakeEditableKeyCombo(QWidget* parent) {
+    auto* cb = new QComboBox(parent);
+    cb->setEditable(true);
+    cb->setInsertPolicy(QComboBox::NoInsert);
+    cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    cb->setMinimumContentsLength(6);
+    cb->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    return cb;
+}
+
+void EnsureSimulationEnabled(QCheckBox* enable_check) {
+    if (enable_check && !enable_check->isChecked()) {
+        QSignalBlocker b(enable_check);
+        enable_check->setChecked(true);
+    }
+}
+
+const char* QuestStatusShortLabel(rpg::RpgQuestStatus st) noexcept {
+    switch (st) {
+    case rpg::RpgQuestStatus::Active:    return "ACT";
+    case rpg::RpgQuestStatus::Completed: return "DONE";
+    case rpg::RpgQuestStatus::Failed:    return "FAIL";
+    case rpg::RpgQuestStatus::Inactive:
+    default:                             return "OFF";
+    }
+}
+
 } // namespace
 
 WorldStateSimDock::WorldStateSimDock(QWidget* parent)
@@ -68,7 +98,11 @@ WorldStateSimDock::WorldStateSimDock(QWidget* parent)
 }
 
 void WorldStateSimDock::BuildUi() {
-    auto* body = new QWidget(this);
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    auto* body = new QWidget(scroll);
     auto* lay = new QVBoxLayout(body);
     lay->setContentsMargins(6, 6, 6, 6);
     lay->setSpacing(5);
@@ -80,7 +114,7 @@ void WorldStateSimDock::BuildUi() {
     top_row->addWidget(enable_check_, 1);
 
     reset_btn_ = new QPushButton("Reset", body);
-    reset_btn_->setFixedWidth(52);
+    reset_btn_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
     top_row->addWidget(reset_btn_);
     lay->addLayout(top_row);
 
@@ -98,85 +132,86 @@ void WorldStateSimDock::BuildUi() {
     phase_combo_->addItem("Phase 2 (sector_phase=2)", 2);
     phase_combo_->addItem("Phase 3 (sector_phase=3)", 3);
     phase_combo_->setToolTip("Quickly sets var:sector_phase and var:phase for level stage previews");
+    phase_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    phase_combo_->setMinimumContentsLength(8);
     phase_row->addWidget(phase_combo_, 1);
     lay->addLayout(phase_row);
 
     discovered_list_ = new QListWidget(body);
-    discovered_list_->setMaximumHeight(115);
-    discovered_list_->setToolTip("Double-click a discovered flag or NPC to toggle its state");
+    discovered_list_->setMinimumHeight(76);
+    discovered_list_->setToolTip("Double-click any flag, var, item, quest, or NPC to change its state");
     lay->addWidget(discovered_list_, 1);
 
+    // 3-колоночная сетка (Label | Expanding Control | Auto-sized Button),
+    // чтобы QSpinBox в стиле Windows 11 никогда не перекрывался стрелками
     auto* grid = new QGridLayout();
     grid->setHorizontalSpacing(4);
     grid->setVerticalSpacing(4);
 
     // Flag
     grid->addWidget(new QLabel("Flag:", body), 0, 0);
-    flag_combo_ = new QComboBox(body);
-    flag_combo_->setEditable(true);
-    flag_combo_->setInsertPolicy(QComboBox::NoInsert);
-    grid->addWidget(flag_combo_, 0, 1, 1, 2);
+    flag_combo_ = MakeEditableKeyCombo(body);
+    grid->addWidget(flag_combo_, 0, 1);
     toggle_flag_btn_ = new QPushButton("Toggle", body);
-    toggle_flag_btn_->setFixedWidth(58);
-    grid->addWidget(toggle_flag_btn_, 0, 3);
+    grid->addWidget(toggle_flag_btn_, 0, 2);
 
-    // Var
+    // Var (имя на отдельной строке, значение — во всю ширину)
     grid->addWidget(new QLabel("Var:", body), 1, 0);
-    var_combo_ = new QComboBox(body);
-    var_combo_->setEditable(true);
-    var_combo_->setInsertPolicy(QComboBox::NoInsert);
-    grid->addWidget(var_combo_, 1, 1);
+    var_combo_ = MakeEditableKeyCombo(body);
+    grid->addWidget(var_combo_, 1, 1, 1, 2);
+
+    grid->addWidget(new QLabel("Value:", body), 2, 0);
     var_val_spin_ = new QSpinBox(body);
     var_val_spin_->setRange(-10000, 10000);
-    var_val_spin_->setFixedWidth(56);
-    grid->addWidget(var_val_spin_, 1, 2);
+    var_val_spin_->setMinimumWidth(96);
+    var_val_spin_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    var_val_spin_->setAccelerated(true);
+    grid->addWidget(var_val_spin_, 2, 1);
     set_var_btn_ = new QPushButton("Set", body);
-    set_var_btn_->setFixedWidth(58);
-    grid->addWidget(set_var_btn_, 1, 3);
+    grid->addWidget(set_var_btn_, 2, 2);
 
-    // Quest
-    grid->addWidget(new QLabel("Quest:", body), 2, 0);
-    quest_combo_ = new QComboBox(body);
-    quest_combo_->setEditable(true);
-    quest_combo_->setInsertPolicy(QComboBox::NoInsert);
-    grid->addWidget(quest_combo_, 2, 1);
+    // Quest (ID, Stage, Status)
+    grid->addWidget(new QLabel("Quest:", body), 3, 0);
+    quest_combo_ = MakeEditableKeyCombo(body);
+    grid->addWidget(quest_combo_, 3, 1, 1, 2);
+
+    grid->addWidget(new QLabel("Stage:", body), 4, 0);
     quest_stage_spin_ = new QSpinBox(body);
     quest_stage_spin_->setRange(0, 99);
-    quest_stage_spin_->setFixedWidth(44);
+    quest_stage_spin_->setMinimumWidth(84);
+    quest_stage_spin_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    quest_stage_spin_->setAccelerated(true);
     quest_stage_spin_->setToolTip("Quest stage");
-    grid->addWidget(quest_stage_spin_, 2, 2);
+    grid->addWidget(quest_stage_spin_, 4, 1);
     set_quest_btn_ = new QPushButton("Set", body);
-    set_quest_btn_->setFixedWidth(58);
-    grid->addWidget(set_quest_btn_, 2, 3);
+    grid->addWidget(set_quest_btn_, 4, 2);
 
+    grid->addWidget(new QLabel("Status:", body), 5, 0);
     quest_status_combo_ = new QComboBox(body);
     quest_status_combo_->addItem("Active", static_cast<int>(rpg::RpgQuestStatus::Active));
     quest_status_combo_->addItem("Completed", static_cast<int>(rpg::RpgQuestStatus::Completed));
     quest_status_combo_->addItem("Failed", static_cast<int>(rpg::RpgQuestStatus::Failed));
     quest_status_combo_->addItem("Inactive", static_cast<int>(rpg::RpgQuestStatus::Inactive));
-    grid->addWidget(new QLabel("Status:", body), 3, 0);
-    grid->addWidget(quest_status_combo_, 3, 1, 1, 3);
+    grid->addWidget(quest_status_combo_, 5, 1, 1, 2);
 
     // NPC Dead
-    grid->addWidget(new QLabel("NPC:", body), 4, 0);
-    npc_combo_ = new QComboBox(body);
-    npc_combo_->setEditable(true);
-    npc_combo_->setInsertPolicy(QComboBox::NoInsert);
-    grid->addWidget(npc_combo_, 4, 1, 1, 2);
+    grid->addWidget(new QLabel("NPC:", body), 6, 0);
+    npc_combo_ = MakeEditableKeyCombo(body);
+    grid->addWidget(npc_combo_, 6, 1);
     toggle_npc_dead_btn_ = new QPushButton("Dead?", body);
-    toggle_npc_dead_btn_->setFixedWidth(58);
     toggle_npc_dead_btn_->setToolTip("Toggle npc_dead:<id> in simulated world state");
-    grid->addWidget(toggle_npc_dead_btn_, 4, 3);
+    grid->addWidget(toggle_npc_dead_btn_, 6, 2);
 
     grid->setColumnStretch(1, 1);
     lay->addLayout(grid);
 
-    active_summary_label_ = new QLabel("State: empty", body);
+    active_summary_label_ = new QLabel("Active state: (default)", body);
     active_summary_label_->setWordWrap(true);
     active_summary_label_->setStyleSheet("color: #cbd5e1; font-family: Consolas, monospace; font-size: 11px;");
     lay->addWidget(active_summary_label_);
 
-    setWidget(body);
+    scroll->setWidget(body);
+    setWidget(scroll);
 
     connect(enable_check_, &QCheckBox::toggled, this, [this](bool) {
         RefreshStateSummary();
@@ -190,27 +225,56 @@ void WorldStateSimDock::BuildUi() {
     connect(set_quest_btn_, &QPushButton::clicked, this, &WorldStateSimDock::OnSetQuestStage);
     connect(toggle_npc_dead_btn_, &QPushButton::clicked, this, &WorldStateSimDock::OnToggleNpcDead);
 
+    // Подставляем текущее значение при выборе существующей переменной или квеста
+    connect(var_combo_, &QComboBox::currentTextChanged, this, [this](const QString& text) {
+        const std::string key = util::ToLowerTrimmed(text.toStdString());
+        if (key.empty()) return;
+        QSignalBlocker b(var_val_spin_);
+        var_val_spin_->setValue(state_.GetVar(key));
+    });
+    connect(quest_combo_, &QComboBox::currentTextChanged, this, [this](const QString& text) {
+        const std::string key = util::ToLowerTrimmed(text.toStdString());
+        if (key.empty()) return;
+        if (const auto* q = state_.FindQuest(key)) {
+            QSignalBlocker b1(quest_stage_spin_);
+            QSignalBlocker b2(quest_status_combo_);
+            quest_stage_spin_->setValue(q->stage);
+            const int idx = quest_status_combo_->findData(static_cast<int>(q->status));
+            if (idx >= 0) quest_status_combo_->setCurrentIndex(idx);
+        }
+    });
+
     connect(discovered_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString kind = item->data(Qt::UserRole).toString();
-        const QString key = item->data(Qt::UserRole + 1).toString();
+        const std::string key = item->data(Qt::UserRole + 1).toString().toStdString();
+        if (key.empty()) return;
+
         if (kind == "flag") {
-            const std::string k = key.toStdString();
-            state_.SetFlag(k, !state_.GetFlag(k));
-        } else if (kind == "npc") {
-            const std::string k = key.toStdString();
-            const auto* st = state_.FindNpc(k);
-            state_.SetNpcDead(k, !(st && st->dead));
+            state_.SetFlag(key, !state_.GetFlag(key));
         } else if (kind == "var") {
-            const std::string k = key.toStdString();
-            state_.AddVar(k, 1);
+            state_.AddVar(key, 1);
+            if (util::EqualsIgnoreCase(var_combo_->currentText().toStdString(), key)) {
+                QSignalBlocker b(var_val_spin_);
+                var_val_spin_->setValue(state_.GetVar(key));
+            }
+        } else if (kind == "item") {
+            state_.AddItem(key, 1);
+        } else if (kind == "quest") {
+            const auto* q = state_.FindQuest(key);
+            const int next_stage = (q && q->status != rpg::RpgQuestStatus::Inactive) ? (q->stage + 1) : 1;
+            const auto next_status = (q && q->status != rpg::RpgQuestStatus::Inactive)
+                                         ? q->status
+                                         : rpg::RpgQuestStatus::Active;
+            state_.SetQuest(key, next_stage, next_status);
+        } else if (kind == "npc") {
+            const auto* st = state_.FindNpc(key);
+            state_.SetNpcDead(key, !(st && st->dead));
         } else {
             return;
         }
-        if (!enable_check_->isChecked()) {
-            QSignalBlocker b(enable_check_);
-            enable_check_->setChecked(true);
-        }
+
+        EnsureSimulationEnabled(enable_check_);
         RebuildDiscoveredList();
         RefreshStateSummary();
         emit simulationChanged();
@@ -291,6 +355,34 @@ void WorldStateSimDock::RebuildDiscoveredList() {
         }
     }
 
+    for (const auto& it_id : discovered_items_) {
+        const int cnt = state_.GetItemCount(it_id);
+        auto* item = new QListWidgetItem(
+            QString("item:%1 x%2  (dbl-click +1)").arg(QString::fromStdString(it_id)).arg(cnt),
+            discovered_list_);
+        item->setData(Qt::UserRole, "item");
+        item->setData(Qt::UserRole + 1, QString::fromStdString(it_id));
+        if (cnt > 0) {
+            item->setForeground(QColor(253, 224, 71));
+        }
+    }
+
+    for (const auto& qid : discovered_quests_) {
+        const auto* q = state_.FindQuest(qid);
+        const int stage = q ? q->stage : 0;
+        const auto status = q ? q->status : rpg::RpgQuestStatus::Inactive;
+        auto* item = new QListWidgetItem(
+            QString("[%1] quest:%2 #%3  (dbl-click +1)")
+                .arg(QuestStatusShortLabel(status), QString::fromStdString(qid))
+                .arg(stage),
+            discovered_list_);
+        item->setData(Qt::UserRole, "quest");
+        item->setData(Qt::UserRole + 1, QString::fromStdString(qid));
+        if (status != rpg::RpgQuestStatus::Inactive) {
+            item->setForeground(QColor(196, 181, 253));
+        }
+    }
+
     for (const auto& n : discovered_npcs_) {
         const auto* st = state_.FindNpc(n);
         const bool dead = st && st->dead;
@@ -316,12 +408,27 @@ void WorldStateSimDock::RefreshStateSummary() {
         stats_label_->setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;");
     }
 
+    // Синхронизируем пресет фазы с текущими переменными
+    {
+        const int sp = state_.GetVar("sector_phase");
+        const int ph = state_.GetVar("phase");
+        const int target_data = (sp == ph && sp >= 0 && sp <= 3) ? sp : -1;
+        const int combo_idx = phase_combo_->findData(target_data);
+        if (combo_idx >= 0 && phase_combo_->currentIndex() != combo_idx) {
+            QSignalBlocker b(phase_combo_);
+            phase_combo_->setCurrentIndex(combo_idx);
+        }
+    }
+
     QStringList parts;
     for (const auto& [k, v] : state_.Flags()) {
         if (v) parts.push_back(QString("flag:%1").arg(QString::fromStdString(k)));
     }
     for (const auto& [k, v] : state_.Vars()) {
         if (v != 0) parts.push_back(QString("%1=%2").arg(QString::fromStdString(k)).arg(v));
+    }
+    for (const auto& [k, v] : state_.Inventory()) {
+        if (v != 0) parts.push_back(QString("item:%1x%2").arg(QString::fromStdString(k)).arg(v));
     }
     for (const auto& [k, q] : state_.Quests()) {
         if (q.status != rpg::RpgQuestStatus::Inactive) {
@@ -343,10 +450,7 @@ void WorldStateSimDock::OnPhasePresetChanged(int combo_index) {
 
     state_.SetVar("sector_phase", phase);
     state_.SetVar("phase", phase);
-    if (!enable_check_->isChecked()) {
-        QSignalBlocker b(enable_check_);
-        enable_check_->setChecked(true);
-    }
+    EnsureSimulationEnabled(enable_check_);
     RebuildDiscoveredList();
     RefreshStateSummary();
     emit simulationChanged();
@@ -356,10 +460,7 @@ void WorldStateSimDock::OnToggleFlag() {
     const std::string key = util::ToLowerTrimmed(flag_combo_->currentText().toStdString());
     if (key.empty()) return;
     state_.SetFlag(key, !state_.GetFlag(key));
-    if (!enable_check_->isChecked()) {
-        QSignalBlocker b(enable_check_);
-        enable_check_->setChecked(true);
-    }
+    EnsureSimulationEnabled(enable_check_);
     RebuildDiscoveredList();
     RefreshStateSummary();
     emit simulationChanged();
@@ -369,10 +470,7 @@ void WorldStateSimDock::OnSetVar() {
     const std::string key = util::ToLowerTrimmed(var_combo_->currentText().toStdString());
     if (key.empty()) return;
     state_.SetVar(key, var_val_spin_->value());
-    if (!enable_check_->isChecked()) {
-        QSignalBlocker b(enable_check_);
-        enable_check_->setChecked(true);
-    }
+    EnsureSimulationEnabled(enable_check_);
     RebuildDiscoveredList();
     RefreshStateSummary();
     emit simulationChanged();
@@ -383,10 +481,7 @@ void WorldStateSimDock::OnSetQuestStage() {
     if (key.empty()) return;
     const auto st = static_cast<rpg::RpgQuestStatus>(quest_status_combo_->currentData().toInt());
     state_.SetQuest(key, quest_stage_spin_->value(), st);
-    if (!enable_check_->isChecked()) {
-        QSignalBlocker b(enable_check_);
-        enable_check_->setChecked(true);
-    }
+    EnsureSimulationEnabled(enable_check_);
     RebuildDiscoveredList();
     RefreshStateSummary();
     emit simulationChanged();
@@ -397,10 +492,7 @@ void WorldStateSimDock::OnToggleNpcDead() {
     if (key.empty()) return;
     const auto* st = state_.FindNpc(key);
     state_.SetNpcDead(key, !(st && st->dead));
-    if (!enable_check_->isChecked()) {
-        QSignalBlocker b(enable_check_);
-        enable_check_->setChecked(true);
-    }
+    EnsureSimulationEnabled(enable_check_);
     RebuildDiscoveredList();
     RefreshStateSummary();
     emit simulationChanged();

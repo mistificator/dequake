@@ -3,6 +3,7 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 
@@ -13,11 +14,14 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QFrame>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QVBoxLayout>
 
 namespace dequake::app {
@@ -74,6 +78,28 @@ QString DescribeSkinVariant(const models::ActorSkinVariant& v) {
     }
 
     return parts.isEmpty() ? QString("base atlas copy") : parts.join(" | ");
+}
+
+QSpinBox* MakeTableSpinBox(QWidget* parent, int min_v, int max_v, int init_v, int min_width = 80) {
+    auto* sp = new QSpinBox(parent);
+    sp->setRange(min_v, max_v);
+    sp->setValue(init_v);
+    sp->setMinimumWidth(min_width);
+    sp->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    sp->setAccelerated(true);
+    return sp;
+}
+
+QDoubleSpinBox* MakeTintSpinBox(QWidget* parent, double min_v, double max_v, double init_v) {
+    auto* sp = new QDoubleSpinBox(parent);
+    sp->setRange(min_v, max_v);
+    sp->setSingleStep(0.05);
+    sp->setDecimals(2);
+    sp->setValue(init_v);
+    sp->setMinimumWidth(88);
+    sp->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    sp->setAccelerated(true);
+    return sp;
 }
 
 } // namespace
@@ -133,22 +159,22 @@ void ActorBakePanel::BuildUi() {
     skin_format_combo_->setToolTip("PNG is ~10x smaller and natively supported in Remaster, Q2RTX, Q2PRO and Yamagi");
     cfg_form->addRow("Skin:", skin_format_combo_);
 
-    auto* tex_row = new QHBoxLayout();
     atlas_size_combo_ = new QComboBox(cfg_group);
     atlas_size_combo_->addItem("512 x 512", 512);
     atlas_size_combo_->addItem("1024 x 1024", 1024);
     atlas_size_combo_->addItem("2048 x 2048", 2048);
     atlas_size_combo_->setCurrentIndex(1);
-    tex_row->addWidget(atlas_size_combo_, 1);
+    cfg_form->addRow("Atlas:", atlas_size_combo_);
 
-    tex_row->addWidget(new QLabel("Max V:", cfg_group));
     max_verts_spin_ = new QSpinBox(cfg_group);
     max_verts_spin_->setRange(256, models::ActorBakeRecipe::kMd2MaxVertices);
     max_verts_spin_->setSingleStep(128);
     max_verts_spin_->setValue(models::ActorBakeRecipe::kMd2MaxVertices);
+    max_verts_spin_->setMinimumWidth(112);
+    max_verts_spin_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    max_verts_spin_->setAccelerated(true);
     max_verts_spin_->setToolTip("Classic MD2 hard limit is 2048 vertices (higher meshes will be decimated on bake)");
-    tex_row->addWidget(max_verts_spin_);
-    cfg_form->addRow("Atlas:", tex_row);
+    cfg_form->addRow("Max MD2 V:", max_verts_spin_);
 
     export_md5_check_ = new QCheckBox("Also bake MD5 (.md5mesh + .md5anim)", cfg_group);
     export_md5_check_->setChecked(true);
@@ -197,7 +223,8 @@ void ActorBakePanel::BuildUi() {
     add_tint_skin_btn_ = new QPushButton("+ Tint...", skins_group);
     add_tint_skin_btn_->setToolTip("Add color-graded skin variant with live 3D preview");
     remove_skin_btn_ = new QPushButton("Del", skins_group);
-    remove_skin_btn_->setFixedWidth(40);
+    remove_skin_btn_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    remove_skin_btn_->setEnabled(false);
     skin_btns->addWidget(add_current_skin_btn_, 1);
     skin_btns->addWidget(add_tint_skin_btn_, 1);
     skin_btns->addWidget(remove_skin_btn_);
@@ -220,13 +247,13 @@ void ActorBakePanel::BuildUi() {
     anim_table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     anim_table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     anim_table_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
-    anim_table_->setColumnWidth(5, 30);
-    anim_table_->setMinimumHeight(248);
+    anim_table_->setColumnWidth(5, 34);
+    anim_table_->setMinimumHeight(272);
 
     for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
         const auto slot = static_cast<models::ActorAnimSlot>(i);
         const int r = static_cast<int>(i);
-        anim_table_->setRowHeight(r, 28);
+        anim_table_->setRowHeight(r, 30);
 
         auto* state_item = new QTableWidgetItem(ToQString(models::ActorAnimSlotLabel(slot)));
         anim_table_->setItem(r, 0, state_item);
@@ -241,31 +268,25 @@ void ActorBakePanel::BuildUi() {
         upper_cb->setMinimumContentsLength(8);
         anim_table_->setCellWidget(r, 2, upper_cb);
 
-        auto* frames_sp = new QSpinBox(anim_table_);
-        frames_sp->setRange(0, 64);
-        frames_sp->setValue(models::DefaultFrameCountForSlot(slot));
-        frames_sp->setFixedWidth(46);
+        auto* frames_sp = MakeTableSpinBox(anim_table_, 0, 64, models::DefaultFrameCountForSlot(slot), 80);
+        frames_sp->setToolTip("Number of frames to sample for this state");
         anim_table_->setCellWidget(r, 3, frames_sp);
 
-        auto* fps_sp = new QSpinBox(anim_table_);
-        fps_sp->setRange(1, 30);
-        fps_sp->setValue(10);
-        fps_sp->setFixedWidth(44);
+        auto* fps_sp = MakeTableSpinBox(anim_table_, 1, 30, 10, 80);
         fps_sp->setToolTip("Playback speed in Quake II (frames per second)");
         anim_table_->setCellWidget(r, 4, fps_sp);
 
         auto* prev_btn = new QPushButton(QString::fromUtf8("▶"), anim_table_);
-        prev_btn->setFixedSize(26, 22);
+        prev_btn->setFixedSize(28, 24);
         prev_btn->setToolTip("Preview this animation state in 3D viewport");
         anim_table_->setCellWidget(r, 5, prev_btn);
 
         rows_[i] = RowUi{ prim_cb, upper_cb, frames_sp, fps_sp, prev_btn };
 
         connect(prim_cb, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
-        connect(frames_sp, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
-            const int atk_frames = rows_[static_cast<std::size_t>(models::ActorAnimSlot::Attack)].frames_spin->value();
-            if (attack_fire_frame_spin_) {
-                attack_fire_frame_spin_->setMaximum(std::max(0, atk_frames - 1));
+        connect(frames_sp, QOverload<int>::of(&QSpinBox::valueChanged), this, [this, slot](int val) {
+            if (slot == models::ActorAnimSlot::Attack && attack_fire_frame_spin_) {
+                attack_fire_frame_spin_->setMaximum(std::max(0, val - 1));
             }
             RefreshBudgetSummary();
         });
@@ -280,6 +301,8 @@ void ActorBakePanel::BuildUi() {
     attack_fire_frame_spin_ = new QSpinBox(anim_group);
     attack_fire_frame_spin_->setRange(0, 63);
     attack_fire_frame_spin_->setValue(2);
+    attack_fire_frame_spin_->setMinimumWidth(86);
+    attack_fire_frame_spin_->setAccelerated(true);
     attack_fire_frame_spin_->setToolTip("Relative frame index inside Attack clip where weapon fires");
     fire_row->addWidget(attack_fire_frame_spin_);
 
@@ -324,8 +347,10 @@ void ActorBakePanel::BuildUi() {
 
     connect(skin_variants_table_, &QTableWidget::itemSelectionChanged, this, [this]() {
         const auto items = skin_variants_table_->selectedItems();
-        if (!items.isEmpty()) {
-            EmitPreviewForRow(items.first()->row());
+        const int row = items.isEmpty() ? -1 : items.first()->row();
+        remove_skin_btn_->setEnabled(stats_.has_primary && row > 0);
+        if (row >= 0) {
+            EmitPreviewForRow(row);
         }
     });
     connect(skin_variants_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
@@ -425,6 +450,7 @@ void ActorBakePanel::RebuildSkinVariantsTable(int select_row) {
 
     const int clamped = std::clamp(select_row, 0, skin_variants_table_->rowCount() - 1);
     skin_variants_table_->selectRow(clamped);
+    remove_skin_btn_->setEnabled(stats_.has_primary && clamped > 0);
 }
 
 void ActorBakePanel::EmitPreviewForRow(int row) {
@@ -468,9 +494,12 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
 
     QDialog dlg(this);
     dlg.setWindowTitle(is_edit ? "Edit Skin Variant Tint" : "Add Tinted Skin Variant");
+    dlg.setMinimumWidth(420);
     auto* form = new QFormLayout(&dlg);
+    form->setSpacing(6);
 
     auto* preset_combo = new QComboBox(&dlg);
+    preset_combo->addItem("— Choose preset —");
     preset_combo->addItem("Red Guard (faction)");
     preset_combo->addItem("Blue Officer (faction)");
     preset_combo->addItem("Olive Recon");
@@ -478,40 +507,38 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
     preset_combo->addItem("Stealth Dark");
     preset_combo->addItem("Medic White / Silver");
     preset_combo->addItem("Wounded / Desaturated");
+    if (!is_edit) {
+        preset_combo->setCurrentIndex(1);
+    }
     form->addRow("Preset:", preset_combo);
 
     auto* name_edit = new QLineEdit(QString::fromStdString(initial.name), &dlg);
     form->addRow("Skin Name:", name_edit);
 
-    auto* r_spin = new QDoubleSpinBox(&dlg);
-    auto* g_spin = new QDoubleSpinBox(&dlg);
-    auto* b_spin = new QDoubleSpinBox(&dlg);
-    for (auto* sp : { r_spin, g_spin, b_spin }) {
-        sp->setRange(0.10, 2.00);
-        sp->setSingleStep(0.05);
-        sp->setDecimals(2);
-    }
-    r_spin->setValue(initial.tint_rgb.r);
-    g_spin->setValue(initial.tint_rgb.g);
-    b_spin->setValue(initial.tint_rgb.b);
-
-    auto* rgb_row = new QHBoxLayout();
-    rgb_row->addWidget(new QLabel("R:", &dlg));
-    rgb_row->addWidget(r_spin);
-    rgb_row->addWidget(new QLabel("G:", &dlg));
-    rgb_row->addWidget(g_spin);
-    rgb_row->addWidget(new QLabel("B:", &dlg));
-    rgb_row->addWidget(b_spin);
+    auto* r_spin = MakeTintSpinBox(&dlg, 0.10, 2.00, initial.tint_rgb.r);
+    auto* g_spin = MakeTintSpinBox(&dlg, 0.10, 2.00, initial.tint_rgb.g);
+    auto* b_spin = MakeTintSpinBox(&dlg, 0.10, 2.00, initial.tint_rgb.b);
+    auto* sat_spin = MakeTintSpinBox(&dlg, 0.00, 2.00, initial.saturation);
     auto* pick_btn = new QPushButton("Color...", &dlg);
-    rgb_row->addWidget(pick_btn);
-    form->addRow("Tint RGB:", rgb_row);
 
-    auto* sat_spin = new QDoubleSpinBox(&dlg);
-    sat_spin->setRange(0.0, 2.0);
-    sat_spin->setSingleStep(0.05);
-    sat_spin->setDecimals(2);
-    sat_spin->setValue(initial.saturation);
-    form->addRow("Saturation:", sat_spin);
+    auto* grade_grid = new QGridLayout();
+    grade_grid->setHorizontalSpacing(4);
+    grade_grid->setVerticalSpacing(4);
+    grade_grid->addWidget(new QLabel("R:", &dlg), 0, 0);
+    grade_grid->addWidget(r_spin, 0, 1);
+    grade_grid->addWidget(new QLabel("G:", &dlg), 0, 2);
+    grade_grid->addWidget(g_spin, 0, 3);
+    grade_grid->addWidget(new QLabel("B:", &dlg), 0, 4);
+    grade_grid->addWidget(b_spin, 0, 5);
+
+    grade_grid->addWidget(new QLabel("Sat:", &dlg), 1, 0);
+    grade_grid->addWidget(sat_spin, 1, 1);
+    grade_grid->addWidget(pick_btn, 1, 2, 1, 4);
+
+    grade_grid->setColumnStretch(1, 1);
+    grade_grid->setColumnStretch(3, 1);
+    grade_grid->setColumnStretch(5, 1);
+    form->addRow("Grading:", grade_grid);
 
     auto emit_live_preview = [&]() {
         models::ActorSkinVariant live = initial;
@@ -526,7 +553,7 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
 
     connect(preset_combo, &QComboBox::activated, &dlg, [&](int idx) {
         struct Preset { const char* name; float r, g, b, sat; };
-        static constexpr Preset kPresets[] = {
+        static constexpr std::array<Preset, 7> kPresets = {{
             { "red_guard",    1.25f, 0.72f, 0.70f, 1.05f },
             { "blue_officer", 0.72f, 0.88f, 1.30f, 1.05f },
             { "olive_recon",  0.86f, 1.12f, 0.76f, 0.95f },
@@ -534,14 +561,21 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
             { "stealth",      0.58f, 0.62f, 0.68f, 0.55f },
             { "medic",        1.22f, 1.24f, 1.28f, 0.45f },
             { "wounded",      1.05f, 0.78f, 0.76f, 0.55f }
-        };
-        if (idx >= 0 && idx < static_cast<int>(std::size(kPresets))) {
-            const auto& p = kPresets[idx];
+        }};
+        const int p_idx = idx - 1;
+        if (p_idx >= 0 && static_cast<std::size_t>(p_idx) < kPresets.size()) {
+            const auto& p = kPresets[static_cast<std::size_t>(p_idx)];
             name_edit->setText(p.name);
-            r_spin->setValue(p.r);
-            g_spin->setValue(p.g);
-            b_spin->setValue(p.b);
-            sat_spin->setValue(p.sat);
+            {
+                QSignalBlocker b1(r_spin);
+                QSignalBlocker b2(g_spin);
+                QSignalBlocker b3(b_spin);
+                QSignalBlocker b4(sat_spin);
+                r_spin->setValue(p.r);
+                g_spin->setValue(p.g);
+                b_spin->setValue(p.b);
+                sat_spin->setValue(p.sat);
+            }
             emit_live_preview();
         }
     });
@@ -558,9 +592,15 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
             std::clamp(static_cast<int>(std::lround(b_spin->value() * 180.0)), 0, 255));
         const QColor chosen = QColorDialog::getColor(init, &dlg, "Choose Skin Tint Color");
         if (chosen.isValid()) {
-            r_spin->setValue(std::clamp(chosen.redF() * 1.4, 0.15, 2.0));
-            g_spin->setValue(std::clamp(chosen.greenF() * 1.4, 0.15, 2.0));
-            b_spin->setValue(std::clamp(chosen.blueF() * 1.4, 0.15, 2.0));
+            {
+                QSignalBlocker b1(r_spin);
+                QSignalBlocker b2(g_spin);
+                QSignalBlocker b3(b_spin);
+                r_spin->setValue(std::clamp(chosen.redF() * 1.4, 0.15, 2.0));
+                g_spin->setValue(std::clamp(chosen.greenF() * 1.4, 0.15, 2.0));
+                b_spin->setValue(std::clamp(chosen.blueF() * 1.4, 0.15, 2.0));
+            }
+            emit_live_preview();
         }
     });
 
@@ -581,6 +621,9 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
         var.saturation = static_cast<float>(sat_spin->value());
 
         if (is_edit) {
+            if (var.name.empty()) {
+                var.name = "skin_" + std::to_string(edit_variant_index + 1);
+            }
             skin_variants_[static_cast<std::size_t>(edit_variant_index)] = std::move(var);
             const int row = edit_variant_index + 1;
             RebuildSkinVariantsTable(row);
@@ -629,7 +672,7 @@ void ActorBakePanel::UpdateSceneContext(
     use_current_frame_btn_->setEnabled(has_model);
     add_current_skin_btn_->setEnabled(has_model);
     add_tint_skin_btn_->setEnabled(has_model);
-    remove_skin_btn_->setEnabled(has_model);
+    remove_skin_btn_->setEnabled(has_model && skin_variants_table_->currentRow() > 0);
     save_recipe_btn_->setEnabled(has_model);
     render_portrait_btn_->setEnabled(has_model);
     bake_md2_btn_->setEnabled(has_model);
@@ -692,8 +735,9 @@ void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
     const auto& atk = recipe.anims[static_cast<std::size_t>(models::ActorAnimSlot::Attack)];
     {
         QSignalBlocker bf(attack_fire_frame_spin_);
-        attack_fire_frame_spin_->setMaximum(std::max(0, atk.target_frames - 1));
-        attack_fire_frame_spin_->setValue(std::clamp(atk.fire_frame, 0, std::max(0, atk.target_frames - 1)));
+        const int max_f = std::max(0, atk.target_frames - 1);
+        attack_fire_frame_spin_->setMaximum(max_f);
+        attack_fire_frame_spin_->setValue(std::clamp(atk.fire_frame, 0, max_f));
     }
 
     RefreshBudgetSummary();

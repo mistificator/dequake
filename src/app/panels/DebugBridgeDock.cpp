@@ -1,13 +1,14 @@
 #include "DebugBridgeDock.hpp"
-#include "util/StringUtil.hpp"
 
-#include <algorithm>
+#include <array>
 #include <locale>
 #include <sstream>
 
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QTime>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -19,14 +20,15 @@ namespace dequake::app {
 namespace {
 
 bool IsRawProtocolCommand(const QString& trimmed) {
-    const QString upper = trimmed.toUpper();
-    static const char* kPrefixes[] = {
-        "PING", "STATUS", "GET_POS", "TP ", "RELOAD", "RELOAD_IN_PLACE",
-        "HUD", "HUD_GET", "TALK ", "RPG", "RPG_STATE", "CMD "
+    const int sep = trimmed.indexOf(' ');
+    const QString verb = (sep > 0 ? trimmed.left(sep) : trimmed).toUpper();
+
+    static constexpr std::array<const char*, 12> kProtocolVerbs = {
+        "PING", "STATUS", "GET_POS", "TP", "RELOAD", "RELOAD_IN_PLACE",
+        "HUD", "HUD_GET", "TALK", "RPG", "RPG_STATE", "CMD"
     };
-    for (const char* p : kPrefixes) {
-        const QString qp = QString::fromLatin1(p);
-        if (upper == qp || upper.startsWith(qp)) {
+    for (const char* p : kProtocolVerbs) {
+        if (verb == QLatin1String(p)) {
             return true;
         }
     }
@@ -74,20 +76,26 @@ void DebugBridgeDock::BuildUi() {
 
     // 1. Строка подключения
     auto* conn_row = new QHBoxLayout();
+    conn_row->setSpacing(6);
+
     conn_row->addWidget(new QLabel("Host:", body));
     host_edit_ = new QLineEdit("127.0.0.1", body);
-    host_edit_->setFixedWidth(100);
+    host_edit_->setMinimumWidth(110);
+    host_edit_->setMaximumWidth(160);
     conn_row->addWidget(host_edit_);
 
     conn_row->addWidget(new QLabel("Port:", body));
     port_spin_ = new QSpinBox(body);
     port_spin_->setRange(1, 65535);
     port_spin_->setValue(27980);
-    port_spin_->setFixedWidth(68);
+    port_spin_->setMinimumWidth(112);
+    port_spin_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    port_spin_->setAccelerated(true);
     conn_row->addWidget(port_spin_);
 
     connect_btn_ = new QPushButton("Connect", body);
-    connect_btn_->setFixedWidth(84);
+    connect_btn_->setMinimumWidth(92);
+    connect_btn_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
     conn_row->addWidget(connect_btn_);
 
     conn_status_label_ = new QLabel("Disconnected", body);
@@ -95,6 +103,7 @@ void DebugBridgeDock::BuildUi() {
     conn_row->addWidget(conn_status_label_);
 
     live_info_label_ = new QLabel("", body);
+    live_info_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     live_info_label_->setStyleSheet("color: #cbd5e1; font-family: Consolas, monospace; font-size: 11px;");
     conn_row->addWidget(live_info_label_, 1);
     root->addLayout(conn_row);
@@ -116,65 +125,74 @@ void DebugBridgeDock::BuildUi() {
     in_place_check_->setChecked(true);
     chk_row->addWidget(auto_reload_check_);
     chk_row->addWidget(in_place_check_);
+    chk_row->addStretch(1);
     reload_lay->addLayout(chk_row);
 
-    auto* rbtn_row = new QHBoxLayout();
+    auto* rbtn_grid = new QGridLayout();
+    rbtn_grid->setHorizontalSpacing(4);
+    rbtn_grid->setVerticalSpacing(4);
+
     reload_btn_ = new QPushButton("Reload Map", reload_box);
     reload_in_place_btn_ = new QPushButton("Reload In-Place", reload_box);
     tp_to_cam_btn_ = new QPushButton("TP Player -> Cam", reload_box);
     tp_to_cam_btn_->setToolTip("Teleport Quake II player to current Map Viewer camera pose");
     cam_to_player_btn_ = new QPushButton("Cam -> Player", reload_box);
     cam_to_player_btn_->setToolTip("Move Map Viewer camera to current Quake II player pose");
-    rbtn_row->addWidget(reload_btn_);
-    rbtn_row->addWidget(reload_in_place_btn_);
-    rbtn_row->addWidget(tp_to_cam_btn_);
-    rbtn_row->addWidget(cam_to_player_btn_);
-    reload_lay->addLayout(rbtn_row);
-    controls_row->addWidget(reload_box, 3);
+
+    rbtn_grid->addWidget(reload_btn_, 0, 0);
+    rbtn_grid->addWidget(reload_in_place_btn_, 0, 1);
+    rbtn_grid->addWidget(tp_to_cam_btn_, 1, 0);
+    rbtn_grid->addWidget(cam_to_player_btn_, 1, 1);
+    reload_lay->addLayout(rbtn_grid);
+    controls_row->addWidget(reload_box, 1);
 
     // Блок HUD & RPG
     auto* hud_box = new QGroupBox("HUD Profile & Live RPG", body);
-    auto* hud_lay = new QVBoxLayout(hud_box);
-    hud_lay->setContentsMargins(6, 4, 6, 4);
-    hud_lay->setSpacing(4);
+    auto* hud_grid = new QGridLayout(hud_box);
+    hud_grid->setContentsMargins(6, 4, 6, 4);
+    hud_grid->setHorizontalSpacing(4);
+    hud_grid->setVerticalSpacing(4);
 
-    auto* hud_row = new QHBoxLayout();
-    hud_row->addWidget(new QLabel("HUD:", hud_box));
     hud_combo_ = new QComboBox(hud_box);
     hud_combo_->setEditable(true);
     hud_combo_->setInsertPolicy(QComboBox::NoInsert);
+    hud_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    hud_combo_->setMinimumContentsLength(8);
     hud_combo_->addItems({ "default", "strogg", "minimal", "hidden" });
     hud_combo_->setToolTip("Built-in HUD profiles or custom <mod>/hud/<name>.hud.json");
-    hud_row->addWidget(hud_combo_, 1);
+
     apply_hud_btn_ = new QPushButton("Apply", hud_box);
-    apply_hud_btn_->setFixedWidth(54);
-    hud_row->addWidget(apply_hud_btn_);
     add_stroyent_btn_ = new QPushButton("+25 Stroyent", hud_box);
     add_stroyent_btn_->setToolTip("Adds 25 to var:stroyent (visible on Strogg HUD)");
-    hud_row->addWidget(add_stroyent_btn_);
-    hud_lay->addLayout(hud_row);
 
-    auto* talk_row = new QHBoxLayout();
-    talk_row->addWidget(new QLabel("Talk:", hud_box));
+    hud_grid->addWidget(new QLabel("HUD:", hud_box), 0, 0);
+    hud_grid->addWidget(hud_combo_, 0, 1);
+    hud_grid->addWidget(apply_hud_btn_, 0, 2);
+    hud_grid->addWidget(add_stroyent_btn_, 0, 3);
+
     talk_combo_ = new QComboBox(hud_box);
     talk_combo_->setEditable(true);
     talk_combo_->setInsertPolicy(QComboBox::NoInsert);
-    talk_row->addWidget(talk_combo_, 1);
-    talk_btn_ = new QPushButton("Open", hud_box);
-    talk_btn_->setFixedWidth(54);
-    talk_row->addWidget(talk_btn_);
-    rpg_status_btn_ = new QPushButton("RPG Status", hud_box);
-    talk_row->addWidget(rpg_status_btn_);
-    hud_lay->addLayout(talk_row);
+    talk_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    talk_combo_->setMinimumContentsLength(8);
 
-    controls_row->addWidget(hud_box, 3);
+    talk_btn_ = new QPushButton("Open", hud_box);
+    rpg_status_btn_ = new QPushButton("RPG Status", hud_box);
+
+    hud_grid->addWidget(new QLabel("Talk:", hud_box), 1, 0);
+    hud_grid->addWidget(talk_combo_, 1, 1);
+    hud_grid->addWidget(talk_btn_, 1, 2);
+    hud_grid->addWidget(rpg_status_btn_, 1, 3);
+    hud_grid->setColumnStretch(1, 1);
+
+    controls_row->addWidget(hud_box, 1);
     root->addLayout(controls_row);
 
     // 3. Живая консоль и лог ответов
     console_log_ = new QPlainTextEdit(body);
     console_log_->setReadOnly(true);
     console_log_->setMaximumBlockCount(300);
-    console_log_->setMaximumHeight(110);
+    console_log_->setMinimumHeight(72);
     console_log_->setStyleSheet("font-family: Consolas, monospace; font-size: 11px;");
     root->addWidget(console_log_, 1);
 
@@ -185,9 +203,7 @@ void DebugBridgeDock::BuildUi() {
     cmd_row->addWidget(cmd_edit_, 1);
 
     send_btn_ = new QPushButton("Send", body);
-    send_btn_->setFixedWidth(64);
     auto* clear_btn = new QPushButton("Clear", body);
-    clear_btn->setFixedWidth(54);
     cmd_row->addWidget(send_btn_);
     cmd_row->addWidget(clear_btn);
     root->addLayout(cmd_row);
@@ -196,6 +212,7 @@ void DebugBridgeDock::BuildUi() {
 
     // Сигналы
     connect(connect_btn_, &QPushButton::clicked, this, &DebugBridgeDock::OnToggleConnect);
+    connect(host_edit_, &QLineEdit::returnPressed, this, &DebugBridgeDock::OnToggleConnect);
     connect(reload_btn_, &QPushButton::clicked, this, [this]() {
         SendTracked("RELOAD", RequestTag::ConsoleLog);
     });
@@ -208,7 +225,13 @@ void DebugBridgeDock::BuildUi() {
         SendTracked("GET_POS", RequestTag::GetPosForCamera, false);
     });
     connect(apply_hud_btn_, &QPushButton::clicked, this, &DebugBridgeDock::OnApplyHudProfile);
+    if (auto* le = hud_combo_->lineEdit()) {
+        connect(le, &QLineEdit::returnPressed, this, &DebugBridgeDock::OnApplyHudProfile);
+    }
     connect(talk_btn_, &QPushButton::clicked, this, &DebugBridgeDock::OnOpenDialogueInGame);
+    if (auto* le = talk_combo_->lineEdit()) {
+        connect(le, &QLineEdit::returnPressed, this, &DebugBridgeDock::OnOpenDialogueInGame);
+    }
     connect(add_stroyent_btn_, &QPushButton::clicked, this, [this]() {
         SendTracked("RPG addvar stroyent 25", RequestTag::ConsoleLog);
     });
@@ -352,7 +375,7 @@ void DebugBridgeDock::OnSendConsoleInput() {
 
 void DebugBridgeDock::OnApplyHudProfile() {
     const QString profile = hud_combo_->currentText().trimmed();
-    if (profile.isEmpty()) {
+    if (profile.isEmpty() || !client_.IsConnected()) {
         return;
     }
     SendTracked("HUD " + profile, RequestTag::ConsoleLog);
@@ -360,7 +383,7 @@ void DebugBridgeDock::OnApplyHudProfile() {
 
 void DebugBridgeDock::OnOpenDialogueInGame() {
     const QString dlg_id = talk_combo_->currentText().trimmed();
-    if (dlg_id.isEmpty()) {
+    if (dlg_id.isEmpty() || !client_.IsConnected()) {
         return;
     }
     SendTracked("TALK " + dlg_id, RequestTag::ConsoleLog);
@@ -439,7 +462,8 @@ void DebugBridgeDock::OnSocketLine(const QString& line) {
             float x = 0.0f, y = 0.0f, z = 0.0f, yaw = 0.0f, pitch = 0.0f;
             if (iss >> x >> y >> z >> yaw >> pitch) {
                 emit moveCameraToPlayerRequested(x, y, z, yaw, pitch);
-                AppendLog(QString("Synced camera to player (%1, %2, %3)").arg(x, 0, 'f', 0).arg(y, 0, 'f', 0).arg(z, 0, 'f', 0));
+                AppendLog(QString("Synced camera to player (%1, %2, %3)")
+                              .arg(x, 0, 'f', 0).arg(y, 0, 'f', 0).arg(z, 0, 'f', 0));
                 return;
             }
         }

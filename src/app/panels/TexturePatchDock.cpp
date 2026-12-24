@@ -16,6 +16,7 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -50,10 +51,10 @@ int FormatPriority(std::string_view vpath) noexcept {
 
 const char* LayerBadgeText(patches::TexturePatchLayer layer) noexcept {
     switch (layer) {
-        case patches::TexturePatchLayer::GlobalRemap:  return "Global Remap";
-        case patches::TexturePatchLayer::MapRemap:     return "Map Remap";
-        case patches::TexturePatchLayer::FaceOverride: return "Face Override";
-        default:                                       return "Original";
+    case patches::TexturePatchLayer::GlobalRemap:  return "Global Remap";
+    case patches::TexturePatchLayer::MapRemap:     return "Map Remap";
+    case patches::TexturePatchLayer::FaceOverride: return "Face Override";
+    default:                                       return "Original";
     }
 }
 
@@ -92,13 +93,15 @@ void ApplyPreviewGrade(
     }
 }
 
-QDoubleSpinBox* MakeGradeSpin(QWidget* parent, double min_v, double max_v, double init_v) {
+QDoubleSpinBox* MakeGradeSpin(QWidget* parent, double min_v, double max_v, double init_v, int min_width = 82) {
     auto* sp = new QDoubleSpinBox(parent);
     sp->setRange(min_v, max_v);
     sp->setSingleStep(0.05);
     sp->setDecimals(2);
     sp->setValue(init_v);
-    sp->setFixedWidth(56);
+    sp->setMinimumWidth(min_width);
+    sp->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    sp->setAccelerated(true);
     return sp;
 }
 
@@ -144,7 +147,7 @@ void TexturePatchDock::BuildUi() {
     auto* surf_box = new QGroupBox("Selected Surface (Alt+LMB on any wall)", body);
     auto* surf_lay = new QVBoxLayout(surf_box);
     surf_lay->setContentsMargins(6, 6, 6, 6);
-    surf_lay->setSpacing(5);
+    surf_lay->setSpacing(6);
 
     surface_info_label_ = new QLabel("No face or texture selected", surf_box);
     surface_info_label_->setWordWrap(true);
@@ -179,7 +182,7 @@ void TexturePatchDock::BuildUi() {
     target_tex_edit_ = new QLineEdit(surf_box);
     target_tex_edit_->setPlaceholderText("Pick below or type (e.g. e1u1/metal1_1)");
     clear_target_btn_ = new QPushButton("X", surf_box);
-    clear_target_btn_->setFixedWidth(24);
+    clear_target_btn_->setFixedWidth(28);
     clear_target_btn_->setToolTip("Clear target (keep original texture, apply only tint/UV)");
     target_edit_row->addWidget(target_tex_edit_, 1);
     target_edit_row->addWidget(clear_target_btn_);
@@ -187,56 +190,79 @@ void TexturePatchDock::BuildUi() {
     prev_row->addLayout(target_col, 1);
     surf_lay->addLayout(prev_row);
 
-    // Цветокоррекция (Tint + Saturation)
-    auto* grade_row = new QHBoxLayout();
-    grade_row->setSpacing(3);
-    grade_row->addWidget(new QLabel("RGB:", surf_box));
-    tint_r_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00);
-    tint_g_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00);
-    tint_b_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00);
-    grade_row->addWidget(tint_r_spin_);
-    grade_row->addWidget(tint_g_spin_);
-    grade_row->addWidget(tint_b_spin_);
-    grade_row->addWidget(new QLabel("Sat:", surf_box));
-    sat_spin_ = MakeGradeSpin(surf_box, 0.00, 2.00, 1.00);
-    grade_row->addWidget(sat_spin_);
-    pick_color_btn_ = new QPushButton("...", surf_box);
-    pick_color_btn_->setFixedWidth(26);
-    pick_color_btn_->setToolTip("Pick tint color");
-    reset_grade_btn_ = new QPushButton("1:1", surf_box);
-    reset_grade_btn_->setFixedWidth(32);
-    reset_grade_btn_->setToolTip("Reset RGB & saturation to neutral");
-    grade_row->addWidget(pick_color_btn_);
-    grade_row->addWidget(reset_grade_btn_);
-    surf_lay->addLayout(grade_row);
+    // Цветокоррекция (2 строки: R/G/B и Sat + кнопки, чтобы поля не сжимались в Windows 11 стиле)
+    auto* grade_grid = new QGridLayout();
+    grade_grid->setHorizontalSpacing(4);
+    grade_grid->setVerticalSpacing(4);
 
-    // UV-настройки грани (Face-only)
-    auto* uv_row = new QHBoxLayout();
-    uv_row->setSpacing(3);
-    uv_row->addWidget(new QLabel("UV Shift:", surf_box));
+    tint_r_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00, 82);
+    tint_g_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00, 82);
+    tint_b_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00, 82);
+    sat_spin_ = MakeGradeSpin(surf_box, 0.00, 2.00, 1.00, 82);
+
+    grade_grid->addWidget(new QLabel("R:", surf_box), 0, 0);
+    grade_grid->addWidget(tint_r_spin_, 0, 1);
+    grade_grid->addWidget(new QLabel("G:", surf_box), 0, 2);
+    grade_grid->addWidget(tint_g_spin_, 0, 3);
+    grade_grid->addWidget(new QLabel("B:", surf_box), 0, 4);
+    grade_grid->addWidget(tint_b_spin_, 0, 5);
+
+    grade_grid->addWidget(new QLabel("Sat:", surf_box), 1, 0);
+    grade_grid->addWidget(sat_spin_, 1, 1);
+
+    pick_color_btn_ = new QPushButton("Color...", surf_box);
+    pick_color_btn_->setToolTip("Pick tint color");
+    reset_grade_btn_ = new QPushButton("Reset 1:1", surf_box);
+    reset_grade_btn_->setToolTip("Reset RGB & saturation to neutral");
+    grade_grid->addWidget(pick_color_btn_, 1, 2, 1, 2);
+    grade_grid->addWidget(reset_grade_btn_, 1, 4, 1, 2);
+
+    grade_grid->setColumnStretch(1, 1);
+    grade_grid->setColumnStretch(3, 1);
+    grade_grid->setColumnStretch(5, 1);
+    surf_lay->addLayout(grade_grid);
+
+    // UV-настройки грани (2 строки: Shift S/T и Scale S/T + Reset)
+    auto* uv_grid = new QGridLayout();
+    uv_grid->setHorizontalSpacing(4);
+    uv_grid->setVerticalSpacing(4);
+
     shift_s_spin_ = new QDoubleSpinBox(surf_box);
     shift_s_spin_->setRange(-2048.0, 2048.0);
     shift_s_spin_->setSingleStep(4.0);
     shift_s_spin_->setDecimals(1);
-    shift_s_spin_->setFixedWidth(56);
+    shift_s_spin_->setMinimumWidth(92);
+    shift_s_spin_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    shift_s_spin_->setAccelerated(true);
+
     shift_t_spin_ = new QDoubleSpinBox(surf_box);
     shift_t_spin_->setRange(-2048.0, 2048.0);
     shift_t_spin_->setSingleStep(4.0);
     shift_t_spin_->setDecimals(1);
-    shift_t_spin_->setFixedWidth(56);
-    uv_row->addWidget(shift_s_spin_);
-    uv_row->addWidget(shift_t_spin_);
+    shift_t_spin_->setMinimumWidth(92);
+    shift_t_spin_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    shift_t_spin_->setAccelerated(true);
 
-    uv_row->addWidget(new QLabel("Scale:", surf_box));
-    scale_s_spin_ = MakeGradeSpin(surf_box, 0.10, 8.00, 1.00);
-    scale_t_spin_ = MakeGradeSpin(surf_box, 0.10, 8.00, 1.00);
-    uv_row->addWidget(scale_s_spin_);
-    uv_row->addWidget(scale_t_spin_);
-    reset_uv_btn_ = new QPushButton("Rst", surf_box);
-    reset_uv_btn_->setFixedWidth(32);
-    reset_uv_btn_->setToolTip("Reset UV shift/scale");
-    uv_row->addWidget(reset_uv_btn_);
-    surf_lay->addLayout(uv_row);
+    scale_s_spin_ = MakeGradeSpin(surf_box, 0.10, 8.00, 1.00, 92);
+    scale_t_spin_ = MakeGradeSpin(surf_box, 0.10, 8.00, 1.00, 92);
+
+    reset_uv_btn_ = new QPushButton("Reset UV", surf_box);
+    reset_uv_btn_->setToolTip("Reset UV shift and scale");
+
+    uv_grid->addWidget(new QLabel("Shift S:", surf_box), 0, 0);
+    uv_grid->addWidget(shift_s_spin_, 0, 1);
+    uv_grid->addWidget(new QLabel("T:", surf_box), 0, 2);
+    uv_grid->addWidget(shift_t_spin_, 0, 3);
+
+    uv_grid->addWidget(new QLabel("Scale S:", surf_box), 1, 0);
+    uv_grid->addWidget(scale_s_spin_, 1, 1);
+    uv_grid->addWidget(new QLabel("T:", surf_box), 1, 2);
+    uv_grid->addWidget(scale_t_spin_, 1, 3);
+    uv_grid->addWidget(reset_uv_btn_, 1, 4);
+
+    uv_grid->setColumnStretch(1, 1);
+    uv_grid->setColumnStretch(3, 1);
+    surf_lay->addLayout(uv_grid);
 
     // Кнопки применения (3 слоя) и сброса
     auto* apply_row = new QHBoxLayout();
@@ -467,7 +493,6 @@ void TexturePatchDock::RefreshVfsTextureCatalog() {
                     continue;
                 }
 
-                // Для стандартных Q2-текстур (без префикса сторонней игры) используем короткий Q2-ключ без "textures/" и расширения
                 std::string key;
                 const bool is_external_game =
                     !pref.empty() &&
@@ -479,7 +504,7 @@ void TexturePatchDock::RefreshVfsTextureCatalog() {
                 if (is_external_game) {
                     key = vpath;
                 } else {
-                    std::string_view stripped = rel.substr(9U); // убираем "textures/"
+                    std::string_view stripped = rel.substr(9U);
                     const std::size_t dot = stripped.rfind('.');
                     if (dot != std::string_view::npos) {
                         stripped = stripped.substr(0, dot);
@@ -780,8 +805,8 @@ void TexturePatchDock::RefreshSelectedSurfaceUi() {
     }
 
     const QString face_str = (selected_face_index_ >= 0)
-        ? QString("Face #%1").arg(selected_face_index_)
-        : QString("Map texture");
+                                 ? QString("Face #%1").arg(selected_face_index_)
+                                 : QString("Map texture");
     surface_info_label_->setText(
         QString("<b>%1</b> | Orig: <b>%2</b><br>Active: <b>%3</b>  [%4]")
             .arg(face_str)
