@@ -36,6 +36,9 @@ set_target_properties(dequake_game_classic PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
     LINKER_LANGUAGE CXX
+    RUNTIME_OUTPUT_DIRECTORY "${DEQUAKE_BIN_DIR}/q2_classic"
+    LIBRARY_OUTPUT_DIRECTORY "${DEQUAKE_BIN_DIR}/q2_classic"
+    PDB_OUTPUT_DIRECTORY "${DEQUAKE_BIN_DIR}/q2_classic"
 )
 
 target_include_directories(dequake_game_classic
@@ -69,4 +72,14 @@ add_custom_command(TARGET dequake_game_classic POST_BUILD
         "$<TARGET_FILE:dequake_game_classic>"
         "$<TARGET_FILE_DIR:dequake_game_classic>/game$<TARGET_FILE_SUFFIX:dequake_game_classic>"
     COMMENT "Copying gamex86_64.dll -> game.dll for Yamagi Quake II"
+)
+
+install(TARGETS dequake_game_classic
+    RUNTIME DESTINATION "q2_classic"
+    LIBRARY DESTINATION "q2_classic"
+)
+
+install(FILES
+    "$<TARGET_FILE_DIR:dequake_game_classic>/game$<TARGET_FILE_SUFFIX:dequake_game_classic>"
+    DESTINATION "q2_classic"
 )

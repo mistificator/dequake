@@ -38,6 +38,9 @@ set_target_properties(dequake_game_rerelease PROPERTIES
     PREFIX ""
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
+    RUNTIME_OUTPUT_DIRECTORY "${DEQUAKE_BIN_DIR}/q2_rerelease"
+    LIBRARY_OUTPUT_DIRECTORY "${DEQUAKE_BIN_DIR}/q2_rerelease"
+    PDB_OUTPUT_DIRECTORY "${DEQUAKE_BIN_DIR}/q2_rerelease"
 )
 
 target_include_directories(dequake_game_rerelease
@@ -68,3 +71,8 @@ target_link_libraries(dequake_game_rerelease
 if(MSVC)
     target_compile_options(dequake_game_rerelease PRIVATE /W1 /permissive- /wd4005 /utf-8 /Zc:__cplusplus /bigobj)
 endif()
+
+install(TARGETS dequake_game_rerelease
+    RUNTIME DESTINATION "q2_rerelease"
+    LIBRARY DESTINATION "q2_rerelease"
+)

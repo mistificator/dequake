@@ -44,6 +44,10 @@ add_executable(dequake_studio
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc
 )
 
+if(WIN32)
+    set_target_properties(dequake_studio PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
 target_include_directories(dequake_studio
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -65,3 +69,27 @@ endif()
 if(MSVC)
     target_compile_options(dequake_studio PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
 endif()
+
+# Копируем базовые конфиги рядом с бинарником для автономного запуска из bin/<Config>/
+if(EXISTS "${CMAKE_SOURCE_DIR}/config/q2_entities.json")
+    add_custom_command(TARGET dequake_studio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dequake_studio>/config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/config/q2_entities.json"
+            "$<TARGET_FILE_DIR:dequake_studio>/config/q2_entities.json"
+        COMMENT "Copying config/q2_entities.json next to dequake_studio"
+    )
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/config/resources.example.json")
+    add_custom_command(TARGET dequake_studio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dequake_studio>/config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/config/resources.example.json"
+            "$<TARGET_FILE_DIR:dequake_studio>/config/resources.example.json"
+        COMMENT "Copying config/resources.example.json next to dequake_studio"
+    )
+endif()
+
+install(TARGETS dequake_studio
+    RUNTIME DESTINATION "."
+)
