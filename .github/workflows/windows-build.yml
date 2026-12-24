@@ -20,6 +20,9 @@ jobs:
   build-windows:
     name: MSVC 2022 x64 (Qt6 + NSIS)
     runs-on: windows-2022
+    env:
+      SCCACHE_DIR: ${{ runner.temp }}\sccache
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout repository and submodules
@@ -54,18 +57,64 @@ jobs:
           arch: 'win64_msvc2022_64'
           cache: true
 
-      - name: Configure CMake (MSVC 2022 x64)
+      - name: Setup MSVC 2022 x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Restore sccache directory
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-msvc2022-x64-${{ hashFiles('CMakeLists.txt', 'src/**/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-msvc2022-x64-${{ hashFiles('CMakeLists.txt', 'src/**/CMakeLists.txt') }}-
+            sccache-msvc2022-x64-
+
+      - name: Ensure Ninja is available
         shell: pwsh
         run: |
-          cmake -S . -B build/msvc2022-x64 `
-            -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
-            -DDEQUAKE_BUILD_TESTS=OFF
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          ninja --version
+
+      - name: Configure CMake (MSVC 2022 x64 + Ninja + sccache)
+        shell: pwsh
+        run: |
+          $qtRoot = @($env:QT_ROOT_DIR, $env:Qt6_ROOT, $env:Qt6_DIR) | Where-Object { $_ } | Select-Object -First 1
+          $cmakeArgs = @(
+            "-S", ".",
+            "-B", "build/msvc2022-x64",
+            "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_C_COMPILER=cl",
+            "-DCMAKE_CXX_COMPILER=cl",
+            "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
+            "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+            "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+            "-DDEQUAKE_BUILD_TESTS=OFF"
+          )
+          if ($qtRoot) {
+            $cmakeArgs += "-DCMAKE_PREFIX_PATH=$qtRoot"
+          }
+          cmake @cmakeArgs
 
       - name: Build Release (Studio + Game DLLs)
         shell: pwsh
         run: |
-          cmake --build build/msvc2022-x64 --config Release --parallel
+          cmake --build build/msvc2022-x64 --parallel
+
+      - name: Show sccache stats & flush cache
+        if: always()
+        shell: pwsh
+        run: |
+          sccache --show-stats
+          try { sccache --stop-server } catch { }
 
       - name: Verify binary layout
         shell: pwsh
@@ -93,7 +142,35 @@ jobs:
           }
           cmake --install build/msvc2022-x64 --config Release --prefix build/stage
 
-          $windeployqt = Join-Path $env:Qt6_DIR "bin\windeployqt.exe"
+          $windeployqt = (Get-Command windeployqt.exe -ErrorAction SilentlyContinue).Source
+          if (-not $windeployqt) {
+            foreach ($root in @($env:QT_ROOT_DIR, $env:Qt6_ROOT, $env:Qt6_DIR, $env:QTDIR)) {
+              if ($root) {
+                $cand = Join-Path $root "bin\windeployqt.exe"
+                if (Test-Path $cand) {
+                  $windeployqt = $cand
+                  break
+                }
+              }
+            }
+          }
+          if (-not $windeployqt) {
+            $cacheLine = Select-String -Path "build/msvc2022-x64/CMakeCache.txt" -Pattern '^Qt6_DIR:PATH=(.+)$' | Select-Object -First 1
+            if ($cacheLine) {
+              $qtCmakeDir = $cacheLine.Matches[0].Groups[1].Value
+              $qtBase = (Resolve-Path (Join-Path $qtCmakeDir "../../..")).Path
+              $cand = Join-Path $qtBase "bin\windeployqt.exe"
+              if (Test-Path $cand) {
+                $windeployqt = $cand
+              }
+            }
+          }
+          if (-not $windeployqt) {
+            Write-Error "windeployqt.exe not found in PATH, QT_ROOT_DIR, or CMakeCache.txt"
+            exit 1
+          }
+          Write-Host "Using windeployqt: $windeployqt"
+
           & $windeployqt `
             --release `
             --no-translations `
