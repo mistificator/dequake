@@ -35,6 +35,10 @@ set(INSTALL_PROJECT OFF CACHE BOOL "" FORCE)
 set(AMALGAMATE_SOURCES OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/miniz)
 target_compile_definitions(miniz PUBLIC MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+if(MSVC)
+    # miniz/CMakeLists.txt жёстко добавляет /Zi, что конфликтует с sccache
+    set_target_properties(miniz PROPERTIES C_COMPILER_LAUNCHER "")
+endif()
 
 # Assimp: статическая сборка без тестов, утилит и экспортёров
 set(ASSIMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
