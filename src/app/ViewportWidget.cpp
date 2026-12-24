@@ -1,4 +1,5 @@
 #include "ViewportWidget.hpp"
+#include "RayPicker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -45,16 +46,24 @@ ViewportWidget::~ViewportWidget() {
 void ViewportWidget::SetWorldGeometry(
     bsp::WorldGeometry geometry,
     std::shared_ptr<textures::TextureLoader> tex_loader,
-    bool prefer_hd) {
+    bool prefer_hd,
+    bool preserve_face_selection) {
     tex_loader_ = std::move(tex_loader);
     prefer_hd_ = prefer_hd;
-    sky_time_sec_ = 0.0f;
     skybox_needs_reload_ = true;
     world_raycast_mesh_.BuildFromGeometry(geometry);
+
+    if (!preserve_face_selection) {
+        selected_face_index_ = -1;
+    }
 
     if (gl_initialized_) {
         makeCurrent();
         world_renderer_.UploadGeometry(geometry, tex_loader_.get(), prefer_hd_);
+        if (pending_skybox_) {
+            world_renderer_.SetSkybox(*pending_skybox_, tex_loader_.get(), prefer_hd_, true);
+            skybox_needs_reload_ = false;
+        }
         doneCurrent();
         update();
     } else {
@@ -63,15 +72,14 @@ void ViewportWidget::SetWorldGeometry(
 }
 
 void ViewportWidget::SetSkybox(const render::SkyboxConfig& config, bool force_reload) {
-    if (gl_initialized_) {
+    pending_skybox_ = config;
+    const bool reload = force_reload || skybox_needs_reload_;
+    if (gl_initialized_ && tex_loader_) {
         makeCurrent();
-        world_renderer_.SetSkybox(
-            config, tex_loader_.get(), prefer_hd_, force_reload || skybox_needs_reload_);
+        world_renderer_.SetSkybox(config, tex_loader_.get(), prefer_hd_, reload);
         skybox_needs_reload_ = false;
         doneCurrent();
         update();
-    } else {
-        pending_skybox_ = config;
     }
 }
 
@@ -99,8 +107,8 @@ void ViewportWidget::ApplyEntitySceneNow(
         map_entity_scene_.Clear();
     }
 
-    aabb_renderer_.SetPatchStatuses(std::move(patch_statuses));
     aabb_renderer_.SetBoxes(std::move(boxes));
+    aabb_renderer_.SetPatchStatuses(std::move(patch_statuses));
     emit entityModelsUpdated(aabb_renderer_.Boxes(), summary);
 }
 
@@ -112,8 +120,18 @@ void ViewportWidget::SetEntityScene(
     bool preserve_selection) {
     vfs_ = vfs;
     map_prefix_ = std::move(map_prefix);
+
     if (!preserve_selection) {
         selected_entity_index_ = -1;
+    } else if (selected_entity_index_ >= 0) {
+        const bool still_exists = std::any_of(
+            boxes.begin(), boxes.end(),
+            [sel = selected_entity_index_](const config::EntityBox& b) {
+                return b.entity_index == sel;
+            });
+        if (!still_exists) {
+            selected_entity_index_ = -1;
+        }
     }
 
     if (gl_initialized_) {
@@ -145,12 +163,13 @@ void ViewportWidget::ClearEntityScene() {
     pending_patch_statuses_.clear();
     pending_logic_graph_.reset();
     selected_entity_index_ = -1;
+    selected_face_index_ = -1;
 
     if (gl_initialized_) {
         makeCurrent();
         map_entity_scene_.Clear();
-        aabb_renderer_.SetPatchStatuses({});
         aabb_renderer_.SetBoxes({});
+        aabb_renderer_.SetPatchStatuses({});
         logic_graph_renderer_.Clear();
         doneCurrent();
         update();
@@ -162,6 +181,25 @@ void ViewportWidget::SetSelectedEntity(int entity_index) {
         return;
     }
     selected_entity_index_ = entity_index;
+    update();
+}
+
+void ViewportWidget::SetFacePickMode(bool enabled) {
+    if (face_pick_mode_ == enabled) {
+        return;
+    }
+    face_pick_mode_ = enabled;
+    if (!rmb_held_) {
+        setCursor(face_pick_mode_ ? Qt::CrossCursor : Qt::ArrowCursor);
+    }
+    update();
+}
+
+void ViewportWidget::SetSelectedFace(int face_index) {
+    if (selected_face_index_ == face_index) {
+        return;
+    }
+    selected_face_index_ = face_index;
     update();
 }
 
@@ -201,27 +239,24 @@ void ViewportWidget::SetCameraPose(const glm::vec3& position, float yaw_deg, flo
 
 float ViewportWidget::CameraYawDeg() const noexcept {
     const glm::vec3 fwd = camera_.Forward();
-    if (std::abs(fwd.x) < 1e-5f && std::abs(fwd.y) < 1e-5f) {
-        return 0.0f;
-    }
-    float yaw = glm::degrees(std::atan2(fwd.y, fwd.x));
-    if (yaw < 0.0f) {
-        yaw += 360.0f;
-    }
-    return yaw;
+    return glm::degrees(std::atan2(fwd.y, fwd.x));
+}
+
+float ViewportWidget::CameraPitchDeg() const noexcept {
+    const glm::vec3 fwd = camera_.Forward();
+    return glm::degrees(std::asin(std::clamp(fwd.z, -1.0f, 1.0f)));
 }
 
 std::optional<float> ViewportWidget::RaycastFloorZ(const glm::vec3& from_pos, float max_drop) const noexcept {
     if (world_raycast_mesh_.Empty()) {
         return std::nullopt;
     }
-    const render::Ray down{ from_pos, glm::vec3(0.0f, 0.0f, -1.0f) };
-    if (const auto hit = world_raycast_mesh_.Raycast(down, max_drop, true)) {
-        if (hit->normal.z > 0.45f) {
-            return hit->point.z;
-        }
+    const render::Ray down_ray{ from_pos, glm::vec3(0.0f, 0.0f, -1.0f) };
+    const auto hit = world_raycast_mesh_.Raycast(down_ray, max_drop, true);
+    if (!hit || hit->normal.z < 0.5f) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return hit->point.z;
 }
 
 glm::vec3 ViewportWidget::ComputePlacementOrigin(
@@ -232,72 +267,46 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
 
     const glm::vec3 cam_pos = camera_.Position();
     const glm::vec3 cam_fwd = camera_.Forward();
-    const float horiz_radius = std::max({
-        std::abs(mins.x), std::abs(maxs.x), std::abs(mins.y), std::abs(maxs.y), 8.0f
-    });
-    const float z_from_floor = -mins.z + 1.0f;
+    const float half_xy = std::max({ std::abs(mins.x), std::abs(maxs.x), std::abs(mins.y), std::abs(maxs.y), 12.0f });
+    const float body_height = std::max(maxs.z - mins.z, 16.0f);
 
-    if (world_raycast_mesh_.Empty()) {
-        return cam_pos + cam_fwd * 80.0f;
-    }
+    glm::vec3 candidate = cam_pos + cam_fwd * 96.0f;
 
-    const bool cull = render_settings_.backface_culling;
-    const render::Ray aim_ray{ cam_pos, cam_fwd };
-
-    if (const auto hit = world_raycast_mesh_.Raycast(aim_ray, 512.0f, cull)) {
-        if (hit->distance <= 384.0f && hit->normal.z > 0.5f) {
-            out_snapped_to_floor = true;
-            return glm::vec3(hit->point.x, hit->point.y, hit->point.z + z_from_floor);
-        }
-
-        if (hit->distance <= 224.0f && std::abs(hit->normal.z) <= 0.5f) {
-            const glm::vec3 away = hit->point + hit->normal * (horiz_radius + 4.0f);
-            if (const auto floor_z = RaycastFloorZ(away + glm::vec3(0.0f, 0.0f, 16.0f))) {
+    if (!world_raycast_mesh_.Empty()) {
+        const render::Ray view_ray{ cam_pos, cam_fwd };
+        if (const auto hit = world_raycast_mesh_.Raycast(view_ray, 512.0f, true)) {
+            if (hit->normal.z >= 0.5f) {
+                // Попали прямо в пол — ставим сущность точно в точку прицела
                 out_snapped_to_floor = true;
-                return glm::vec3(away.x, away.y, *floor_z + z_from_floor);
+                return glm::vec3(hit->point.x, hit->point.y, hit->point.z - mins.z + 1.0f);
+            }
+            // Попали в стену/потолок — отступаем от поверхности на полкорпуса и ищем пол ниже
+            candidate = hit->point + hit->normal * (half_xy + 4.0f);
+            if (hit->normal.z < -0.5f) {
+                candidate.z -= body_height;
             }
         }
+
+        const glm::vec3 probe_start(candidate.x, candidate.y, candidate.z + std::max(maxs.z, 24.0f));
+        if (const auto floor_z = RaycastFloorZ(probe_start, 1536.0f)) {
+            out_snapped_to_floor = true;
+            return glm::vec3(candidate.x, candidate.y, *floor_z - mins.z + 1.0f);
+        }
     }
 
-    glm::vec3 horiz_fwd(cam_fwd.x, cam_fwd.y, 0.0f);
-    if (glm::length(horiz_fwd) < 0.05f) {
-        horiz_fwd = glm::vec3(1.0f, 0.0f, 0.0f);
-    } else {
-        horiz_fwd = glm::normalize(horiz_fwd);
-    }
-
-    float forward_dist = std::max(72.0f, horiz_radius * 2.5f);
-    const render::Ray horiz_ray{ cam_pos, horiz_fwd };
-    if (const auto wall_hit = world_raycast_mesh_.Raycast(horiz_ray, forward_dist + horiz_radius + 4.0f, cull)) {
-        forward_dist = std::max(0.0f, wall_hit->distance - horiz_radius - 4.0f);
-    }
-
-    const glm::vec3 probe = cam_pos + horiz_fwd * forward_dist;
-    if (const auto floor_z = RaycastFloorZ(probe + glm::vec3(0.0f, 0.0f, 16.0f))) {
-        out_snapped_to_floor = true;
-        return glm::vec3(probe.x, probe.y, *floor_z + z_from_floor);
-    }
-
-    if (const auto floor_z = RaycastFloorZ(cam_pos + glm::vec3(0.0f, 0.0f, 16.0f))) {
-        out_snapped_to_floor = true;
-        return glm::vec3(cam_pos.x, cam_pos.y, *floor_z + z_from_floor);
-    }
-
-    return cam_pos + cam_fwd * 80.0f;
+    return candidate;
 }
 
 std::optional<glm::vec3> ViewportWidget::SnapPositionToFloor(
     const glm::vec3& current_origin,
     float mins_z,
     float maxs_z) const {
-    if (world_raycast_mesh_.Empty()) {
+    const float start_z = current_origin.z + std::max(maxs_z, 16.0f);
+    const auto floor_z = RaycastFloorZ(glm::vec3(current_origin.x, current_origin.y, start_z), 2048.0f);
+    if (!floor_z) {
         return std::nullopt;
     }
-    const float lift = std::max(maxs_z, 32.0f);
-    if (const auto floor_z = RaycastFloorZ(current_origin + glm::vec3(0.0f, 0.0f, lift), 2048.0f)) {
-        return glm::vec3(current_origin.x, current_origin.y, *floor_z - mins_z + 1.0f);
-    }
-    return std::nullopt;
+    return glm::vec3(current_origin.x, current_origin.y, *floor_z - mins_z + 1.0f);
 }
 
 void ViewportWidget::SetWireframe(bool enabled) {
@@ -388,123 +397,6 @@ void ViewportWidget::SetLogicGraphXRay(bool enabled) {
     update();
 }
 
-void ViewportWidget::initializeGL() {
-    if (!world_renderer_.Initialize()) {
-        emit renderError(QString::fromStdString(world_renderer_.LastError()));
-        return;
-    }
-    if (!aabb_renderer_.Initialize()) {
-        emit renderError(QString::fromStdString(aabb_renderer_.LastError()));
-        return;
-    }
-    if (!map_entity_scene_.Initialize()) {
-        emit renderError(QString::fromStdString(map_entity_scene_.LastError()));
-        return;
-    }
-    if (!logic_graph_renderer_.Initialize()) {
-        emit renderError(QString::fromStdString(logic_graph_renderer_.LastError()));
-        return;
-    }
-
-    InitCrosshairOverlay();
-    gl_initialized_ = true;
-    if (pending_geometry_) {
-        world_renderer_.UploadGeometry(*pending_geometry_, tex_loader_.get(), prefer_hd_);
-        pending_geometry_.reset();
-    }
-    if (pending_skybox_) {
-        world_renderer_.SetSkybox(*pending_skybox_, tex_loader_.get(), prefer_hd_, true);
-        pending_skybox_.reset();
-        skybox_needs_reload_ = false;
-    }
-    if (pending_boxes_) {
-        auto boxes = std::move(*pending_boxes_);
-        auto statuses = std::move(pending_patch_statuses_);
-        pending_boxes_.reset();
-        pending_patch_statuses_.clear();
-        ApplyEntitySceneNow(std::move(boxes), std::move(statuses));
-    }
-    if (pending_logic_graph_) {
-        logic_graph_renderer_.SetGraph(std::move(*pending_logic_graph_));
-        pending_logic_graph_.reset();
-    }
-}
-
-void ViewportWidget::resizeGL(int w, int h) {
-    const qreal dpr = devicePixelRatioF();
-    const int pw = std::max(1, static_cast<int>(std::lround(w * dpr)));
-    const int ph = std::max(1, static_cast<int>(std::lround(h * dpr)));
-    if (auto* f = context() ? context()->functions() : nullptr) {
-        f->glViewport(0, 0, pw, ph);
-    }
-    camera_.SetAspectRatio(static_cast<float>(pw) / static_cast<float>(ph));
-}
-
-void ViewportWidget::paintGL() {
-    if (auto* f = context() ? context()->functions() : nullptr) {
-        f->glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
-        f->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    }
-
-    if (gl_initialized_) {
-        const glm::mat4 vp = camera_.ViewProjectionMatrix();
-        const glm::vec3 cam_pos = camera_.Position();
-
-        world_renderer_.Render(vp, cam_pos, render_settings_, sky_time_sec_);
-        map_entity_scene_.Render(vp, cam_pos, entity_settings_, model_render_settings_, selected_entity_index_);
-        aabb_renderer_.Render(vp, entity_settings_, selected_entity_index_);
-        logic_graph_renderer_.Render(vp, logic_graph_settings_, selected_entity_index_);
-        RenderCrosshairOverlay();
-    }
-
-    ++fps_frames_;
-}
-
-void ViewportWidget::TickFrame() {
-    const qint64 now_ns = clock_.nsecsElapsed();
-    const float dt = std::clamp(static_cast<float>(now_ns - last_frame_ns_) * 1e-9f, 0.0f, 0.1f);
-    last_frame_ns_ = now_ns;
-
-    if (!isVisible()) {
-        return;
-    }
-
-    float fwd = 0.0f;
-    float right = 0.0f;
-    float up = 0.0f;
-
-    if (pressed_keys_.contains(Qt::Key_W)) fwd += 1.0f;
-    if (pressed_keys_.contains(Qt::Key_S)) fwd -= 1.0f;
-    if (pressed_keys_.contains(Qt::Key_D)) right += 1.0f;
-    if (pressed_keys_.contains(Qt::Key_A)) right -= 1.0f;
-    if (pressed_keys_.contains(Qt::Key_E) || pressed_keys_.contains(Qt::Key_Space)) up += 1.0f;
-    if (pressed_keys_.contains(Qt::Key_Q) || pressed_keys_.contains(Qt::Key_C)) up -= 1.0f;
-
-    const bool sky_rotating = gl_initialized_ && world_renderer_.IsSkyboxRotating();
-    if (sky_rotating) {
-        sky_time_sec_ += dt;
-    }
-
-    const bool boost = pressed_keys_.contains(Qt::Key_Shift);
-    const bool moving = (fwd != 0.0f || right != 0.0f || up != 0.0f);
-    if (moving) {
-        camera_.Move(fwd, right, up, dt, boost);
-    }
-    if (moving || sky_rotating) {
-        update();
-    }
-
-    fps_accumulator_sec_ += dt;
-    if (fps_accumulator_sec_ >= 0.25f) {
-        current_fps_ = static_cast<float>(fps_frames_) / fps_accumulator_sec_;
-        fps_frames_ = 0;
-        fps_accumulator_sec_ = 0.0f;
-
-        const auto p = camera_.Position();
-        emit statusUpdated(current_fps_, p.x, p.y, p.z, camera_.MoveSpeed());
-    }
-}
-
 void ViewportWidget::InitCrosshairOverlay() {
     static constexpr const char* kVertSrc = R"(
 #version 450 core
@@ -574,6 +466,125 @@ void ViewportWidget::RenderCrosshairOverlay() {
     f->glEnable(GL_DEPTH_TEST);
 }
 
+void ViewportWidget::initializeGL() {
+    if (!world_renderer_.Initialize()) {
+        emit renderError(QString::fromStdString(world_renderer_.LastError()));
+        return;
+    }
+    if (!aabb_renderer_.Initialize()) {
+        emit renderError(QString::fromStdString(aabb_renderer_.LastError()));
+        return;
+    }
+    if (!map_entity_scene_.Initialize()) {
+        emit renderError(QString::fromStdString(map_entity_scene_.LastError()));
+        return;
+    }
+    if (!logic_graph_renderer_.Initialize()) {
+        emit renderError(QString::fromStdString(logic_graph_renderer_.LastError()));
+        return;
+    }
+
+    InitCrosshairOverlay();
+    gl_initialized_ = true;
+
+    if (pending_geometry_) {
+        world_renderer_.UploadGeometry(*pending_geometry_, tex_loader_.get(), prefer_hd_);
+        pending_geometry_.reset();
+    }
+    if (pending_skybox_ && tex_loader_) {
+        world_renderer_.SetSkybox(*pending_skybox_, tex_loader_.get(), prefer_hd_, true);
+        skybox_needs_reload_ = false;
+    }
+    if (pending_boxes_) {
+        auto boxes = std::move(*pending_boxes_);
+        auto statuses = std::move(pending_patch_statuses_);
+        pending_boxes_.reset();
+        pending_patch_statuses_.clear();
+        ApplyEntitySceneNow(std::move(boxes), std::move(statuses));
+    }
+    if (pending_logic_graph_) {
+        logic_graph_renderer_.SetGraph(std::move(*pending_logic_graph_));
+        pending_logic_graph_.reset();
+    }
+}
+
+void ViewportWidget::resizeGL(int w, int h) {
+    const qreal dpr = devicePixelRatioF();
+    const int pw = std::max(1, static_cast<int>(std::lround(w * dpr)));
+    const int ph = std::max(1, static_cast<int>(std::lround(h * dpr)));
+    if (auto* f = context() ? context()->functions() : nullptr) {
+        f->glViewport(0, 0, pw, ph);
+    }
+    camera_.SetAspectRatio(static_cast<float>(pw) / static_cast<float>(ph));
+}
+
+void ViewportWidget::paintGL() {
+    if (auto* f = context() ? context()->functions() : nullptr) {
+        f->glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
+        f->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+
+    if (gl_initialized_) {
+        const glm::mat4 vp = camera_.ViewProjectionMatrix();
+        const glm::vec3 cam_pos = camera_.Position();
+
+        world_renderer_.Render(vp, cam_pos, render_settings_, sky_time_sec_, selected_face_index_);
+        map_entity_scene_.Render(vp, cam_pos, entity_settings_, model_render_settings_, selected_entity_index_);
+        aabb_renderer_.Render(vp, entity_settings_, selected_entity_index_);
+        logic_graph_renderer_.Render(vp, logic_graph_settings_, selected_entity_index_);
+        RenderCrosshairOverlay();
+    }
+
+    ++fps_frames_;
+}
+
+void ViewportWidget::TickFrame() {
+    const qint64 now_ns = clock_.nsecsElapsed();
+    const float dt = std::clamp(static_cast<float>(now_ns - last_frame_ns_) * 1e-9f, 0.0f, 0.1f);
+    last_frame_ns_ = now_ns;
+
+    if (!isVisible()) {
+        return;
+    }
+
+    bool need_update = false;
+    if (gl_initialized_ && world_renderer_.IsSkyboxRotating()) {
+        sky_time_sec_ += dt;
+        need_update = true;
+    }
+
+    float fwd = 0.0f;
+    float right = 0.0f;
+    float up = 0.0f;
+
+    if (pressed_keys_.contains(Qt::Key_W)) fwd += 1.0f;
+    if (pressed_keys_.contains(Qt::Key_S)) fwd -= 1.0f;
+    if (pressed_keys_.contains(Qt::Key_D)) right += 1.0f;
+    if (pressed_keys_.contains(Qt::Key_A)) right -= 1.0f;
+    if (pressed_keys_.contains(Qt::Key_E) || pressed_keys_.contains(Qt::Key_Space)) up += 1.0f;
+    if (pressed_keys_.contains(Qt::Key_Q) || pressed_keys_.contains(Qt::Key_C)) up -= 1.0f;
+
+    const bool boost = pressed_keys_.contains(Qt::Key_Shift);
+    if (fwd != 0.0f || right != 0.0f || up != 0.0f) {
+        camera_.Move(fwd, right, up, dt, boost);
+        need_update = true;
+    }
+
+    if (need_update) {
+        update();
+    }
+
+    fps_accumulator_sec_ += dt;
+    if (fps_accumulator_sec_ >= 0.25f) {
+        current_fps_ = static_cast<float>(fps_frames_) / fps_accumulator_sec_;
+        fps_frames_ = 0;
+        fps_accumulator_sec_ = 0.0f;
+
+        const auto p = camera_.Position();
+        emit statusUpdated(current_fps_, p.x, p.y, p.z, camera_.MoveSpeed());
+    }
+}
+
 void ViewportWidget::mousePressEvent(QMouseEvent* event) {
     setFocus(Qt::MouseFocusReason);
 
@@ -584,7 +595,7 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
         return;
     }
 
-    if (event->button() == Qt::LeftButton && gl_initialized_ && entity_settings_.enabled) {
+    if (event->button() == Qt::LeftButton && gl_initialized_) {
         const auto ray = render::RayPicker::BuildRayFromScreen(
             static_cast<float>(event->position().x()),
             static_cast<float>(event->position().y()),
@@ -592,25 +603,43 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
             static_cast<float>(height()),
             camera_.ViewProjectionMatrix());
 
-        const auto hit = render::RayPicker::PickEntity(
-            ray,
-            aabb_renderer_.Boxes(),
-            entity_settings_.visible_categories,
-            selected_entity_index_);
-
-        const int picked = hit ? hit->entity_index : -1;
-        if (picked != selected_entity_index_) {
-            selected_entity_index_ = picked;
-            update();
+        // Выбор грани BSP (в режиме Pick Faces или при зажатом Alt+ЛКМ)
+        const bool pick_face = face_pick_mode_ || ((event->modifiers() & Qt::AltModifier) != 0);
+        if (pick_face) {
+            auto hit = world_raycast_mesh_.Raycast(ray, 8192.0f, true);
+            if (!hit && !render_settings_.backface_culling) {
+                hit = world_raycast_mesh_.Raycast(ray, 8192.0f, false);
+            }
+            const int picked_face = hit ? hit->face_index : -1;
+            if (picked_face != selected_face_index_) {
+                selected_face_index_ = picked_face;
+                update();
+            }
+            emit faceSelected(selected_face_index_);
+            return;
         }
-        emit entitySelected(selected_entity_index_);
+
+        if (entity_settings_.enabled) {
+            const auto hit = render::RayPicker::PickEntity(
+                ray,
+                aabb_renderer_.Boxes(),
+                entity_settings_.visible_categories,
+                selected_entity_index_);
+
+            const int picked = hit ? hit->entity_index : -1;
+            if (picked != selected_entity_index_) {
+                selected_entity_index_ = picked;
+                update();
+            }
+            emit entitySelected(selected_entity_index_);
+        }
     }
 }
 
 void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::RightButton) {
         rmb_held_ = false;
-        unsetCursor();
+        setCursor(face_pick_mode_ ? Qt::CrossCursor : Qt::ArrowCursor);
     }
 }
 
@@ -656,11 +685,8 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
         return;
     }
 
-    const Qt::KeyboardModifiers mods = event->modifiers();
-    const int raw_key = event->key();
-    if (raw_key == Qt::Key_Control || raw_key == Qt::Key_Alt || raw_key == Qt::Key_Meta ||
-        (mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
-        pressed_keys_.clear();
+    // Не перехватываем хоткеи с Ctrl (Ctrl+S, Ctrl+Z, Ctrl+Y, Ctrl+B и т.д.)
+    if ((event->modifiers() & Qt::ControlModifier) != 0) {
         QOpenGLWidget::keyPressEvent(event);
         return;
     }
@@ -670,11 +696,22 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
         FocusOnEntity(selected_entity_index_);
         return;
     }
-    if (key == Qt::Key_Escape && selected_entity_index_ >= 0) {
-        selected_entity_index_ = -1;
-        update();
-        emit entitySelected(-1);
-        return;
+    if (key == Qt::Key_Escape) {
+        bool cleared = false;
+        if (selected_entity_index_ >= 0) {
+            selected_entity_index_ = -1;
+            emit entitySelected(-1);
+            cleared = true;
+        }
+        if (selected_face_index_ >= 0) {
+            selected_face_index_ = -1;
+            emit faceSelected(-1);
+            cleared = true;
+        }
+        if (cleared) {
+            update();
+            return;
+        }
     }
 
     pressed_keys_.insert(key);
@@ -690,7 +727,7 @@ void ViewportWidget::focusOutEvent(QFocusEvent* event) {
     QOpenGLWidget::focusOutEvent(event);
     pressed_keys_.clear();
     rmb_held_ = false;
-    unsetCursor();
+    setCursor(face_pick_mode_ ? Qt::CrossCursor : Qt::ArrowCursor);
 }
 
 } // namespace dequake::app

@@ -28,7 +28,6 @@ bool IntersectTriangleMT(
     const glm::vec3 pvec = glm::cross(ray.direction, e2);
     const float det = glm::dot(e1, pvec);
 
-    // В правой системе с CCW-треугольниками передняя грань (навстречу лучу) даёт det > 0
     if (cull_backfaces) {
         if (det <= kEps) {
             return false;
@@ -84,8 +83,11 @@ void WorldRaycastMesh::BuildFromGeometry(const bsp::WorldGeometry& geom) {
     }
 
     indices_.reserve(geom.indices.size());
+    triangle_faces_.reserve(geom.indices.size() / 3U);
+
     for (const auto& batch : geom.batches) {
-        if ((batch.surface_flags & bsp::SurfaceFlags::Sky) != 0 || batch.index_count < 3) {
+        const bool is_sky = batch.is_sky || ((batch.surface_flags & bsp::SurfaceFlags::Sky) != 0);
+        if (is_sky || batch.index_count < 3) {
             continue;
         }
         const std::size_t begin = batch.index_offset;
@@ -98,11 +100,15 @@ void WorldRaycastMesh::BuildFromGeometry(const bsp::WorldGeometry& geom) {
                 indices_.push_back(i0);
                 indices_.push_back(i1);
                 indices_.push_back(i2);
+                const std::size_t tri_idx = i / 3U;
+                const int fidx = (tri_idx < geom.triangle_face_indices.size())
+                                     ? geom.triangle_face_indices[tri_idx]
+                                     : -1;
+                triangle_faces_.push_back(fidx);
             }
         }
     }
 
-    // Разбиваем на чанки по 128 треугольников (384 индекса) для быстрого отсечения по AABB
     constexpr std::uint32_t kChunkIndices = 384;
     chunks_.reserve((indices_.size() + kChunkIndices - 1) / kChunkIndices);
 
@@ -129,6 +135,7 @@ void WorldRaycastMesh::BuildFromGeometry(const bsp::WorldGeometry& geom) {
 void WorldRaycastMesh::Clear() {
     positions_.clear();
     indices_.clear();
+    triangle_faces_.clear();
     chunks_.clear();
 }
 
@@ -142,6 +149,7 @@ std::optional<WorldRayHit> WorldRaycastMesh::Raycast(
 
     float best_t = max_distance;
     glm::vec3 best_normal(0.0f, 0.0f, 1.0f);
+    int best_face = -1;
     bool hit_any = false;
 
     for (const auto& chunk : chunks_) {
@@ -169,6 +177,8 @@ std::optional<WorldRayHit> WorldRaycastMesh::Raycast(
                     n)) {
                 best_t = t;
                 best_normal = n;
+                const std::size_t tri_idx = i / 3U;
+                best_face = (tri_idx < triangle_faces_.size()) ? triangle_faces_[tri_idx] : -1;
                 hit_any = true;
             }
         }
@@ -181,7 +191,8 @@ std::optional<WorldRayHit> WorldRaycastMesh::Raycast(
     return WorldRayHit{
         best_t,
         ray.origin + ray.direction * best_t,
-        best_normal
+        best_normal,
+        best_face
     };
 }
 

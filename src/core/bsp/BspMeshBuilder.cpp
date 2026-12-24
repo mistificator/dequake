@@ -14,22 +14,39 @@ namespace {
 struct BatchKey {
     std::string texture_name;
     std::uint32_t surface_flags = 0;
+    int tint_r = 1000;
+    int tint_g = 1000;
+    int tint_b = 1000;
+    int sat_q = 1000;
 
     auto operator<=>(const BatchKey&) const = default;
 };
+
+struct BatchAccum {
+    std::vector<std::uint32_t> indices;
+    std::vector<int> tri_faces;
+    glm::vec3 tint_rgb{ 1.0f, 1.0f, 1.0f };
+    float saturation = 1.0f;
+};
+
+int QuantizeGrade(float v) noexcept {
+    return static_cast<int>(std::lround(v * 1000.0f));
+}
 
 } // namespace
 
 WorldGeometry BspMeshBuilder::Build(
     const BspMap& map,
     const MeshBuildOptions& options,
-    const TextureSizeResolver& tex_size_resolver) {
+    const TextureSizeResolver& tex_size_resolver,
+    const patches::MapTextureOverridePatch* map_tex_patch,
+    const patches::GlobalTextureRemapRules* global_tex_rules) {
     WorldGeometry out;
     if (map.models.empty()) {
         return out;
     }
 
-    std::map<BatchKey, std::vector<std::uint32_t>> grouped_indices;
+    std::map<BatchKey, BatchAccum> grouped;
     glm::vec3 bmin(std::numeric_limits<float>::max());
     glm::vec3 bmax(std::numeric_limits<float>::lowest());
     bool has_verts = false;
@@ -54,17 +71,30 @@ WorldGeometry BspMeshBuilder::Build(
             }
 
             const auto& ti = map.texinfos[static_cast<std::size_t>(face.texinfo)];
-            const bool is_sky = (ti.flags & SurfaceFlags::Sky) != 0;
 
-            if (is_sky) {
-                if (options.skip_sky) {
-                    continue;
+            patches::ResolvedFaceSurface resolved;
+            resolved.effective_texture = ti.texture;
+            if (map_tex_patch) {
+                resolved = map_tex_patch->ResolveForFace(f, ti.texture, global_tex_rules);
+            } else if (global_tex_rules) {
+                if (const auto* grule = global_tex_rules->FindRule(ti.texture)) {
+                    resolved.layer = patches::TexturePatchLayer::GlobalRemap;
+                    if (!grule->target_texture.empty()) {
+                        resolved.effective_texture = grule->target_texture;
+                    }
+                    resolved.tint_rgb = grule->tint_rgb;
+                    resolved.saturation = grule->saturation;
                 }
-            } else if ((ti.flags & (SurfaceFlags::NoDraw | SurfaceFlags::Skip | SurfaceFlags::Hint)) != 0) {
+            }
+
+            const std::uint32_t eff_flags = resolved.flags_override.value_or(ti.flags);
+            if ((eff_flags & (SurfaceFlags::NoDraw | SurfaceFlags::Skip | SurfaceFlags::Hint)) != 0) {
+                continue;
+            }
+            if (options.skip_sky && (eff_flags & SurfaceFlags::Sky) != 0) {
                 continue;
             }
 
-            // Нормаль грани
             glm::vec3 normal(0.0f, 0.0f, 1.0f);
             if (face.plane_num < map.planes.size()) {
                 normal = map.planes[face.plane_num].normal;
@@ -73,13 +103,17 @@ WorldGeometry BspMeshBuilder::Build(
                 }
             }
 
+            // Базовый масштаб UV сохраняем по исходной текстуре (как и при экспорте .wal в мод)
             glm::vec2 tex_size(64.0f, 64.0f);
             if (tex_size_resolver) {
-                const glm::vec2 resolved = tex_size_resolver(ti.texture);
-                if (resolved.x > 0.0f && resolved.y > 0.0f) {
-                    tex_size = resolved;
+                const glm::vec2 sz = tex_size_resolver(ti.texture);
+                if (sz.x > 0.0f && sz.y > 0.0f) {
+                    tex_size = sz;
                 }
             }
+
+            const float inv_scale_s = (std::abs(resolved.scale_s) > 1e-4f) ? (1.0f / resolved.scale_s) : 1.0f;
+            const float inv_scale_t = (std::abs(resolved.scale_t) > 1e-4f) ? (1.0f / resolved.scale_t) : 1.0f;
 
             const std::uint32_t base_vertex = static_cast<std::uint32_t>(out.vertices.size());
             std::uint32_t pushed_count = 0;
@@ -103,9 +137,10 @@ WorldGeometry BspMeshBuilder::Build(
                 const glm::vec3 local_pos = map.vertices[vert_idx];
                 const glm::vec3 pos = local_pos + world_offset;
 
-                // UV считаются в локальных координатах модели, чтобы текстура не плыла на дверях/лифтах
-                const float u = (glm::dot(local_pos, glm::vec3(ti.s_axis)) + ti.s_axis.w) / tex_size.x;
-                const float v = (glm::dot(local_pos, glm::vec3(ti.t_axis)) + ti.t_axis.w) / tex_size.y;
+                const float raw_s = (glm::dot(local_pos, glm::vec3(ti.s_axis)) + ti.s_axis.w) * inv_scale_s + resolved.shift_s;
+                const float raw_t = (glm::dot(local_pos, glm::vec3(ti.t_axis)) + ti.t_axis.w) * inv_scale_t + resolved.shift_t;
+                const float u = raw_s / tex_size.x;
+                const float v = raw_t / tex_size.y;
 
                 out.vertices.push_back(WorldVertex{ pos, normal, glm::vec2(u, v) });
                 bmin = glm::min(bmin, pos);
@@ -118,12 +153,32 @@ WorldGeometry BspMeshBuilder::Build(
                 continue;
             }
 
-            auto& batch_indices = grouped_indices[BatchKey{ ti.texture, ti.flags }];
+            out.face_spans[f] = FaceDrawSpan{
+                f,
+                base_vertex,
+                pushed_count,
+                ti.texture,
+                resolved.effective_texture
+            };
+
+            BatchKey key;
+            key.texture_name = resolved.effective_texture;
+            key.surface_flags = eff_flags;
+            key.tint_r = QuantizeGrade(resolved.tint_rgb.r);
+            key.tint_g = QuantizeGrade(resolved.tint_rgb.g);
+            key.tint_b = QuantizeGrade(resolved.tint_rgb.b);
+            key.sat_q = QuantizeGrade(resolved.saturation);
+
+            auto& acc = grouped[key];
+            acc.tint_rgb = resolved.tint_rgb;
+            acc.saturation = resolved.saturation;
+
             // Quake II surfedges идут по часовой стрелке (CW) -> разворачиваем в OpenGL CCW
             for (std::uint32_t i = 1; i + 1 < pushed_count; ++i) {
-                batch_indices.push_back(base_vertex);
-                batch_indices.push_back(base_vertex + i + 1);
-                batch_indices.push_back(base_vertex + i);
+                acc.indices.push_back(base_vertex);
+                acc.indices.push_back(base_vertex + i + 1);
+                acc.indices.push_back(base_vertex + i);
+                acc.tri_faces.push_back(f);
             }
         }
     };
@@ -145,18 +200,21 @@ WorldGeometry BspMeshBuilder::Build(
         }
     }
 
-    // Упаковываем все батчи в единый буфер индексов
-    for (auto& [key, idx_list] : grouped_indices) {
-        if (idx_list.empty()) {
+    for (auto& [key, acc] : grouped) {
+        if (acc.indices.empty()) {
             continue;
         }
         DrawBatch batch;
         batch.texture_name = key.texture_name;
         batch.surface_flags = key.surface_flags;
         batch.index_offset = static_cast<std::uint32_t>(out.indices.size());
-        batch.index_count = static_cast<std::uint32_t>(idx_list.size());
+        batch.index_count = static_cast<std::uint32_t>(acc.indices.size());
+        batch.is_sky = (key.surface_flags & SurfaceFlags::Sky) != 0;
+        batch.color_tint = acc.tint_rgb;
+        batch.saturation = acc.saturation;
 
-        out.indices.insert(out.indices.end(), idx_list.begin(), idx_list.end());
+        out.indices.insert(out.indices.end(), acc.indices.begin(), acc.indices.end());
+        out.triangle_face_indices.insert(out.triangle_face_indices.end(), acc.tri_faces.begin(), acc.tri_faces.end());
         out.batches.push_back(std::move(batch));
     }
 

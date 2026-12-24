@@ -28,9 +28,10 @@ struct WorldRayHit {
     float distance = 0.0f;
     glm::vec3 point{ 0.0f };
     glm::vec3 normal{ 0.0f, 0.0f, 1.0f };
+    int face_index = -1;
 };
 
-// Лёгкая CPU-копия треугольников уровня (без неба) с чанковыми AABB для мгновенного рейкаста пола/стен
+// Лёгкая CPU-копия треугольников уровня (без неба) с чанковыми AABB для рейкаста пола и выбора стен
 class WorldRaycastMesh {
 public:
     void BuildFromGeometry(const bsp::WorldGeometry& geom);
@@ -53,6 +54,7 @@ private:
 
     std::vector<glm::vec3> positions_;
     std::vector<std::uint32_t> indices_;
+    std::vector<int> triangle_faces_;
     std::vector<Chunk> chunks_;
 };
 

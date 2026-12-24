@@ -1,4 +1,5 @@
 #include "patches/MapOverridePatch.hpp"
+#include "patches/GlobalRemapRules.hpp"
 #include "patches/PatchKeys.h"
 #include "util/ParseUtil.hpp"
 #include "util/PathUtil.hpp"
@@ -7,15 +8,20 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 #include <nlohmann/json.hpp>
 
 namespace dequake::patches {
 
 namespace {
+
+constexpr float kAnchorStrictDistSq = 16.0f * 16.0f;
+constexpr float kAnchorSearchDistSq = 32.0f * 32.0f;
 
 std::string SanitizeEntToken(std::string_view raw) {
     std::string out;
@@ -30,6 +36,127 @@ std::string SanitizeEntToken(std::string_view raw) {
         }
     }
     return out;
+}
+
+float DistSq(const glm::vec3& a, const glm::vec3& b) noexcept {
+    const glm::vec3 d = a - b;
+    return d.x * d.x + d.y * d.y + d.z * d.z;
+}
+
+std::optional<glm::vec3> ReadOriginFromJson(const nlohmann::json& obj) {
+    if (!obj.contains("match_origin")) {
+        return std::nullopt;
+    }
+    const auto& v = obj["match_origin"];
+    if (v.is_array() && v.size() == 3U &&
+        v[0].is_number() && v[1].is_number() && v[2].is_number()) {
+        return glm::vec3(v[0].get<float>(), v[1].get<float>(), v[2].get<float>());
+    }
+    if (v.is_string()) {
+        return util::ParseVec3(v.get<std::string>());
+    }
+    return std::nullopt;
+}
+
+void WriteAnchorFields(
+    nlohmann::json& obj,
+    const std::string& match_classname,
+    const std::optional<glm::vec3>& match_origin,
+    const std::string& match_targetname) {
+    obj["match_classname"] = match_classname;
+    if (match_origin) {
+        obj["match_origin"] = { match_origin->x, match_origin->y, match_origin->z };
+    }
+    if (!match_targetname.empty()) {
+        obj["match_targetname"] = match_targetname;
+    }
+}
+
+bool ExactIndexMatchesAnchor(
+    const bsp::Entity& ent,
+    std::string_view match_classname,
+    const std::optional<glm::vec3>& match_origin,
+    std::string_view match_targetname) noexcept {
+    if (!match_classname.empty() && !util::EqualsIgnoreCase(ent.classname, match_classname)) {
+        return false;
+    }
+    if (match_origin && ent.origin) {
+        if (DistSq(*match_origin, *ent.origin) > kAnchorStrictDistSq) {
+            return false;
+        }
+    }
+    if (!match_targetname.empty()) {
+        const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME);
+        if (!tn || !util::EqualsIgnoreCase(*tn, match_targetname)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Находит лучший индекс сущности в base_entities: сначала по точному entity_index,
+// затем по (classname + ближайший origin <= 32u) или (classname + targetname)
+int ResolveAnchoredEntityIndex(
+    std::span<const bsp::Entity> base_entities,
+    const std::unordered_map<int, std::size_t>& pos_by_index,
+    const std::unordered_set<int>& claimed_indices,
+    int preferred_index,
+    std::string_view match_classname,
+    const std::optional<glm::vec3>& match_origin,
+    std::string_view match_targetname) noexcept {
+    // 1. Быстрая проверка по сохранённому entity_index
+    if (preferred_index >= 0 && !claimed_indices.contains(preferred_index)) {
+        if (const auto it = pos_by_index.find(preferred_index); it != pos_by_index.end()) {
+            const auto& cand = base_entities[it->second];
+            if (ExactIndexMatchesAnchor(cand, match_classname, match_origin, match_targetname)) {
+                return cand.index;
+            }
+        }
+    }
+
+    // 2. Если индекс сместился (например, другая версия .bsp) — ищем по якорю (classname, origin / targetname)
+    if (match_classname.empty() || (!match_origin.has_value() && match_targetname.empty())) {
+        return -1;
+    }
+
+    int best_idx = -1;
+    float best_d2 = std::numeric_limits<float>::max();
+
+    for (const auto& cand : base_entities) {
+        if (claimed_indices.contains(cand.index)) {
+            continue;
+        }
+        if (!util::EqualsIgnoreCase(cand.classname, match_classname)) {
+            continue;
+        }
+
+        if (match_origin) {
+            if (!cand.origin) {
+                continue;
+            }
+            const float d2 = DistSq(*match_origin, *cand.origin);
+            if (d2 > kAnchorSearchDistSq) {
+                continue;
+            }
+            if (!match_targetname.empty()) {
+                const auto tn = cand.FindProperty(DEQ_KEY_TARGETNAME);
+                if (!tn || !util::EqualsIgnoreCase(*tn, match_targetname)) {
+                    continue;
+                }
+            }
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_idx = cand.index;
+            }
+        } else if (!match_targetname.empty()) {
+            const auto tn = cand.FindProperty(DEQ_KEY_TARGETNAME);
+            if (tn && util::EqualsIgnoreCase(*tn, match_targetname)) {
+                return cand.index;
+            }
+        }
+    }
+
+    return best_idx;
 }
 
 } // namespace
@@ -66,9 +193,9 @@ void MapOverridePatch::RefreshParsedFields(bsp::Entity& ent) {
     } else if (const auto ang = ent.FindProperty(DEQ_KEY_ANGLE)) {
         if (const auto yaw = util::ParseFloat(*ang)) {
             if (std::abs(*yaw - (-1.0f)) < 1e-3f) {
-                ent.angles = glm::vec3(-90.0f, 0.0f, 0.0f); // Quake II UP
+                ent.angles = glm::vec3(-90.0f, 0.0f, 0.0f);
             } else if (std::abs(*yaw - (-2.0f)) < 1e-3f) {
-                ent.angles = glm::vec3(90.0f, 0.0f, 0.0f);  // Quake II DOWN
+                ent.angles = glm::vec3(90.0f, 0.0f, 0.0f);
             } else {
                 ent.angles = glm::vec3(0.0f, *yaw, 0.0f);
             }
@@ -100,6 +227,8 @@ MapOverridePatch MapOverridePatch::LoadFromFile(const std::filesystem::path& fil
             EntityDeletion del;
             del.entity_index = item["entity_index"].get<int>();
             del.match_classname = item.value("match_classname", std::string{});
+            del.match_origin = ReadOriginFromJson(item);
+            del.match_targetname = item.value("match_targetname", std::string{});
             if (del.entity_index >= 0 && !IsAddedEntityIndex(del.entity_index)) {
                 patch.deleted_[del.entity_index] = std::move(del);
             }
@@ -114,6 +243,8 @@ MapOverridePatch MapOverridePatch::LoadFromFile(const std::filesystem::path& fil
             EntityModification mod;
             mod.entity_index = item["entity_index"].get<int>();
             mod.match_classname = item.value("match_classname", std::string{});
+            mod.match_origin = ReadOriginFromJson(item);
+            mod.match_targetname = item.value("match_targetname", std::string{});
 
             if (item.contains("set") && item["set"].is_object()) {
                 for (const auto& [k, v] : item["set"].items()) {
@@ -186,10 +317,10 @@ void MapOverridePatch::SaveToFile(const std::filesystem::path& file_path) const 
 
     nlohmann::json del_arr = nlohmann::json::array();
     for (const auto& [_, d] : deleted_) {
-        del_arr.push_back({
-            { "entity_index", d.entity_index },
-            { "match_classname", d.match_classname }
-        });
+        nlohmann::json obj;
+        obj["entity_index"] = d.entity_index;
+        WriteAnchorFields(obj, d.match_classname, d.match_origin, d.match_targetname);
+        del_arr.push_back(std::move(obj));
     }
     root["deleted"] = std::move(del_arr);
 
@@ -200,7 +331,7 @@ void MapOverridePatch::SaveToFile(const std::filesystem::path& file_path) const 
         }
         nlohmann::json obj;
         obj["entity_index"] = m.entity_index;
-        obj["match_classname"] = m.match_classname;
+        WriteAnchorFields(obj, m.match_classname, m.match_origin, m.match_targetname);
         if (!m.set_properties.empty()) {
             obj["set"] = m.set_properties;
         }
@@ -257,6 +388,83 @@ void MapOverridePatch::SaveEntFile(
     out << ExportEntText(active_entities);
 }
 
+std::size_t MapOverridePatch::RebindAnchorsToEntities(
+    std::span<const bsp::Entity> base_entities,
+    std::vector<std::string>* out_notes) {
+    std::unordered_map<int, std::size_t> pos_by_index;
+    pos_by_index.reserve(base_entities.size());
+    for (std::size_t i = 0; i < base_entities.size(); ++i) {
+        pos_by_index[base_entities[i].index] = i;
+    }
+
+    std::unordered_set<int> claimed;
+    std::size_t rebound_count = 0;
+
+    std::map<int, EntityDeletion> new_deleted;
+    for (const auto& [old_idx, del] : deleted_) {
+        const int target_idx = ResolveAnchoredEntityIndex(
+            base_entities, pos_by_index, claimed, old_idx,
+            del.match_classname, del.match_origin, del.match_targetname);
+        EntityDeletion copy = del;
+        if (target_idx >= 0) {
+            claimed.insert(target_idx);
+            const auto& ent = base_entities[pos_by_index[target_idx]];
+            if (!copy.match_origin && ent.origin) copy.match_origin = ent.origin;
+            if (copy.match_targetname.empty()) {
+                if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME); tn && !tn->empty()) {
+                    copy.match_targetname.assign(*tn);
+                }
+            }
+            if (target_idx != old_idx) {
+                ++rebound_count;
+                if (out_notes) {
+                    out_notes->push_back(
+                        "Rebound delete '" + copy.match_classname + "' #" +
+                        std::to_string(old_idx) + " -> #" + std::to_string(target_idx));
+                }
+            }
+            copy.entity_index = target_idx;
+            new_deleted[target_idx] = std::move(copy);
+        } else {
+            new_deleted[old_idx] = std::move(copy);
+        }
+    }
+    deleted_ = std::move(new_deleted);
+
+    std::map<int, EntityModification> new_modified;
+    for (const auto& [old_idx, mod] : modified_) {
+        const int target_idx = ResolveAnchoredEntityIndex(
+            base_entities, pos_by_index, claimed, old_idx,
+            mod.match_classname, mod.match_origin, mod.match_targetname);
+        EntityModification copy = mod;
+        if (target_idx >= 0) {
+            claimed.insert(target_idx);
+            const auto& ent = base_entities[pos_by_index[target_idx]];
+            if (!copy.match_origin && ent.origin) copy.match_origin = ent.origin;
+            if (copy.match_targetname.empty()) {
+                if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME); tn && !tn->empty()) {
+                    copy.match_targetname.assign(*tn);
+                }
+            }
+            if (target_idx != old_idx) {
+                ++rebound_count;
+                if (out_notes) {
+                    out_notes->push_back(
+                        "Rebound modify '" + copy.match_classname + "' #" +
+                        std::to_string(old_idx) + " -> #" + std::to_string(target_idx));
+                }
+            }
+            copy.entity_index = target_idx;
+            new_modified[target_idx] = std::move(copy);
+        } else {
+            new_modified[old_idx] = std::move(copy);
+        }
+    }
+    modified_ = std::move(new_modified);
+
+    return rebound_count;
+}
+
 AppliedEntitySet MapOverridePatch::ApplyToEntities(
     std::span<const bsp::Entity> base_entities,
     std::vector<std::string>* out_warnings,
@@ -270,36 +478,53 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
                                           : ExtractMapStem(!map_name.empty() ? std::string_view(map_name)
                                                                              : std::string_view(source_virtual_path));
 
+    std::unordered_map<int, std::size_t> pos_by_index;
+    pos_by_index.reserve(base_entities.size());
+    for (std::size_t i = 0; i < base_entities.size(); ++i) {
+        pos_by_index[base_entities[i].index] = i;
+    }
+
+    // Разрешаем якоря удалений и модификаций в фактические индексы текущей карты
+    std::unordered_set<int> claimed_del;
+    std::unordered_map<int, const EntityDeletion*> resolved_del;
+    for (const auto& [old_idx, del] : deleted_) {
+        const int target = ResolveAnchoredEntityIndex(
+            base_entities, pos_by_index, claimed_del, old_idx,
+            del.match_classname, del.match_origin, del.match_targetname);
+        if (target >= 0) {
+            claimed_del.insert(target);
+            resolved_del[target] = &del;
+        } else if (out_warnings) {
+            out_warnings->push_back(
+                "Unmatched delete #" + std::to_string(old_idx) + " (" + del.match_classname + ")");
+        }
+    }
+
+    std::unordered_set<int> claimed_mod = claimed_del;
+    std::unordered_map<int, const EntityModification*> resolved_mod;
+    for (const auto& [old_idx, mod] : modified_) {
+        const int target = ResolveAnchoredEntityIndex(
+            base_entities, pos_by_index, claimed_mod, old_idx,
+            mod.match_classname, mod.match_origin, mod.match_targetname);
+        if (target >= 0) {
+            claimed_mod.insert(target);
+            resolved_mod[target] = &mod;
+        } else if (out_warnings) {
+            out_warnings->push_back(
+                "Unmatched modify #" + std::to_string(old_idx) + " (" + mod.match_classname + ")");
+        }
+    }
+
     for (const auto& orig : base_entities) {
-        // 1. Проверяем удаление в карточном патче
-        if (const auto dit = deleted_.find(orig.index); dit != deleted_.end()) {
-            const auto& del = dit->second;
-            if (!del.match_classname.empty() && !util::EqualsIgnoreCase(orig.classname, del.match_classname)) {
-                if (out_warnings) {
-                    out_warnings->push_back(
-                        "Skipped delete #" + std::to_string(orig.index) + ": expected '" +
-                        del.match_classname + "', found '" + orig.classname + "'");
-                }
-            } else {
-                out.deleted_entities.push_back(orig);
-                out.status_by_index[orig.index] = EntityPatchStatus::Deleted;
-                continue;
-            }
+        if (resolved_del.contains(orig.index)) {
+            out.deleted_entities.push_back(orig);
+            out.status_by_index[orig.index] = EntityPatchStatus::Deleted;
+            continue;
         }
 
-        // 2. Проверяем наличие карточной правки для этой сущности
         const EntityModification* map_mod = nullptr;
-        if (const auto mit = modified_.find(orig.index); mit != modified_.end()) {
-            const auto& mod = mit->second;
-            if (!mod.match_classname.empty() && !util::EqualsIgnoreCase(orig.classname, mod.match_classname)) {
-                if (out_warnings) {
-                    out_warnings->push_back(
-                        "Skipped modify #" + std::to_string(orig.index) + ": expected '" +
-                        mod.match_classname + "', found '" + orig.classname + "'");
-                }
-            } else {
-                map_mod = &mod;
-            }
+        if (const auto mit = resolved_mod.find(orig.index); mit != resolved_mod.end()) {
+            map_mod = mit->second;
         }
 
         const bool map_overrides_classname =
@@ -309,7 +534,6 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
         bool was_remapped = false;
         bool was_modified = false;
 
-        // 3. Слой 1: Глобальная таблица замен
         if (global_rules && !map_overrides_classname && !orig.classname.empty() &&
             !util::EqualsIgnoreCase(orig.classname, DEQ_CLASS_WORLDSPAWN)) {
             if (const RemapRule* rule = global_rules->FindRule(orig.classname, effective_map)) {
@@ -349,7 +573,6 @@ AppliedEntitySet MapOverridePatch::ApplyToEntities(
             }
         }
 
-        // 4. Слой 2: Карточный дельта-патч поверх результата глобальной замены
         if (map_mod) {
             for (const auto& rk : map_mod->remove_properties) {
                 util::EraseProperty(ent.properties, rk);
@@ -419,8 +642,14 @@ void MapOverridePatch::SetProperty(
 
     auto& mod = modified_[entity_index];
     mod.entity_index = entity_index;
-    if (base_entity && mod.match_classname.empty()) {
-        mod.match_classname = base_entity->classname;
+    if (base_entity) {
+        if (mod.match_classname.empty()) mod.match_classname = base_entity->classname;
+        if (!mod.match_origin && base_entity->origin) mod.match_origin = base_entity->origin;
+        if (mod.match_targetname.empty()) {
+            if (const auto tn = base_entity->FindProperty(DEQ_KEY_TARGETNAME); tn && !tn->empty()) {
+                mod.match_targetname.assign(*tn);
+            }
+        }
     }
 
     mod.remove_properties.erase(
@@ -462,8 +691,14 @@ void MapOverridePatch::RemoveProperty(
 
     auto& mod = modified_[entity_index];
     mod.entity_index = entity_index;
-    if (base_entity && mod.match_classname.empty()) {
-        mod.match_classname = base_entity->classname;
+    if (base_entity) {
+        if (mod.match_classname.empty()) mod.match_classname = base_entity->classname;
+        if (!mod.match_origin && base_entity->origin) mod.match_origin = base_entity->origin;
+        if (mod.match_targetname.empty()) {
+            if (const auto tn = base_entity->FindProperty(DEQ_KEY_TARGETNAME); tn && !tn->empty()) {
+                mod.match_targetname.assign(*tn);
+            }
+        }
     }
 
     mod.set_properties.erase(nk);
@@ -481,7 +716,11 @@ void MapOverridePatch::RemoveProperty(
     }
 }
 
-void MapOverridePatch::DeleteEntity(int entity_index, std::string_view match_classname) {
+void MapOverridePatch::DeleteEntity(
+    int entity_index,
+    std::string_view match_classname,
+    std::optional<glm::vec3> match_origin,
+    std::string_view match_targetname) {
     if (entity_index <= 0) {
         return;
     }
@@ -497,7 +736,12 @@ void MapOverridePatch::DeleteEntity(int entity_index, std::string_view match_cla
     }
 
     modified_.erase(entity_index);
-    deleted_[entity_index] = EntityDeletion{ entity_index, std::string(match_classname) };
+    deleted_[entity_index] = EntityDeletion{
+        entity_index,
+        std::string(match_classname),
+        match_origin,
+        std::string(match_targetname)
+    };
 }
 
 void MapOverridePatch::RestoreDeletedEntity(int entity_index) {

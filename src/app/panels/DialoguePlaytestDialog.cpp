@@ -1,0 +1,331 @@
+#include "DialoguePlaytestDialog.hpp"
+#include "patches/dequake_patch_bridge.h"
+
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QScrollArea>
+#include <QSplitter>
+
+namespace dequake::app {
+
+namespace {
+
+const char* DispositionLabel(int d) noexcept {
+    switch (d) {
+        case DEQUAKE_DISP_HOSTILE:  return "hostile";
+        case DEQUAKE_DISP_PASSIVE:  return "passive";
+        case DEQUAKE_DISP_NEUTRAL:  return "neutral";
+        case DEQUAKE_DISP_FRIENDLY: return "friendly";
+        default:                    return "default";
+    }
+}
+
+} // namespace
+
+DialoguePlaytestDialog::DialoguePlaytestDialog(
+    rpg::DialogueAsset asset,
+    const vfs::VirtualFileSystem* vfs,
+    rpg::RpgStateStore initial_state,
+    QWidget* parent)
+    : QDialog(parent)
+    , asset_(std::move(asset))
+    , initial_state_(std::move(initial_state))
+    , state_(initial_state_)
+    , vfs_(vfs) {
+    setWindowTitle(QString("Dialogue Playtest — %1").arg(QString::fromStdString(asset_.id)));
+    resize(920, 620);
+    BuildUi();
+    StartSession(false);
+}
+
+DialoguePlaytestDialog::~DialoguePlaytestDialog() {
+    sound_player_.Stop();
+}
+
+void DialoguePlaytestDialog::BuildUi() {
+    auto* root = new QVBoxLayout(this);
+
+    auto* top_bar = new QHBoxLayout();
+    node_badge_label_ = new QLabel("Node: -", this);
+    node_badge_label_->setStyleSheet("font-weight: bold; color: #93c5fd;");
+    top_bar->addWidget(node_badge_label_, 1);
+
+    show_locked_check_ = new QCheckBox("Show locked choices", this);
+    show_locked_check_->setChecked(true);
+    top_bar->addWidget(show_locked_check_);
+
+    auto_sound_check_ = new QCheckBox("Play sounds", this);
+    auto_sound_check_->setChecked(true);
+    top_bar->addWidget(auto_sound_check_);
+
+    auto* restart_btn = new QPushButton("Restart (keep state)", this);
+    auto* reset_btn = new QPushButton("Reset State & Restart", this);
+    auto* close_btn = new QPushButton("Close", this);
+    top_bar->addWidget(restart_btn);
+    top_bar->addWidget(reset_btn);
+    top_bar->addWidget(close_btn);
+    root->addLayout(top_bar);
+
+    auto* split = new QSplitter(Qt::Horizontal, this);
+    root->addWidget(split, 1);
+
+    // Левая часть: окно диалога + кнопки вариантов + журнал эффектов
+    auto* left = new QWidget(split);
+    auto* left_lay = new QVBoxLayout(left);
+    left_lay->setContentsMargins(0, 0, 0, 0);
+
+    auto* stage_box = new QGroupBox("In-Game Dialogue Simulation", left);
+    auto* stage_lay = new QVBoxLayout(stage_box);
+
+    speaker_label_ = new QLabel("", stage_box);
+    speaker_label_->setStyleSheet("color: #6ee787; font-size: 15px; font-weight: bold;");
+    stage_lay->addWidget(speaker_label_);
+
+    dialogue_text_label_ = new QLabel("", stage_box);
+    dialogue_text_label_->setWordWrap(true);
+    dialogue_text_label_->setStyleSheet(
+        "QLabel { background: #0c0e12; color: #e2e8f0; border: 1px solid #4b5563; "
+        "border-radius: 4px; padding: 10px; font-family: Consolas, monospace; font-size: 13px; }");
+    dialogue_text_label_->setMinimumHeight(90);
+    dialogue_text_label_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    stage_lay->addWidget(dialogue_text_label_);
+
+    auto* scroll = new QScrollArea(stage_box);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    choices_container_ = new QWidget(scroll);
+    choices_layout_ = new QVBoxLayout(choices_container_);
+    choices_layout_->setContentsMargins(0, 4, 0, 4);
+    choices_layout_->setSpacing(4);
+    scroll->setWidget(choices_container_);
+    stage_lay->addWidget(scroll, 1);
+
+    left_lay->addWidget(stage_box, 3);
+
+    auto* log_box = new QGroupBox("Execution Log (Actions & Effects)", left);
+    auto* log_lay = new QVBoxLayout(log_box);
+    effects_log_ = new QPlainTextEdit(log_box);
+    effects_log_->setReadOnly(true);
+    effects_log_->setStyleSheet("font-family: Consolas, monospace; font-size: 11px;");
+    log_lay->addWidget(effects_log_);
+    left_lay->addWidget(log_box, 2);
+
+    // Правая часть: живой инспектор RpgStateStore + быстрые инъекции флагов/переменных
+    auto* right = new QGroupBox("Simulated RPG State (Live)", split);
+    auto* right_lay = new QVBoxLayout(right);
+
+    state_view_ = new QPlainTextEdit(right);
+    state_view_->setReadOnly(true);
+    state_view_->setStyleSheet("font-family: Consolas, monospace; font-size: 11px;");
+    right_lay->addWidget(state_view_, 1);
+
+    auto* flag_row = new QHBoxLayout();
+    quick_flag_edit_ = new QLineEdit(right);
+    quick_flag_edit_->setPlaceholderText("flag_name (toggle)");
+    auto* flag_btn = new QPushButton("Toggle Flag", right);
+    flag_row->addWidget(quick_flag_edit_, 1);
+    flag_row->addWidget(flag_btn);
+    right_lay->addLayout(flag_row);
+
+    auto* var_row = new QHBoxLayout();
+    quick_var_edit_ = new QLineEdit(right);
+    quick_var_edit_->setPlaceholderText("var=value (e.g. rep=10)");
+    auto* var_btn = new QPushButton("Set Var", right);
+    var_row->addWidget(quick_var_edit_, 1);
+    var_row->addWidget(var_btn);
+    right_lay->addLayout(var_row);
+
+    split->setStretchFactor(0, 3);
+    split->setStretchFactor(1, 2);
+
+    connect(show_locked_check_, &QCheckBox::toggled, this, [this](bool) { RefreshView(); });
+    connect(restart_btn, &QPushButton::clicked, this, [this]() { StartSession(false); });
+    connect(reset_btn, &QPushButton::clicked, this, [this]() { StartSession(true); });
+    connect(close_btn, &QPushButton::clicked, this, &QDialog::accept);
+    connect(flag_btn, &QPushButton::clicked, this, &DialoguePlaytestDialog::OnAddQuickFlag);
+    connect(quick_flag_edit_, &QLineEdit::returnPressed, this, &DialoguePlaytestDialog::OnAddQuickFlag);
+    connect(var_btn, &QPushButton::clicked, this, &DialoguePlaytestDialog::OnAddQuickVar);
+    connect(quick_var_edit_, &QLineEdit::returnPressed, this, &DialoguePlaytestDialog::OnAddQuickVar);
+}
+
+void DialoguePlaytestDialog::StartSession(bool reset_state) {
+    sound_player_.Stop();
+    if (reset_state) {
+        state_ = initial_state_;
+        effects_log_->clear();
+        effects_log_->appendPlainText("=== State reset to initial snapshot ===");
+    } else {
+        effects_log_->appendPlainText("--- Dialogue session started ---");
+    }
+
+    rpg::DialogueExecutionEffects eff;
+    const bool ok = rpg::DialogueEngine::OpenSessionFromAsset(
+        session_, asset_, {}, 1, asset_.id, state_, eff);
+    if (!ok) {
+        effects_log_->appendPlainText("[ERROR] Failed to open dialogue session (no nodes?).");
+    } else {
+        LogEffects(eff);
+    }
+
+    RefreshView();
+    RefreshStateInspector();
+}
+
+void DialoguePlaytestDialog::LogEffects(const rpg::DialogueExecutionEffects& eff) {
+    if (!eff.play_sound.empty()) {
+        effects_log_->appendPlainText(
+            QString("[sound] %1").arg(QString::fromStdString(eff.play_sound)));
+        if (auto_sound_check_->isChecked() && vfs_) {
+            std::string err;
+            if (!sound_player_.PlayFromVfs(*vfs_, eff.play_sound, &err)) {
+                effects_log_->appendPlainText("  (preview note: " + QString::fromStdString(err) + ")");
+            }
+        }
+    }
+    if (!eff.print_message.empty()) {
+        effects_log_->appendPlainText(
+            QString("[print] \"%1\"").arg(QString::fromStdString(eff.print_message)));
+    }
+    for (const auto& t : eff.fire_targets) {
+        effects_log_->appendPlainText(
+            QString("[fire_target] %1").arg(QString::fromStdString(t)));
+    }
+    for (const auto& it : eff.q2_items) {
+        effects_log_->appendPlainText(
+            QString("[give_q2_item] %1 x%2")
+                .arg(QString::fromStdString(it.item_classname_or_name))
+                .arg(it.count));
+    }
+    for (const auto& ne : eff.npc_effects) {
+        const QString who = ne.target_npc_id.empty()
+            ? QString("self")
+            : QString::fromStdString(ne.target_npc_id);
+        if (ne.has_disposition) {
+            effects_log_->appendPlainText(
+                QString("[set_disposition] %1 -> %2").arg(who, DispositionLabel(ne.disposition)));
+        }
+        if (ne.has_skinnum) {
+            effects_log_->appendPlainText(
+                QString("[set_skin] %1 -> #%2").arg(who).arg(ne.skinnum));
+        }
+        if (ne.has_next_node) {
+            effects_log_->appendPlainText(
+                QString("[set_node] %1 -> '%2'").arg(who, QString::fromStdString(ne.next_node)));
+        }
+    }
+    if (eff.closed) {
+        effects_log_->appendPlainText("[closed] Dialogue ended.");
+    }
+}
+
+void DialoguePlaytestDialog::RefreshView() {
+    while (QLayoutItem* item = choices_layout_->takeAt(0)) {
+        if (QWidget* w = item->widget()) {
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const rpg::DialogueNode* node = session_.CurrentNode();
+    if (!session_.active || !node) {
+        node_badge_label_->setText("Session closed (click 'Restart (keep state)' to talk again)");
+        speaker_label_->setText("[Dialogue Closed]");
+        dialogue_text_label_->setText("Dialogue finished. Use 'Restart (keep state)' to test set_node / follow-up greeting.");
+        choices_layout_->addStretch(1);
+        return;
+    }
+
+    const std::string& speaker = node->speaker.empty() ? session_.asset.default_speaker : node->speaker;
+    const std::string& portrait = node->portrait.empty() ? session_.asset.default_portrait : node->portrait;
+
+    node_badge_label_->setText(
+        QString("Active Node: '%1'%2")
+            .arg(QString::fromStdString(node->id))
+            .arg(portrait.empty() ? QString{} : QString("  |  Portrait: %1").arg(QString::fromStdString(portrait))));
+    speaker_label_->setText(QString::fromStdString(speaker));
+    dialogue_text_label_->setText(QString::fromStdString(node->text));
+
+    int visible_idx = 0;
+    const bool show_locked = show_locked_check_->isChecked();
+
+    for (std::size_t i = 0; i < node->choices.size(); ++i) {
+        const auto& ch = node->choices[i];
+        const bool unlocked = ch.condition.empty() || state_.EvaluateCondition(ch.condition);
+
+        if (unlocked) {
+            const int pick_idx = visible_idx++;
+            QString label = QString("%1. %2").arg(pick_idx + 1).arg(QString::fromStdString(ch.text));
+            if (!ch.next.empty()) {
+                label += QString("   [%1]").arg(QString::fromStdString(ch.next));
+            }
+            auto* btn = new QPushButton(label, choices_container_);
+            btn->setStyleSheet("QPushButton { text-align: left; padding: 6px 10px; }");
+            connect(btn, &QPushButton::clicked, this, [this, pick_idx]() {
+                OnPickChoice(pick_idx);
+            });
+            choices_layout_->addWidget(btn);
+        } else if (show_locked) {
+            QString label = QString("[LOCKED] %1   (requires: %2)")
+                                .arg(QString::fromStdString(ch.text))
+                                .arg(QString::fromStdString(ch.condition));
+            auto* btn = new QPushButton(label, choices_container_);
+            btn->setEnabled(false);
+            btn->setStyleSheet("QPushButton { text-align: left; padding: 5px 10px; color: #94a3b8; }");
+            choices_layout_->addWidget(btn);
+        }
+    }
+
+    if (visible_idx == 0) {
+        auto* btn = new QPushButton("1. [Continue / Close]", choices_container_);
+        btn->setStyleSheet("QPushButton { text-align: left; padding: 6px 10px; }");
+        connect(btn, &QPushButton::clicked, this, [this]() { OnPickChoice(0); });
+        choices_layout_->addWidget(btn);
+    }
+
+    choices_layout_->addStretch(1);
+}
+
+void DialoguePlaytestDialog::RefreshStateInspector() {
+    state_view_->setPlainText(QString::fromStdString(state_.FormatStatusReport()));
+}
+
+void DialoguePlaytestDialog::OnPickChoice(int visible_idx) {
+    rpg::DialogueExecutionEffects eff;
+    if (rpg::DialogueEngine::Choose(session_, visible_idx, state_, eff)) {
+        effects_log_->appendPlainText(QString("> Chose option #%1").arg(visible_idx + 1));
+        LogEffects(eff);
+    }
+    RefreshView();
+    RefreshStateInspector();
+}
+
+void DialoguePlaytestDialog::OnAddQuickFlag() {
+    const std::string key = quick_flag_edit_->text().trimmed().toStdString();
+    if (key.empty()) return;
+    const bool next_val = !state_.GetFlag(key);
+    state_.SetFlag(key, next_val);
+    effects_log_->appendPlainText(
+        QString("[manual] flag '%1' = %2").arg(QString::fromStdString(key), next_val ? "true" : "false"));
+    quick_flag_edit_->clear();
+    RefreshView();
+    RefreshStateInspector();
+}
+
+void DialoguePlaytestDialog::OnAddQuickVar() {
+    const QString raw = quick_var_edit_->text().trimmed();
+    const int eq = raw.indexOf('=');
+    if (eq <= 0) return;
+    const std::string key = raw.left(eq).trimmed().toStdString();
+    bool ok = false;
+    const int val = raw.mid(eq + 1).trimmed().toInt(&ok);
+    if (key.empty() || !ok) return;
+
+    state_.SetVar(key, val);
+    effects_log_->appendPlainText(
+        QString("[manual] var '%1' = %2").arg(QString::fromStdString(key)).arg(val));
+    quick_var_edit_->clear();
+    RefreshView();
+    RefreshStateInspector();
+}
+
+} // namespace dequake::app

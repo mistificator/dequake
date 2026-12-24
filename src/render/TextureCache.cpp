@@ -167,9 +167,11 @@ GLuint TextureCache::GetOrLoadAsset(
 
     GLuint tex_id = fallback_tex_;
     if (loader) {
-        if (auto img = loader->LoadAssetTexture(raw_texture_path, asset_dir, prefer_hd);
-            img && img->Valid()) {
+        if (auto img = loader->LoadTexture(raw_texture_path, prefer_hd); img && img->Valid()) {
             tex_id = CreateTextureFromRgba(*img);
+        } else if (auto asset_img = loader->LoadAssetTexture(raw_texture_path, {}, prefer_hd);
+                   asset_img && asset_img->Valid()) {
+            tex_id = CreateTextureFromRgba(*asset_img);
         }
     }
 

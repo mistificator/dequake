@@ -1,5 +1,6 @@
 #include "models/ModelLoader.hpp"
 #include "models/AssimpModelLoader.hpp"
+#include "models/IqmLoader.hpp"
 #include "models/Md2Loader.hpp"
 #include "models/Md3Loader.hpp"
 #include "models/MdcLoader.hpp"
@@ -293,7 +294,6 @@ std::vector<FrameRangeSpec> CanonicalQ2PlayerRanges() {
     };
 }
 
-// Автоподхват скинов из ../ и нарезка единого .md5anim по парному ../<stem>.md2 для Quake II Remastered MD5
 void ApplyQ2RemasterMd5Fixups(
     const vfs::VirtualFileSystem& vfs,
     ModelAsset& asset,
@@ -319,7 +319,6 @@ void ApplyQ2RemasterMd5Fixups(
                                    ? vfs.FindMountPrefix(norm)
                                    : util::EnsureTrailingSlash(options.base_prefix);
 
-    // 1. Ищем парный .md2 на уровень выше (например, players/male/tris.md2)
     std::string companion_md2_path;
     const std::string direct_md2 = parent_dir + stem + ".md2";
     if (vfs.Exists(direct_md2)) {
@@ -340,7 +339,6 @@ void ApplyQ2RemasterMd5Fixups(
         } catch (...) {}
     }
 
-    // 2. Подбираем реальную текстуру вместо плейсхолдера skin_1_d.tga
     std::string fallback_skin;
     if (companion_md2 && !companion_md2->materials.empty() &&
         !companion_md2->materials[0].diffuse_texture_path.empty()) {
@@ -372,7 +370,6 @@ void ApplyQ2RemasterMd5Fixups(
                 continue;
             }
 
-            // Сначала пробуем найти текстуру в ../ по имени самого материала (без _d)
             std::string stem_try = util::ToLowerAscii(util::FileStem(mat.diffuse_texture_path));
             if (stem_try.size() > 2U && stem_try.ends_with("_d")) {
                 stem_try.resize(stem_try.size() - 2U);
@@ -382,7 +379,6 @@ void ApplyQ2RemasterMd5Fixups(
         }
     }
 
-    // 3. Нарезаем единый скелетный клип (например, 198 кадров игрока) на именованные клипы по .md2
     if (!options.md5anim_override_path.empty() || asset.animations.size() != 1U) {
         return;
     }
@@ -518,6 +514,19 @@ ModelAsset ModelLoader::LoadFromVfs(
         return asset;
     }
 
+    if (fmt == ModelFormat::Iqm) {
+        ModelAsset asset = IqmLoader::LoadFromVfs(vfs, norm);
+        if (options.apply_default_q3_skin) {
+            const auto skins = Q3SkinParser::FindSkinsForModel(vfs, norm);
+            if (!skins.empty()) {
+                if (const auto skin_map = Q3SkinParser::LoadFromVfs(vfs, skins[0].virtual_path)) {
+                    ApplyQ3Skin(asset, *skin_map);
+                }
+            }
+        }
+        return asset;
+    }
+
     // MD5, glTF, GLB, FBX, OBJ -> Assimp поверх read-only VFS
     ModelAsset asset = AssimpModelLoader::LoadFromVfs(vfs, norm, options);
     if (!options.md5anim_override_path.empty() && !asset.animations.empty()) {
@@ -558,7 +567,9 @@ std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
         return Q3SkinParser::FindSkinsForModel(vfs, norm);
     }
 
-    if (asset.format != ModelFormat::Md2 && asset.format != ModelFormat::Md5) {
+    if (asset.format != ModelFormat::Md2 &&
+        asset.format != ModelFormat::Md5 &&
+        asset.format != ModelFormat::Iqm) {
         return {};
     }
 
@@ -571,8 +582,6 @@ std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
         scan_dirs.push_back(dir);
     }
 
-    // Для Quake II Remastered MD5 (players/male/md5/tris.md5mesh, models/monsters/.../md5/tris.md5mesh)
-    // текстуры скинов лежат на уровень выше (../)
     if (asset.format == ModelFormat::Md5 && (dir == "md5/" || dir.ends_with("/md5/"))) {
         const std::string parent = ParentDirectoryOfDir(dir);
         if (!parent.empty()) {
@@ -611,7 +620,6 @@ std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
         }
     }
 
-    // Сохраняем все встроенные скины из заголовка MD2 (например, monster_soldier или мультискиновый tris.md2)
     if (asset.format == ModelFormat::Md2) {
         for (const auto& mat : asset.materials) {
             if (!mat.diffuse_texture_path.empty()) {
@@ -707,8 +715,8 @@ std::optional<AnimationClip> ModelLoader::LoadExternalMd5Animation(
 }
 
 std::vector<vfs::FileEntry> ModelLoader::ListSupportedModels(const vfs::VirtualFileSystem& vfs) {
-    static constexpr std::array<std::string_view, 9> kExts = {
-        ".md2", ".md3", ".mdc", ".mds", ".md5mesh", ".gltf", ".glb", ".fbx", ".obj"
+    static constexpr std::array<std::string_view, 10> kExts = {
+        ".md2", ".md3", ".mdc", ".mds", ".md5mesh", ".iqm", ".gltf", ".glb", ".fbx", ".obj"
     };
 
     std::vector<vfs::FileEntry> out;

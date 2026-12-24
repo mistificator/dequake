@@ -113,8 +113,8 @@ void ActorBakePanel::BuildUi() {
     id_form->addRow("Name:", display_name_edit_);
     layout->addWidget(id_group);
 
-    // --- 2. Настройки запекания и бюджет MD2 ---
-    auto* cfg_group = new QGroupBox("MD2 Export & Budget", content);
+    // --- 2. Настройки запекания и бюджет ---
+    auto* cfg_group = new QGroupBox("Export Formats & Budget (MD2 + MD5)", content);
     auto* cfg_layout = new QVBoxLayout(cfg_group);
     cfg_layout->setSpacing(6);
 
@@ -149,9 +149,16 @@ void ActorBakePanel::BuildUi() {
     max_verts_spin_->setToolTip("Classic MD2 hard limit is 2048 vertices (higher meshes will be decimated on bake)");
     tex_row->addWidget(max_verts_spin_);
     cfg_form->addRow("Atlas:", tex_row);
+
+    export_md5_check_ = new QCheckBox("Also bake MD5 (.md5mesh + .md5anim)", cfg_group);
+    export_md5_check_->setChecked(true);
+    export_md5_check_->setToolTip(
+        "Parallel skeletal export into models/dequake/<id>/md5/ without the 2048-vertex MD2 limit");
+    cfg_form->addRow("MD5:", export_md5_check_);
+
     cfg_layout->addLayout(cfg_form);
 
-    budget_label_ = new QLabel("Load a model to inspect MD2 budget", cfg_group);
+    budget_label_ = new QLabel("Load a model to inspect MD2/MD5 budget", cfg_group);
     budget_label_->setWordWrap(true);
     cfg_layout->addWidget(budget_label_);
 
@@ -296,9 +303,9 @@ void ActorBakePanel::BuildUi() {
     render_portrait_btn_->setToolTip(
         "Frame the character's head in 3D viewport and save a dialogue portrait (pics/dequake/portraits/<id>.png + .pcx)");
 
-    bake_md2_btn_ = new QPushButton("Bake to MD2...", content);
+    bake_md2_btn_ = new QPushButton("Bake to MD2 + MD5...", content);
     bake_md2_btn_->setEnabled(false);
-    bake_md2_btn_->setToolTip("Bake assembled model, multi-skin atlases (PNG/TGA+PCX) and actor.dqmodel.json");
+    bake_md2_btn_->setToolTip("Bake assembled model to MD2 (+ optional parallel MD5), multi-skin atlases and actor.dqmodel.json");
 
     export_row->addWidget(render_portrait_btn_);
     export_row->addWidget(bake_md2_btn_, 1);
@@ -310,6 +317,10 @@ void ActorBakePanel::BuildUi() {
     // --- Сигналы ---
     connect(weapon_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
     connect(max_verts_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { RefreshBudgetSummary(); });
+    connect(export_md5_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        bake_md2_btn_->setText(checked ? "Bake to MD2 + MD5..." : "Bake to MD2...");
+        RefreshBudgetSummary();
+    });
 
     connect(skin_variants_table_, &QTableWidget::itemSelectionChanged, this, [this]() {
         const auto items = skin_variants_table_->selectedItems();
@@ -558,7 +569,6 @@ void ActorBakePanel::OpenTintVariantDialog(int edit_variant_index) {
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     form->addRow(buttons);
 
-    // Сразу показываем живой предпросмотр при открытии диалога
     emit_live_preview();
 
     if (dlg.exec() == QDialog::Accepted) {
@@ -659,6 +669,11 @@ void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
         QSignalBlocker b3(max_verts_spin_);
         max_verts_spin_->setValue(std::clamp(recipe.max_vertices, 256, models::ActorBakeRecipe::kMd2MaxVertices));
     }
+    {
+        QSignalBlocker b4(export_md5_check_);
+        export_md5_check_->setChecked(recipe.export_md5);
+    }
+    bake_md2_btn_->setText(recipe.export_md5 ? "Bake to MD2 + MD5..." : "Bake to MD2...");
 
     for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
         const auto& m = recipe.anims[i];
@@ -693,6 +708,7 @@ void ActorBakePanel::FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) co
         static_cast<models::ActorSkinFormat>(skin_format_combo_->currentData().toInt());
     in_out_recipe.atlas_size = atlas_size_combo_->currentData().toInt();
     in_out_recipe.max_vertices = max_verts_spin_->value();
+    in_out_recipe.export_md5 = export_md5_check_->isChecked();
     in_out_recipe.skin_variants = skin_variants_;
 
     for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
@@ -756,9 +772,13 @@ void ActorBakePanel::RefreshBudgetSummary() {
 
     QString status;
     if (over_verts || over_tris) {
-        status = QString("<span style='color:#ffb84d;'><b>OVER MD2 LIMIT</b> (auto-decimate on bake)</span>");
+        status = export_md5_check_->isChecked()
+        ? QString("<span style='color:#ffb84d;'><b>MD2 decimate</b></span> / <span style='color:#4ec970;'><b>MD5 full</b></span>")
+        : QString("<span style='color:#ffb84d;'><b>OVER MD2 LIMIT</b> (auto-decimate on bake)</span>");
     } else {
-        status = QString("<span style='color:#4ec970;'><b>MD2 LIMIT OK</b></span>");
+        status = export_md5_check_->isChecked()
+        ? QString("<span style='color:#4ec970;'><b>MD2 + MD5 OK</b></span>")
+        : QString("<span style='color:#4ec970;'><b>MD2 LIMIT OK</b></span>");
     }
 
     QString wep_note;

@@ -23,6 +23,10 @@ add_library(dequake_patch_runtime STATIC
     rpg/DialogueEngine.cpp
     rpg/RpgStateStore.hpp
     rpg/RpgStateStore.cpp
+    rpg/HudProfileManager.hpp
+    rpg/HudProfileManager.cpp
+    rpg/DebugSocketServer.hpp
+    rpg/DebugSocketServer.cpp
     rpg/dequake_rpg_bridge.h
     rpg/dequake_rpg_bridge.cpp
     rpg/dequake_dialogue_bridge.h
@@ -43,6 +47,10 @@ target_link_libraries(dequake_patch_runtime
         glm::glm
         nlohmann_json::nlohmann_json
 )
+
+if(WIN32)
+    target_link_libraries(dequake_patch_runtime PUBLIC ws2_32)
+endif()
 
 if(MSVC)
     target_compile_options(dequake_patch_runtime PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -87,6 +95,12 @@ add_library(dequake_core STATIC
     textures/TextureAtlasPacker.cpp
     textures/TextureLoader.hpp
     textures/TextureLoader.cpp
+    textures/WalWriter.hpp
+    textures/WalWriter.cpp
+    patches/TexturePatchSet.hpp
+    patches/TexturePatchSet.cpp
+    patches/BspTextureExporter.hpp
+    patches/BspTextureExporter.cpp
     models/Md2Writer.hpp
     models/Md2Writer.cpp
     models/ModelTypes.hpp
@@ -118,6 +132,10 @@ add_library(dequake_core STATIC
     models/RtcwAssemblyResolver.cpp
     models/ModelLoader.hpp
     models/ModelLoader.cpp
+    models/IqmLoader.hpp
+    models/IqmLoader.cpp
+    models/Md5Writer.hpp
+    models/Md5Writer.cpp
 )
 
 add_library(dequake::core ALIAS dequake_core)

@@ -15,14 +15,18 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
 #include <glm/trigonometric.hpp>
@@ -80,6 +84,94 @@ struct BuiltTopology {
 struct ResolvedSlotSet {
     std::array<LoadedSlot, kBakeSlotCount> slots;
 };
+
+struct RigidPose {
+    glm::vec3 pos{ 0.0f };
+    glm::quat rot{ 1.0f, 0.0f, 0.0f, 0.0f };
+};
+
+struct Md5JointSource {
+    BakeSlotKind slot = BakeSlotKind::Primary;
+    int node_index = -1; // >= 0 -> node_model_transforms[node_index]; < 0 -> slot world
+    int bone_index = -1; // >= 0 -> индекс кости в исходном ModelAsset
+};
+
+struct Md5SkeletonPlan {
+    std::vector<models::Md5JointBindInput> bind_joints;
+    std::vector<Md5JointSource> sources;
+    std::array<std::vector<int>, kBakeSlotCount> bone_to_md5_joint;
+    std::array<int, kBakeSlotCount> slot_rigid_joint{ -1, -1, -1, -1 };
+    bool has_morph_only_primary = false;
+};
+
+const char* SlotShortPrefix(BakeSlotKind kind) noexcept {
+    switch (kind) {
+    case BakeSlotKind::Primary: return "primary";
+    case BakeSlotKind::Upper:   return "upper";
+    case BakeSlotKind::Head:    return "head";
+    case BakeSlotKind::Weapon:  return "weapon";
+    default:                    return "slot";
+    }
+}
+
+RigidPose DecomposeRigid(const glm::mat4& m) noexcept {
+    RigidPose out;
+    out.pos = glm::vec3(m[3]);
+
+    glm::vec3 c0(m[0]);
+    glm::vec3 c1(m[1]);
+    glm::vec3 c2(m[2]);
+
+    const float l0 = glm::length(c0);
+    const float l1 = glm::length(c1);
+    const float l2 = glm::length(c2);
+    if (l0 < 1e-6f || l1 < 1e-6f || l2 < 1e-6f) {
+        return out;
+    }
+
+    c0 /= l0;
+    c1 /= l1;
+    c2 /= l2;
+
+    // Ортонормализация Грама-Шмидта (убираем масштаб из матрицы вращения для MD5-кватерниона)
+    c1 = c1 - c0 * glm::dot(c0, c1);
+    const float n1 = glm::length(c1);
+    c1 = (n1 > 1e-6f) ? (c1 / n1) : glm::vec3(0.0f, 1.0f, 0.0f);
+    c2 = glm::cross(c0, c1);
+    const float n2 = glm::length(c2);
+    if (n2 > 1e-6f) {
+        c2 /= n2;
+    }
+
+    glm::mat3 rot_m;
+    rot_m[0] = c0;
+    rot_m[1] = c1;
+    rot_m[2] = c2;
+    out.rot = glm::normalize(glm::quat_cast(rot_m));
+    return out;
+}
+
+std::string MakeUniqueJointName(
+    std::string_view base_name,
+    BakeSlotKind kind,
+    std::unordered_set<std::string>& used) {
+    std::string cand = base_name.empty()
+    ? (std::string("slot_") + SlotShortPrefix(kind))
+    : std::string(base_name);
+    if (used.insert(cand).second) {
+        return cand;
+    }
+    const std::string prefixed = std::string(SlotShortPrefix(kind)) + "_" + cand;
+    if (used.insert(prefixed).second) {
+        return prefixed;
+    }
+    for (int n = 1; ; ++n) {
+        const std::string numbered = prefixed + "_" + std::to_string(n);
+        if (used.insert(numbered).second) {
+            return numbered;
+        }
+    }
+}
 
 std::string SanitizeActorDirName(std::string_view raw) {
     std::string out;
@@ -366,7 +458,6 @@ textures::RgbaImage LoadMaterialImage(
     return MakeSolidColorTile(mat.diffuse_color);
 }
 
-// Применяет .skin ИЛИ прямую текстуру скина (MD2/MD5) к лёгкой заглушке материалов слота
 VariantSlotMaterials ResolveVariantSlotMaterials(
     const vfs::VirtualFileSystem& vfs,
     const LoadedSlot& slot,
@@ -742,6 +833,244 @@ void EvaluateTopologyFrame(
     }
 }
 
+// --- Сборка единого скелета и меша для параллельного экспорта в MD5 v10 ---
+
+glm::mat4 EvaluateMd5JointWorld(
+    const ResolvedSlotSet& resolved,
+    const Md5JointSource& src,
+    const std::array<EvaluatedPose, 4>& poses,
+    const std::array<glm::mat4, 4>& worlds) {
+    const auto s_idx = static_cast<std::size_t>(src.slot);
+    const glm::mat4& slot_world = worlds[s_idx];
+    const auto& pose = poses[s_idx];
+
+    if (src.node_index >= 0 &&
+        static_cast<std::size_t>(src.node_index) < pose.node_model_transforms.size()) {
+        return slot_world * pose.node_model_transforms[static_cast<std::size_t>(src.node_index)];
+    }
+
+    const auto& asset = resolved.slots[s_idx].asset;
+    if (asset && src.bone_index >= 0 &&
+        static_cast<std::size_t>(src.bone_index) < asset->bones.size() &&
+        static_cast<std::size_t>(src.bone_index) < pose.bone_matrices.size()) {
+        return slot_world *
+               pose.bone_matrices[static_cast<std::size_t>(src.bone_index)] *
+               glm::inverse(asset->bones[static_cast<std::size_t>(src.bone_index)].offset_matrix);
+    }
+
+    return slot_world;
+}
+
+Md5SkeletonPlan BuildMd5SkeletonPlan(
+    const ResolvedSlotSet& resolved,
+    const std::vector<BakeSlotKind>& active_slots,
+    const std::array<EvaluatedPose, 4>& bind_poses,
+    const std::array<glm::mat4, 4>& bind_worlds) {
+    Md5SkeletonPlan plan;
+    std::unordered_set<std::string> used_names;
+
+    for (const auto kind : active_slots) {
+        const auto s_idx = static_cast<std::size_t>(kind);
+        const auto& sl = resolved.slots[s_idx];
+        if (!sl.asset) {
+            continue;
+        }
+        const auto& asset = *sl.asset;
+
+        if (asset.HasSkeleton()) {
+            const std::size_t nb = asset.bones.size();
+            plan.bone_to_md5_joint[s_idx].assign(nb, -1);
+
+            std::vector<int> bone_node_idx(nb, -1);
+            for (std::size_t n = 0; n < asset.nodes.size(); ++n) {
+                const int bi = asset.nodes[n].bone_index;
+                if (bi >= 0 && static_cast<std::size_t>(bi) < nb && bone_node_idx[static_cast<std::size_t>(bi)] < 0) {
+                    bone_node_idx[static_cast<std::size_t>(bi)] = static_cast<int>(n);
+                }
+            }
+
+            const std::size_t base_joint = plan.bind_joints.size();
+            for (std::size_t b = 0; b < nb; ++b) {
+                const int md5_j = static_cast<int>(base_joint + b);
+                plan.bone_to_md5_joint[s_idx][b] = md5_j;
+
+                Md5JointSource src;
+                src.slot = kind;
+                src.node_index = bone_node_idx[b];
+                src.bone_index = static_cast<int>(b);
+
+                const glm::mat4 m_bind = EvaluateMd5JointWorld(resolved, src, bind_poses, bind_worlds);
+                const RigidPose rp = DecomposeRigid(m_bind);
+
+                models::Md5JointBindInput jb;
+                jb.name = MakeUniqueJointName(asset.bones[b].name, kind, used_names);
+                jb.parent = -1;
+                jb.position = rp.pos;
+                jb.orientation = rp.rot;
+
+                plan.bind_joints.push_back(std::move(jb));
+                plan.sources.push_back(src);
+            }
+
+            // Восстанавливаем родительские связи внутри скелета этого слота
+            for (std::size_t b = 0; b < nb; ++b) {
+                const int n_idx = bone_node_idx[b];
+                if (n_idx < 0) {
+                    continue;
+                }
+                int cur = asset.nodes[static_cast<std::size_t>(n_idx)].parent_index;
+                int guard = 0;
+                while (cur >= 0 && static_cast<std::size_t>(cur) < asset.nodes.size() && guard++ < 256) {
+                    const int p_bone = asset.nodes[static_cast<std::size_t>(cur)].bone_index;
+                    if (p_bone >= 0 && static_cast<std::size_t>(p_bone) < nb &&
+                        static_cast<std::size_t>(p_bone) != b) {
+                        plan.bind_joints[base_joint + b].parent = plan.bone_to_md5_joint[s_idx][static_cast<std::size_t>(p_bone)];
+                        break;
+                    }
+                    cur = asset.nodes[static_cast<std::size_t>(cur)].parent_index;
+                }
+            }
+
+            plan.slot_rigid_joint[s_idx] = static_cast<int>(base_joint);
+        } else {
+            if (kind == BakeSlotKind::Primary && asset.HasMorphFrames()) {
+                plan.has_morph_only_primary = true;
+            }
+            const int md5_j = static_cast<int>(plan.bind_joints.size());
+            Md5JointSource src;
+            src.slot = kind;
+            src.node_index = -1;
+            src.bone_index = -1;
+
+            const RigidPose rp = DecomposeRigid(bind_worlds[s_idx]);
+            models::Md5JointBindInput jb;
+            jb.name = MakeUniqueJointName(std::string("slot_") + SlotShortPrefix(kind), kind, used_names);
+            jb.parent = -1;
+            jb.position = rp.pos;
+            jb.orientation = rp.rot;
+
+            plan.bind_joints.push_back(std::move(jb));
+            plan.sources.push_back(src);
+            plan.slot_rigid_joint[s_idx] = md5_j;
+        }
+    }
+
+    return plan;
+}
+
+models::Md5BakeInput InitMd5BakeInput(
+    const ResolvedSlotSet& resolved,
+    const BuiltTopology& topo,
+    const Md5SkeletonPlan& plan,
+    const std::array<EvaluatedPose, 4>& bind_poses,
+    const std::array<glm::mat4, 4>& bind_worlds,
+    std::string shader_name,
+    int frame_rate) {
+    models::Md5BakeInput md5;
+    md5.frame_rate = std::clamp(frame_rate, 1, 60);
+    md5.joints = plan.bind_joints;
+
+    models::Md5MeshInput mesh;
+    mesh.shader = std::move(shader_name);
+    mesh.vertices.resize(topo.total_vertices);
+    mesh.indices = topo.indices;
+
+    for (const auto& part : topo.parts) {
+        const auto s_idx = static_cast<std::size_t>(part.slot);
+        const auto& sl = resolved.slots[s_idx];
+        const auto& asset = *sl.asset;
+        const auto& sub = asset.meshes[part.submesh_index];
+        const auto& pose = bind_poses[s_idx];
+        const glm::mat4& slot_world = bind_worlds[s_idx];
+        const bool use_skinning = asset.HasSkeleton() && !pose.bone_matrices.empty();
+
+        glm::mat4 rigid_world = slot_world;
+        if (!use_skinning && sl.has_node_mesh_refs &&
+            part.submesh_index < sl.mesh_owner_node.size()) {
+            const int owner = sl.mesh_owner_node[part.submesh_index];
+            if (owner >= 0 && static_cast<std::size_t>(owner) < pose.node_model_transforms.size()) {
+                rigid_world = slot_world * pose.node_model_transforms[static_cast<std::size_t>(owner)];
+            }
+        }
+
+        const int fallback_joint = std::max(0, plan.slot_rigid_joint[s_idx]);
+        const auto& bone_map = plan.bone_to_md5_joint[s_idx];
+
+        for (std::size_t v = 0; v < sub.vertices.size(); ++v) {
+            const auto& sv = sub.vertices[v];
+            const std::size_t dst_idx = part.vertex_offset + v;
+            auto& mv = mesh.vertices[dst_idx];
+            mv.uv = topo.uvs[dst_idx];
+            mv.joint_ids = { -1, -1, -1, -1 };
+            mv.joint_weights = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+            if (use_skinning) {
+                glm::mat4 skin(0.0f);
+                float wsum = 0.0f;
+                std::size_t out_k = 0;
+                for (std::size_t k = 0; k < models::kMaxBoneInfluences; ++k) {
+                    const std::int32_t bid = sv.bone_ids[k];
+                    const float w = sv.bone_weights[k];
+                    if (bid >= 0 && w > 1e-5f &&
+                        static_cast<std::size_t>(bid) < pose.bone_matrices.size() &&
+                        static_cast<std::size_t>(bid) < bone_map.size() &&
+                        bone_map[static_cast<std::size_t>(bid)] >= 0) {
+                        skin += pose.bone_matrices[static_cast<std::size_t>(bid)] * w;
+                        wsum += w;
+                        mv.joint_ids[out_k] = bone_map[static_cast<std::size_t>(bid)];
+                        mv.joint_weights[out_k] = w;
+                        ++out_k;
+                    }
+                }
+                const glm::mat4 full = (wsum > 1e-5f) ? (slot_world * skin) : slot_world;
+                mv.position = glm::vec3(full * glm::vec4(sv.position, 1.0f));
+                if (out_k == 0) {
+                    mv.joint_ids[0] = fallback_joint;
+                    mv.joint_weights[0] = 1.0f;
+                }
+            } else {
+                mv.position = glm::vec3(rigid_world * glm::vec4(sv.position, 1.0f));
+                mv.joint_ids[0] = fallback_joint;
+                mv.joint_weights[0] = 1.0f;
+            }
+        }
+    }
+
+    md5.meshes.push_back(std::move(mesh));
+    return md5;
+}
+
+models::Md5AnimFrameInput CaptureMd5AnimFrame(
+    const ResolvedSlotSet& resolved,
+    const Md5SkeletonPlan& plan,
+    const std::array<EvaluatedPose, 4>& poses,
+    const std::array<glm::mat4, 4>& worlds,
+    const std::vector<glm::vec3>& frame_positions) {
+    models::Md5AnimFrameInput out;
+    const std::size_t nj = plan.sources.size();
+    out.joint_positions.resize(nj);
+    out.joint_orientations.resize(nj);
+
+    for (std::size_t j = 0; j < nj; ++j) {
+        const glm::mat4 m = EvaluateMd5JointWorld(resolved, plan.sources[j], poses, worlds);
+        const RigidPose rp = DecomposeRigid(m);
+        out.joint_positions[j] = rp.pos;
+        out.joint_orientations[j] = rp.rot;
+    }
+
+    if (!frame_positions.empty()) {
+        glm::vec3 bmin(std::numeric_limits<float>::max());
+        glm::vec3 bmax(std::numeric_limits<float>::lowest());
+        for (const auto& p : frame_positions) {
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+        }
+        out.bounds_min = bmin;
+        out.bounds_max = bmax;
+    }
+    return out;
+}
+
 std::string FormatMd2FrameName(models::ActorAnimSlot slot, int index_1based) {
     char buf[16]{};
     const std::string_view key = models::ActorAnimSlotKey(slot);
@@ -931,14 +1260,41 @@ ModelBakeResult ModelBaker::BakeActor(
         wep_md2.indices = weapon_topo->indices;
     }
 
-    std::vector<models::ModelVertex> morph_scratch;
-    const EvaluatedPose head_bind = resolved.slots[kH].asset
-                                        ? ModelAnimator::EvaluateBindPose(*resolved.slots[kH].asset)
-                                        : EvaluatedPose{};
-    const EvaluatedPose wep_bind = resolved.slots[kW].asset
-                                       ? ModelAnimator::EvaluateBindPose(*resolved.slots[kW].asset)
-                                       : EvaluatedPose{};
+    // Bind-позы всех слотов (для параллельного запекания в MD5)
+    std::array<EvaluatedPose, 4> bind_poses;
+    bind_poses[kP] = ModelAnimator::EvaluateBindPose(*resolved.slots[kP].asset);
+    if (resolved.slots[kU].asset) bind_poses[kU] = ModelAnimator::EvaluateBindPose(*resolved.slots[kU].asset);
+    if (resolved.slots[kH].asset) bind_poses[kH] = ModelAnimator::EvaluateBindPose(*resolved.slots[kH].asset);
+    if (resolved.slots[kW].asset) bind_poses[kW] = ModelAnimator::EvaluateBindPose(*resolved.slots[kW].asset);
 
+    std::array<glm::mat4, 4> bind_worlds{ glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f) };
+    ComputeSlotWorldTransforms(resolved, recipe, bind_poses, bind_worlds);
+
+    std::optional<Md5SkeletonPlan> body_md5_plan;
+    std::optional<models::Md5BakeInput> body_md5;
+    std::optional<Md5SkeletonPlan> wep_md5_plan;
+    std::optional<models::Md5BakeInput> wep_md5;
+
+    if (recipe.export_md5) {
+        body_md5_plan = BuildMd5SkeletonPlan(resolved, body_slots, bind_poses, bind_worlds);
+        if (body_md5_plan->has_morph_only_primary) {
+            result.warnings.push_back(
+                "Primary model uses vertex-morph animation (MD2/MD3): MD2 carries full vertex morphs; "
+                "parallel MD5 export preserves rigid slot/tag transforms only.");
+        }
+        body_md5 = InitMd5BakeInput(
+            resolved, body_topo, *body_md5_plan, bind_poses, bind_worlds,
+            actor_vdir + "skin", 10);
+
+        if (weapon_topo) {
+            wep_md5_plan = BuildMd5SkeletonPlan(resolved, { BakeSlotKind::Weapon }, bind_poses, bind_worlds);
+            wep_md5 = InitMd5BakeInput(
+                resolved, *weapon_topo, *wep_md5_plan, bind_poses, bind_worlds,
+                actor_vdir + "weapon_skin", 10);
+        }
+    }
+
+    std::vector<models::ModelVertex> morph_scratch;
     int frame_cursor = 0;
 
     for (std::size_t s = 0; s < models::kActorAnimSlotCount; ++s) {
@@ -982,15 +1338,15 @@ ModelBakeResult ModelBaker::BakeActor(
             std::array<EvaluatedPose, 4> poses;
             poses[kP] = (p_clip >= 0)
                             ? ModelAnimator::Evaluate(*resolved.slots[kP].asset, p_clip, u * dur_p, mapping.loop)
-                            : ModelAnimator::EvaluateBindPose(*resolved.slots[kP].asset);
+                            : bind_poses[kP];
 
             if (resolved.slots[kU].asset) {
                 poses[kU] = (u_clip >= 0)
                 ? ModelAnimator::Evaluate(*resolved.slots[kU].asset, u_clip, u * dur_u, mapping.loop)
-                : ModelAnimator::EvaluateBindPose(*resolved.slots[kU].asset);
+                : bind_poses[kU];
             }
-            poses[kH] = head_bind;
-            poses[kW] = wep_bind;
+            poses[kH] = bind_poses[kH];
+            poses[kW] = bind_poses[kW];
 
             std::array<glm::mat4, 4> worlds{ glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f) };
             ComputeSlotWorldTransforms(resolved, recipe, poses, worlds);
@@ -999,11 +1355,19 @@ ModelBakeResult ModelBaker::BakeActor(
 
             models::Md2BakeFrameInput bframe;
             EvaluateTopologyFrame(resolved, body_topo, poses, worlds, fname, bframe, morph_scratch);
+            if (body_md5 && body_md5_plan) {
+                body_md5->frames.push_back(
+                    CaptureMd5AnimFrame(resolved, *body_md5_plan, poses, worlds, bframe.positions));
+            }
             body_md2.frames.push_back(std::move(bframe));
 
             if (weapon_topo) {
                 models::Md2BakeFrameInput wframe;
                 EvaluateTopologyFrame(resolved, *weapon_topo, poses, worlds, fname, wframe, morph_scratch);
+                if (wep_md5 && wep_md5_plan) {
+                    wep_md5->frames.push_back(
+                        CaptureMd5AnimFrame(resolved, *wep_md5_plan, poses, worlds, wframe.positions));
+                }
                 wep_md2.frames.push_back(std::move(wframe));
             }
 
@@ -1015,22 +1379,21 @@ ModelBakeResult ModelBaker::BakeActor(
     }
 
     if (body_md2.frames.empty()) {
-        std::array<EvaluatedPose, 4> poses;
-        poses[kP] = ModelAnimator::EvaluateBindPose(*resolved.slots[kP].asset);
-        if (resolved.slots[kU].asset) poses[kU] = ModelAnimator::EvaluateBindPose(*resolved.slots[kU].asset);
-        poses[kH] = head_bind;
-        poses[kW] = wep_bind;
-
-        std::array<glm::mat4, 4> worlds{ glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f) };
-        ComputeSlotWorldTransforms(resolved, recipe, poses, worlds);
-
         models::Md2BakeFrameInput bframe;
-        EvaluateTopologyFrame(resolved, body_topo, poses, worlds, "stand01", bframe, morph_scratch);
+        EvaluateTopologyFrame(resolved, body_topo, bind_poses, bind_worlds, "stand01", bframe, morph_scratch);
+        if (body_md5 && body_md5_plan) {
+            body_md5->frames.push_back(
+                CaptureMd5AnimFrame(resolved, *body_md5_plan, bind_poses, bind_worlds, bframe.positions));
+        }
         body_md2.frames.push_back(std::move(bframe));
 
         if (weapon_topo) {
             models::Md2BakeFrameInput wframe;
-            EvaluateTopologyFrame(resolved, *weapon_topo, poses, worlds, "stand01", wframe, morph_scratch);
+            EvaluateTopologyFrame(resolved, *weapon_topo, bind_poses, bind_worlds, "stand01", wframe, morph_scratch);
+            if (wep_md5 && wep_md5_plan) {
+                wep_md5->frames.push_back(
+                    CaptureMd5AnimFrame(resolved, *wep_md5_plan, bind_poses, bind_worlds, wframe.positions));
+            }
             wep_md2.frames.push_back(std::move(wframe));
         }
 
@@ -1069,6 +1432,14 @@ ModelBakeResult ModelBaker::BakeActor(
 
     result.body_stats = models::Md2Writer::SaveToFile(result.body_md2_path, body_md2);
 
+    if (body_md5) {
+        result.body_md5mesh_path = actor_dir / "md5" / "tris.md5mesh";
+        result.body_md5anim_path = actor_dir / "md5" / "tris.md5anim";
+        result.body_md5_stats = models::Md5Writer::SavePair(
+            result.body_md5mesh_path, result.body_md5anim_path, *body_md5);
+        result.has_md5 = true;
+    }
+
     if (weapon_topo) {
         result.has_separate_weapon = true;
         result.weapon_md2_path = actor_dir / "weapon.md2";
@@ -1082,6 +1453,14 @@ ModelBakeResult ModelBaker::BakeActor(
                 q2_palette);
         }
         result.weapon_stats = models::Md2Writer::SaveToFile(result.weapon_md2_path, wep_md2);
+
+        if (wep_md5) {
+            result.weapon_md5mesh_path = actor_dir / "md5" / "weapon.md5mesh";
+            result.weapon_md5anim_path = actor_dir / "md5" / "weapon.md5anim";
+            result.weapon_md5_stats = models::Md5Writer::SavePair(
+                result.weapon_md5mesh_path, result.weapon_md5anim_path, *wep_md5);
+            result.has_weapon_md5 = true;
+        }
     }
 
     result.total_frames = frame_cursor;
@@ -1092,8 +1471,16 @@ ModelBakeResult ModelBaker::BakeActor(
     manifest["classname"] = "misc_actor_" + result.actor_id;
     manifest["display_name"] = recipe.display_name.empty() ? result.actor_id : recipe.display_name;
     manifest["model"] = actor_vdir + "tris.md2";
+    if (result.has_md5) {
+        manifest["md5_model"] = actor_vdir + "md5/tris.md5mesh";
+        manifest["md5_anim"] = actor_vdir + "md5/tris.md5anim";
+    }
     if (result.has_separate_weapon) {
         manifest["weapon_model"] = actor_vdir + "weapon.md2";
+        if (result.has_weapon_md5) {
+            manifest["md5_weapon_model"] = actor_vdir + "md5/weapon.md5mesh";
+            manifest["md5_weapon_anim"] = actor_vdir + "md5/weapon.md5anim";
+        }
     }
     manifest["mins"] = { -16, -16, -24 };
     manifest["maxs"] = {  16,  16,  32 };

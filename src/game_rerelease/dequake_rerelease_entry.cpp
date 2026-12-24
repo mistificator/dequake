@@ -59,6 +59,7 @@ constexpr bool HasFlag(EnumT value, EnumT flag) noexcept {
 }
 
 game_import_t s_import{};
+game_import_t s_hooked_import{};
 bool s_has_import = false;
 InitFn s_orig_init = nullptr;
 ShutdownFn s_orig_shutdown = nullptr;
@@ -73,6 +74,8 @@ ServerCommandFn s_orig_server_command = nullptr;
 RunFrameFn s_orig_run_frame = nullptr;
 cvar_t* s_overrides_cvar = nullptr;
 cvar_t* s_game_cvar = nullptr;
+cvar_t* s_hud_cvar = nullptr;
+cvar_t* s_debug_port_cvar = nullptr;
 char s_dll_dir[DEQ_DLL_DIR_BUF_SIZE]{};
 
 std::vector<FrozenEdictState> s_frozen;
@@ -103,6 +106,15 @@ int EdictIndex(const edict_t* ent) noexcept {
         return -1;
     }
     return static_cast<int>(diff);
+}
+
+// Перехват configstring из upstream-логики (захват и подмена CS_STATUSBAR)
+void Dequake_ConfigString(int num, const char* val) {
+    if (!s_has_import || !s_import.configstring) {
+        return;
+    }
+    const char* filtered = dequake_rt_filter_configstring(num, val);
+    s_import.configstring(num, filtered ? filtered : "");
 }
 
 // --- Реализация DequakeEngineOps для Quake II Remastered ---
@@ -163,6 +175,18 @@ const char* OpArgv(int n) { return (s_has_import && s_import.argv) ? s_import.ar
 const char* OpArgs() { return (s_has_import && s_import.args) ? s_import.args() : ""; }
 const char* OpGetOverridesCvar() { return s_overrides_cvar ? s_overrides_cvar->string : ""; }
 const char* OpGetGameCvar() { return s_game_cvar ? s_game_cvar->string : ""; }
+const char* OpGetHudCvar() { return s_hud_cvar ? s_hud_cvar->string : ""; }
+
+int OpGetDebugPortCvar() {
+    return s_debug_port_cvar ? static_cast<int>(s_debug_port_cvar->value) : DEQ_DEFAULT_DEBUG_PORT;
+}
+
+void OpAddCommandString(const char* text) {
+    if (s_has_import && s_import.AddCommandString && text && text[0] != '\0') {
+        s_import.AddCommandString(text);
+    }
+}
+
 const char* OpGetMapname() { return level.mapname; }
 int OpGetMaxClients() { return static_cast<int>(game.maxclients); }
 int OpGetNumEdicts() { return static_cast<int>(globals.num_edicts); }
@@ -568,6 +592,36 @@ void OpDelayEdictThink(int idx) {
     }
 }
 
+void OpTeleportPlayer(int player_idx, float x, float y, float z, float yaw, float pitch) {
+    edict_t* ent = EdictByIdx(player_idx);
+    if (!ent || !ent->client) return;
+
+    ent->s.origin = { x, y, z };
+    ent->s.old_origin = ent->s.origin;
+    ent->velocity = {};
+    ent->s.event = EV_PLAYER_TELEPORT;
+
+    ent->client->ps.pmove.origin = ent->s.origin;
+    ent->client->ps.pmove.velocity = {};
+
+    const vec3_t target_angles{ pitch, yaw, 0.0f };
+    ent->client->ps.pmove.delta_angles = target_angles - ent->client->resp.cmd_angles;
+    ent->s.angles = { 0.0f, yaw, 0.0f };
+    ent->client->ps.viewangles = target_angles;
+    ent->client->v_angle = target_angles;
+
+    if (s_has_import && s_import.linkentity) {
+        s_import.linkentity(ent);
+    }
+}
+
+void OpSetPlayerStroyentStat(int player_idx, int32_t value) {
+    edict_t* ent = EdictByIdx(player_idx);
+    if (!ent || !ent->client) return;
+    ent->client->ps.stats[STAT_FRAGS] =
+        static_cast<int16_t>(std::clamp<int32_t>(value, -32768, 32767));
+}
+
 // --- Хуки game_export_t ---
 
 char* WrapJsonSaveOutput(char* orig_json, size_t* out_size, bool is_level) {
@@ -720,6 +774,7 @@ void AttachRereleaseOps() {
     DequakeEngineOps ops{};
     ops.tick_ms = DEQ_RERELEASE_TICK_MS;
     ops.anim_divisor = DEQ_RERELEASE_ANIM_DIVISOR;
+    ops.cs_statusbar = static_cast<int>(CS_STATUSBAR);
     ops.cs_playerskins = static_cast<int>(CS_PLAYERSKINS);
     ops.cs_general = static_cast<int>(CS_GENERAL);
     ops.dll_dir = s_dll_dir;
@@ -735,6 +790,9 @@ void AttachRereleaseOps() {
     ops.args = &OpArgs;
     ops.get_overrides_cvar = &OpGetOverridesCvar;
     ops.get_game_cvar = &OpGetGameCvar;
+    ops.get_hud_cvar = &OpGetHudCvar;
+    ops.get_debug_port_cvar = &OpGetDebugPortCvar;
+    ops.add_command_string = &OpAddCommandString;
     ops.get_mapname = &OpGetMapname;
     ops.get_maxclients = &OpGetMaxClients;
     ops.get_num_edicts = &OpGetNumEdicts;
@@ -772,6 +830,8 @@ void AttachRereleaseOps() {
     ops.set_player_dialogue_protection = &OpSetPlayerDialogueProtection;
     ops.set_edict_frozen = &OpSetEdictFrozen;
     ops.delay_edict_think = &OpDelayEdictThink;
+    ops.teleport_player = &OpTeleportPlayer;
+    ops.set_player_stroyent_stat = &OpSetPlayerStroyentStat;
 
     dequake_rt_attach(&ops);
 }
@@ -782,16 +842,22 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     s_has_import = false;
     s_overrides_cvar = nullptr;
     s_game_cvar = nullptr;
+    s_hud_cvar = nullptr;
+    s_debug_port_cvar = nullptr;
     ResetLocalState();
 
     if (import) {
         s_import = *import;
+        s_hooked_import = *import;
+        if (s_hooked_import.configstring) {
+            s_hooked_import.configstring = &Dequake_ConfigString;
+        }
         s_has_import = true;
     }
 
     dequake_get_module_dir(reinterpret_cast<const void*>(&GetGameAPI), s_dll_dir, sizeof(s_dll_dir));
 
-    game_export_t* ge = DequakeUpstream_GetGameAPI(import);
+    game_export_t* ge = DequakeUpstream_GetGameAPI(import ? &s_hooked_import : nullptr);
     if (!ge) {
         return nullptr;
     }
@@ -799,6 +865,10 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     if (s_has_import && s_import.cvar) {
         s_overrides_cvar = s_import.cvar(DEQ_CVAR_OVERRIDES, "", static_cast<cvar_flags_t>(0));
         s_game_cvar = s_import.cvar(DEQ_CVAR_GAME, "", static_cast<cvar_flags_t>(0));
+        s_hud_cvar = s_import.cvar(DEQ_CVAR_HUD_PROFILE, "", static_cast<cvar_flags_t>(0));
+        char port_buf[16]{};
+        std::snprintf(port_buf, sizeof(port_buf), "%d", DEQ_DEFAULT_DEBUG_PORT);
+        s_debug_port_cvar = s_import.cvar(DEQ_CVAR_DEBUG_PORT, port_buf, static_cast<cvar_flags_t>(0));
     }
 
     AttachRereleaseOps();
@@ -815,6 +885,6 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) { s_orig_server_command = ge->ServerCommand; ge->ServerCommand = &Dequake_ServerCommand; }
     if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)             { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
 
-    OpPrint("[Dequake] Rerelease game_x64.dll adapter initialized (unified RPG runtime)\n");
+    OpPrint("[Dequake] Rerelease game_x64.dll adapter initialized (RPG + HUD profiles + Debug socket)\n");
     return ge;
 }

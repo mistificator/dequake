@@ -1,0 +1,1023 @@
+#include "TexturePatchDock.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <set>
+
+#include <QColor>
+#include <QColorDialog>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QImage>
+#include <QSignalBlocker>
+#include <QVBoxLayout>
+#include <QWidget>
+
+namespace dequake::app {
+
+namespace {
+
+bool IsAuxiliaryMapTextureStem(std::string_view stem) noexcept {
+    static constexpr std::array<std::string_view, 22> kAux = {
+        "_bump", "_norm", "_normal", "_nrm", "_local",
+        "_rough", "_roughness", "_metal", "_metallic",
+        "_spec", "_specular", "_glow", "_light", "_emissive",
+        "_height", "_disp", "_ao", "_orm", "_mask", "_n", "_m", "_s"
+    };
+    for (const auto suf : kAux) {
+        if (stem.ends_with(suf)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int FormatPriority(std::string_view vpath) noexcept {
+    const std::string lower = util::ToLowerAscii(vpath);
+    if (lower.ends_with(".png")) return 5;
+    if (lower.ends_with(".tga")) return 4;
+    if (lower.ends_with(".jpg")) return 3;
+    if (lower.ends_with(".dds")) return 2;
+    if (lower.ends_with(".wal")) return 1;
+    return 0;
+}
+
+const char* LayerBadgeText(patches::TexturePatchLayer layer) noexcept {
+    switch (layer) {
+        case patches::TexturePatchLayer::GlobalRemap:  return "Global Remap";
+        case patches::TexturePatchLayer::MapRemap:     return "Map Remap";
+        case patches::TexturePatchLayer::FaceOverride: return "Face Override";
+        default:                                       return "Original";
+    }
+}
+
+void ApplyPreviewGrade(
+    textures::RgbaImage& img,
+    const glm::vec3& tint_rgb,
+    float saturation) noexcept {
+    const bool need_tint =
+        std::abs(tint_rgb.r - 1.0f) > 1e-3f ||
+        std::abs(tint_rgb.g - 1.0f) > 1e-3f ||
+        std::abs(tint_rgb.b - 1.0f) > 1e-3f;
+    const bool need_sat = std::abs(saturation - 1.0f) > 1e-3f;
+    if (!need_tint && !need_sat) {
+        return;
+    }
+    const std::size_t count = static_cast<std::size_t>(img.width) * img.height;
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uint8_t* p = img.pixels.data() + i * 4U;
+        float r = static_cast<float>(p[0]) * (1.0f / 255.0f);
+        float g = static_cast<float>(p[1]) * (1.0f / 255.0f);
+        float b = static_cast<float>(p[2]) * (1.0f / 255.0f);
+        if (need_sat) {
+            const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+            r = luma + (r - luma) * saturation;
+            g = luma + (g - luma) * saturation;
+            b = luma + (b - luma) * saturation;
+        }
+        if (need_tint) {
+            r *= tint_rgb.r;
+            g *= tint_rgb.g;
+            b *= tint_rgb.b;
+        }
+        p[0] = static_cast<std::uint8_t>(std::clamp(std::lround(r * 255.0f), 0L, 255L));
+        p[1] = static_cast<std::uint8_t>(std::clamp(std::lround(g * 255.0f), 0L, 255L));
+        p[2] = static_cast<std::uint8_t>(std::clamp(std::lround(b * 255.0f), 0L, 255L));
+    }
+}
+
+QDoubleSpinBox* MakeGradeSpin(QWidget* parent, double min_v, double max_v, double init_v) {
+    auto* sp = new QDoubleSpinBox(parent);
+    sp->setRange(min_v, max_v);
+    sp->setSingleStep(0.05);
+    sp->setDecimals(2);
+    sp->setValue(init_v);
+    sp->setFixedWidth(56);
+    return sp;
+}
+
+} // namespace
+
+TexturePatchDock::TexturePatchDock(QWidget* parent)
+    : QDockWidget("Texture Patcher", parent) {
+    setObjectName("TexturePatchDock");
+    setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    BuildUi();
+    UpdateButtonsEnabled();
+}
+
+void TexturePatchDock::BuildUi() {
+    auto* body = new QWidget(this);
+    auto* root = new QVBoxLayout(body);
+    root->setContentsMargins(6, 6, 6, 6);
+    root->setSpacing(5);
+
+    // --- 1. Верхняя панель режима ---
+    auto* mode_row = new QHBoxLayout();
+    pick_face_btn_ = new QPushButton("Pick Walls (LMB)", body);
+    pick_face_btn_->setCheckable(true);
+    pick_face_btn_->setToolTip(
+        "Click walls/floors directly in 3D viewport to select BSP face (or Alt+LMB anytime)");
+    mode_row->addWidget(pick_face_btn_);
+
+    enable_global_check_ = new QCheckBox("Global Remap", body);
+    enable_global_check_->setChecked(true);
+    enable_global_check_->setToolTip("Enable Layer 1 global texture_remap.json rules");
+    mode_row->addWidget(enable_global_check_);
+    mode_row->addStretch(1);
+    root->addLayout(mode_row);
+
+    readonly_banner_ = new QLabel("ORIGINAL BSP PREVIEW (read-only)", body);
+    readonly_banner_->setAlignment(Qt::AlignCenter);
+    readonly_banner_->setStyleSheet(
+        "QLabel { background: #7c2d12; color: #fed7aa; padding: 3px; font-weight: bold; font-size: 11px; }");
+    readonly_banner_->hide();
+    root->addWidget(readonly_banner_);
+
+    // --- 2. Инспектор выбранной поверхности ---
+    auto* surf_box = new QGroupBox("Selected Surface (Alt+LMB on any wall)", body);
+    auto* surf_lay = new QVBoxLayout(surf_box);
+    surf_lay->setContentsMargins(6, 6, 6, 6);
+    surf_lay->setSpacing(5);
+
+    surface_info_label_ = new QLabel("No face or texture selected", surf_box);
+    surface_info_label_->setWordWrap(true);
+    surface_info_label_->setStyleSheet("color: #cbd5e1; font-size: 11px;");
+    surf_lay->addWidget(surface_info_label_);
+
+    // Превью Original -> Target
+    auto* prev_row = new QHBoxLayout();
+    orig_preview_label_ = new QLabel("Orig", surf_box);
+    orig_preview_label_->setFixedSize(64, 64);
+    orig_preview_label_->setAlignment(Qt::AlignCenter);
+    orig_preview_label_->setStyleSheet(
+        "QLabel { background: #0f172a; color: #64748b; border: 1px solid #334155; font-size: 10px; }");
+    prev_row->addWidget(orig_preview_label_);
+
+    auto* arrow_lbl = new QLabel("->", surf_box);
+    arrow_lbl->setAlignment(Qt::AlignCenter);
+    arrow_lbl->setFixedWidth(20);
+    prev_row->addWidget(arrow_lbl);
+
+    target_preview_label_ = new QLabel("Target", surf_box);
+    target_preview_label_->setFixedSize(64, 64);
+    target_preview_label_->setAlignment(Qt::AlignCenter);
+    target_preview_label_->setStyleSheet(
+        "QLabel { background: #0f172a; color: #64748b; border: 1px solid #334155; font-size: 10px; }");
+    prev_row->addWidget(target_preview_label_);
+
+    auto* target_col = new QVBoxLayout();
+    target_col->setSpacing(3);
+    target_col->addWidget(new QLabel("Target texture (Q2 name or VFS path):", surf_box));
+    auto* target_edit_row = new QHBoxLayout();
+    target_tex_edit_ = new QLineEdit(surf_box);
+    target_tex_edit_->setPlaceholderText("Pick below or type (e.g. e1u1/metal1_1)");
+    clear_target_btn_ = new QPushButton("X", surf_box);
+    clear_target_btn_->setFixedWidth(24);
+    clear_target_btn_->setToolTip("Clear target (keep original texture, apply only tint/UV)");
+    target_edit_row->addWidget(target_tex_edit_, 1);
+    target_edit_row->addWidget(clear_target_btn_);
+    target_col->addLayout(target_edit_row);
+    prev_row->addLayout(target_col, 1);
+    surf_lay->addLayout(prev_row);
+
+    // Цветокоррекция (Tint + Saturation)
+    auto* grade_row = new QHBoxLayout();
+    grade_row->setSpacing(3);
+    grade_row->addWidget(new QLabel("RGB:", surf_box));
+    tint_r_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00);
+    tint_g_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00);
+    tint_b_spin_ = MakeGradeSpin(surf_box, 0.10, 2.00, 1.00);
+    grade_row->addWidget(tint_r_spin_);
+    grade_row->addWidget(tint_g_spin_);
+    grade_row->addWidget(tint_b_spin_);
+    grade_row->addWidget(new QLabel("Sat:", surf_box));
+    sat_spin_ = MakeGradeSpin(surf_box, 0.00, 2.00, 1.00);
+    grade_row->addWidget(sat_spin_);
+    pick_color_btn_ = new QPushButton("...", surf_box);
+    pick_color_btn_->setFixedWidth(26);
+    pick_color_btn_->setToolTip("Pick tint color");
+    reset_grade_btn_ = new QPushButton("1:1", surf_box);
+    reset_grade_btn_->setFixedWidth(32);
+    reset_grade_btn_->setToolTip("Reset RGB & saturation to neutral");
+    grade_row->addWidget(pick_color_btn_);
+    grade_row->addWidget(reset_grade_btn_);
+    surf_lay->addLayout(grade_row);
+
+    // UV-настройки грани (Face-only)
+    auto* uv_row = new QHBoxLayout();
+    uv_row->setSpacing(3);
+    uv_row->addWidget(new QLabel("UV Shift:", surf_box));
+    shift_s_spin_ = new QDoubleSpinBox(surf_box);
+    shift_s_spin_->setRange(-2048.0, 2048.0);
+    shift_s_spin_->setSingleStep(4.0);
+    shift_s_spin_->setDecimals(1);
+    shift_s_spin_->setFixedWidth(56);
+    shift_t_spin_ = new QDoubleSpinBox(surf_box);
+    shift_t_spin_->setRange(-2048.0, 2048.0);
+    shift_t_spin_->setSingleStep(4.0);
+    shift_t_spin_->setDecimals(1);
+    shift_t_spin_->setFixedWidth(56);
+    uv_row->addWidget(shift_s_spin_);
+    uv_row->addWidget(shift_t_spin_);
+
+    uv_row->addWidget(new QLabel("Scale:", surf_box));
+    scale_s_spin_ = MakeGradeSpin(surf_box, 0.10, 8.00, 1.00);
+    scale_t_spin_ = MakeGradeSpin(surf_box, 0.10, 8.00, 1.00);
+    uv_row->addWidget(scale_s_spin_);
+    uv_row->addWidget(scale_t_spin_);
+    reset_uv_btn_ = new QPushButton("Rst", surf_box);
+    reset_uv_btn_->setFixedWidth(32);
+    reset_uv_btn_->setToolTip("Reset UV shift/scale");
+    uv_row->addWidget(reset_uv_btn_);
+    surf_lay->addLayout(uv_row);
+
+    // Кнопки применения (3 слоя) и сброса
+    auto* apply_row = new QHBoxLayout();
+    apply_face_btn_ = new QPushButton("Apply Face", surf_box);
+    apply_face_btn_->setToolTip("Override only the selected BSP face (with UV & tint)");
+    apply_map_btn_ = new QPushButton("Replace on Map", surf_box);
+    apply_map_btn_->setToolTip("Replace all faces with this texture on current map");
+    apply_global_btn_ = new QPushButton("Global Remap", surf_box);
+    apply_global_btn_->setToolTip("Replace this texture globally across all maps (texture_remap.json)");
+    apply_row->addWidget(apply_face_btn_);
+    apply_row->addWidget(apply_map_btn_);
+    apply_row->addWidget(apply_global_btn_);
+    surf_lay->addLayout(apply_row);
+
+    auto* rev_row = new QHBoxLayout();
+    revert_face_btn_ = new QPushButton("Revert Face", surf_box);
+    revert_map_btn_ = new QPushButton("Revert Map", surf_box);
+    revert_global_btn_ = new QPushButton("Revert Global", surf_box);
+    rev_row->addWidget(revert_face_btn_);
+    rev_row->addWidget(revert_map_btn_);
+    rev_row->addWidget(revert_global_btn_);
+    surf_lay->addLayout(rev_row);
+
+    root->addWidget(surf_box);
+
+    // --- 3. Вкладки: VFS Textures / Map Textures / Active Overrides ---
+    tabs_ = new QTabWidget(body);
+
+    // Вкладка 1: VFS Texture Browser
+    auto* vfs_tab = new QWidget(tabs_);
+    auto* vfs_lay = new QVBoxLayout(vfs_tab);
+    vfs_lay->setContentsMargins(4, 4, 4, 4);
+    vfs_lay->setSpacing(4);
+
+    auto* vfs_top = new QHBoxLayout();
+    vfs_source_combo_ = new QComboBox(vfs_tab);
+    vfs_source_combo_->addItem("All Sources", QString{});
+    vfs_filter_edit_ = new QLineEdit(vfs_tab);
+    vfs_filter_edit_->setPlaceholderText("Filter textures (e.g. metal, brick, q3)...");
+    vfs_filter_edit_->setClearButtonEnabled(true);
+    vfs_top->addWidget(vfs_source_combo_, 2);
+    vfs_top->addWidget(vfs_filter_edit_, 3);
+    vfs_lay->addLayout(vfs_top);
+
+    vfs_count_label_ = new QLabel("Textures: 0", vfs_tab);
+    vfs_count_label_->setStyleSheet("color: #9aa4b2; font-size: 11px;");
+    vfs_lay->addWidget(vfs_count_label_);
+
+    vfs_tex_list_ = new QListWidget(vfs_tab);
+    vfs_tex_list_->setToolTip("Double-click a texture to copy it into Target field");
+    vfs_lay->addWidget(vfs_tex_list_, 1);
+
+    auto* bprev_row = new QHBoxLayout();
+    browser_preview_label_ = new QLabel("Preview", vfs_tab);
+    browser_preview_label_->setFixedSize(56, 56);
+    browser_preview_label_->setAlignment(Qt::AlignCenter);
+    browser_preview_label_->setStyleSheet(
+        "QLabel { background: #0f172a; color: #64748b; border: 1px solid #334155; font-size: 10px; }");
+    bprev_row->addWidget(browser_preview_label_);
+    use_selected_tex_btn_ = new QPushButton("Use as Target Texture", vfs_tab);
+    bprev_row->addWidget(use_selected_tex_btn_, 1);
+    vfs_lay->addLayout(bprev_row);
+    tabs_->addTab(vfs_tab, "VFS Textures");
+
+    // Вкладка 2: Map Textures
+    auto* map_tab = new QWidget(tabs_);
+    auto* map_lay = new QVBoxLayout(map_tab);
+    map_lay->setContentsMargins(4, 4, 4, 4);
+    map_lay->setSpacing(4);
+
+    map_tex_filter_edit_ = new QLineEdit(map_tab);
+    map_tex_filter_edit_->setPlaceholderText("Filter textures used on this map...");
+    map_tex_filter_edit_->setClearButtonEnabled(true);
+    map_lay->addWidget(map_tex_filter_edit_);
+
+    map_tex_list_ = new QListWidget(map_tab);
+    map_tex_list_->setToolTip("Click to inspect & remap this texture across the map or globally");
+    map_lay->addWidget(map_tex_list_, 1);
+    tabs_->addTab(map_tab, "Map Textures");
+
+    // Вкладка 3: Active Overrides
+    auto* ov_tab = new QWidget(tabs_);
+    auto* ov_lay = new QVBoxLayout(ov_tab);
+    ov_lay->setContentsMargins(4, 4, 4, 4);
+    ov_lay->setSpacing(4);
+
+    overrides_summary_label_ = new QLabel("No active texture overrides", ov_tab);
+    overrides_summary_label_->setStyleSheet("color: #9aa4b2; font-size: 11px;");
+    ov_lay->addWidget(overrides_summary_label_);
+
+    overrides_list_ = new QListWidget(ov_tab);
+    ov_lay->addWidget(overrides_list_, 1);
+
+    auto* ov_btns = new QHBoxLayout();
+    remove_override_btn_ = new QPushButton("Remove Selected", ov_tab);
+    clear_map_patch_btn_ = new QPushButton("Clear Map Tex Patch", ov_tab);
+    ov_btns->addWidget(remove_override_btn_);
+    ov_btns->addWidget(clear_map_patch_btn_);
+    ov_lay->addLayout(ov_btns);
+    tabs_->addTab(ov_tab, "Overrides");
+
+    root->addWidget(tabs_, 1);
+
+    // --- 4. Футер: Save + Export to Mod ---
+    auto* foot_row = new QHBoxLayout();
+    save_json_btn_ = new QPushButton("Save Tex JSON", body);
+    save_json_btn_->setToolTip("Save texture_remap.json & maps/<map>.texoverride.json");
+    export_mod_btn_ = new QPushButton("Export to Mod (.wal/.png + .bsp)", body);
+    export_mod_btn_->setToolTip(
+        "Export global overrides to textures/ and binary-patch maps/<map>.bsp into workspace mod folder");
+    foot_row->addWidget(save_json_btn_);
+    foot_row->addWidget(export_mod_btn_, 1);
+    root->addLayout(foot_row);
+
+    setWidget(body);
+
+    // --- Сигналы ---
+    connect(pick_face_btn_, &QPushButton::toggled, this, &TexturePatchDock::facePickModeToggled);
+    connect(enable_global_check_, &QCheckBox::toggled, this, &TexturePatchDock::globalRemapEnabledToggled);
+    connect(clear_target_btn_, &QPushButton::clicked, this, [this]() {
+        target_tex_edit_->clear();
+        RefreshPreviewPixmaps();
+    });
+    connect(target_tex_edit_, &QLineEdit::editingFinished, this, &TexturePatchDock::RefreshPreviewPixmaps);
+
+    for (auto* sp : { tint_r_spin_, tint_g_spin_, tint_b_spin_, sat_spin_ }) {
+        connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                this, [this](double) { RefreshPreviewPixmaps(); });
+    }
+    connect(pick_color_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnPickTintColor);
+    connect(reset_grade_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnResetGrade);
+    connect(reset_uv_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnResetUv);
+
+    connect(apply_face_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnApplyToFace);
+    connect(apply_map_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnApplyToMap);
+    connect(apply_global_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnApplyGlobal);
+    connect(revert_face_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertFace);
+    connect(revert_map_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertMapRule);
+    connect(revert_global_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertGlobalRule);
+
+    connect(vfs_source_combo_, &QComboBox::currentIndexChanged, this, &TexturePatchDock::PopulateVfsTextureList);
+    connect(vfs_filter_edit_, &QLineEdit::textChanged, this, &TexturePatchDock::PopulateVfsTextureList);
+    connect(vfs_tex_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* cur, QListWidgetItem*) {
+        if (!cur) {
+            browser_preview_label_->setPixmap(QPixmap{});
+            browser_preview_label_->setText("Preview");
+            return;
+        }
+        const std::string key = cur->data(Qt::UserRole).toString().toStdString();
+        const QPixmap pm = RenderTexturePreview(key, 54);
+        if (!pm.isNull()) {
+            browser_preview_label_->setPixmap(pm);
+        } else {
+            browser_preview_label_->setPixmap(QPixmap{});
+            browser_preview_label_->setText("N/A");
+        }
+    });
+    connect(vfs_tex_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (!item) return;
+        target_tex_edit_->setText(item->data(Qt::UserRole).toString());
+        RefreshPreviewPixmaps();
+    });
+    connect(use_selected_tex_btn_, &QPushButton::clicked, this, [this]() {
+        if (auto* item = vfs_tex_list_->currentItem()) {
+            target_tex_edit_->setText(item->data(Qt::UserRole).toString());
+            RefreshPreviewPixmaps();
+        }
+    });
+
+    connect(map_tex_filter_edit_, &QLineEdit::textChanged, this, &TexturePatchDock::PopulateMapTextureList);
+    connect(map_tex_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* cur, QListWidgetItem*) {
+        if (!cur) return;
+        selected_map_texture_ = cur->data(Qt::UserRole).toString().toStdString();
+        const int first_face = cur->data(Qt::UserRole + 1).toInt();
+        selected_face_index_ = first_face;
+        emit faceSelectedFromUi(first_face);
+        RefreshSelectedSurfaceUi();
+    });
+
+    connect(overrides_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (!item) return;
+        const QString kind = item->data(Qt::UserRole).toString();
+        if (kind == "face") {
+            const int fidx = item->data(Qt::UserRole + 1).toInt();
+            SelectFace(fidx);
+            emit faceSelectedFromUi(fidx);
+        } else {
+            selected_map_texture_ = item->data(Qt::UserRole + 1).toString().toStdString();
+            selected_face_index_ = -1;
+            RefreshSelectedSurfaceUi();
+        }
+    });
+    connect(remove_override_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRemoveSelectedOverride);
+    connect(clear_map_patch_btn_, &QPushButton::clicked, this, &TexturePatchDock::clearMapTexturePatchRequested);
+
+    connect(save_json_btn_, &QPushButton::clicked, this, &TexturePatchDock::saveTexturePatchesRequested);
+    connect(export_mod_btn_, &QPushButton::clicked, this, &TexturePatchDock::exportTexturesToModRequested);
+}
+
+void TexturePatchDock::SetVfs(const vfs::VirtualFileSystem* vfs) {
+    vfs_ = vfs;
+    ext_loader_cache_.clear();
+    RefreshVfsTextureCatalog();
+}
+
+void TexturePatchDock::RefreshVfsTextureCatalog() {
+    vfs_textures_.clear();
+    std::set<std::string> sources;
+
+    if (vfs_) {
+        std::map<std::string, VfsTextureItem> by_key;
+        static constexpr std::array<std::string_view, 5> kExts = { ".wal", ".png", ".tga", ".jpg", ".dds" };
+
+        for (const auto ext : kExts) {
+            for (const auto& entry : vfs_->FindByExtension(ext)) {
+                const std::string& vpath = entry.virtual_path;
+                const std::string pref = vfs_->FindMountPrefix(vpath);
+                std::string_view rel = vpath;
+                if (!pref.empty() && rel.starts_with(pref)) {
+                    rel.remove_prefix(pref.size());
+                }
+                if (!rel.starts_with("textures/")) {
+                    continue;
+                }
+
+                const std::string stem = util::ToLowerAscii(util::FileStem(vpath));
+                if (IsAuxiliaryMapTextureStem(stem)) {
+                    continue;
+                }
+
+                // Для стандартных Q2-текстур (без префикса сторонней игры) используем короткий Q2-ключ без "textures/" и расширения
+                std::string key;
+                const bool is_external_game =
+                    !pref.empty() &&
+                    (pref == "q3/" || pref == "q4/" || pref == "rtcw/" ||
+                     util::ToLowerAscii(pref).find("q3") != std::string::npos ||
+                     util::ToLowerAscii(pref).find("q4") != std::string::npos ||
+                     util::ToLowerAscii(pref).find("rtcw") != std::string::npos);
+
+                if (is_external_game) {
+                    key = vpath;
+                } else {
+                    std::string_view stripped = rel.substr(9U); // убираем "textures/"
+                    const std::size_t dot = stripped.rfind('.');
+                    if (dot != std::string_view::npos) {
+                        stripped = stripped.substr(0, dot);
+                    }
+                    key = std::string(stripped);
+                }
+
+                if (key.empty()) {
+                    continue;
+                }
+                sources.insert(entry.source_id);
+
+                auto it = by_key.find(key);
+                if (it == by_key.end() || FormatPriority(vpath) > FormatPriority(it->second.vfs_path)) {
+                    by_key[key] = VfsTextureItem{ key, vpath, entry.source_id };
+                }
+            }
+        }
+
+        vfs_textures_.reserve(by_key.size());
+        for (auto& [_, item] : by_key) {
+            vfs_textures_.push_back(std::move(item));
+        }
+    }
+
+    {
+        QSignalBlocker b(vfs_source_combo_);
+        const QString prev = vfs_source_combo_->currentData().toString();
+        vfs_source_combo_->clear();
+        vfs_source_combo_->addItem("All Sources", QString{});
+        for (const auto& s : sources) {
+            const QString qs = QString::fromStdString(s);
+            vfs_source_combo_->addItem(qs, qs);
+        }
+        const int idx = vfs_source_combo_->findData(prev);
+        vfs_source_combo_->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+
+    PopulateVfsTextureList();
+}
+
+void TexturePatchDock::SetMapContext(
+    const bsp::BspMap* map,
+    std::shared_ptr<textures::TextureLoader> map_tex_loader,
+    const patches::GlobalTextureRemapRules* global_rules,
+    const patches::MapTextureOverridePatch* map_patch,
+    bool read_only,
+    bool prefer_hd) {
+    map_ = map;
+    map_tex_loader_ = std::move(map_tex_loader);
+    global_rules_ = global_rules;
+    map_patch_ = map_patch;
+    read_only_ = read_only;
+    prefer_hd_ = prefer_hd;
+    selected_face_index_ = -1;
+    selected_map_texture_.clear();
+
+    map_textures_.clear();
+    if (map_) {
+        std::map<std::string, MapTextureEntry> by_name;
+        for (int f = 0; f < static_cast<int>(map_->faces.size()); ++f) {
+            const auto& face = map_->faces[static_cast<std::size_t>(f)];
+            if (face.texinfo < 0 || static_cast<std::size_t>(face.texinfo) >= map_->texinfos.size()) {
+                continue;
+            }
+            const auto& ti = map_->texinfos[static_cast<std::size_t>(face.texinfo)];
+            if ((ti.flags & (bsp::SurfaceFlags::NoDraw | bsp::SurfaceFlags::Skip | bsp::SurfaceFlags::Hint)) != 0) {
+                continue;
+            }
+            const std::string key = util::ToLowerAscii(util::NormalizeVirtualPath(ti.texture));
+            if (key.empty()) {
+                continue;
+            }
+            auto& slot = by_name[key];
+            if (slot.face_count == 0) {
+                slot.texture_name = key;
+                slot.first_face_index = f;
+            }
+            ++slot.face_count;
+        }
+        map_textures_.reserve(by_name.size());
+        for (auto& [_, e] : by_name) {
+            map_textures_.push_back(std::move(e));
+        }
+    }
+
+    readonly_banner_->setVisible(read_only_);
+    PopulateMapTextureList();
+    PopulateOverridesList();
+    RefreshSelectedSurfaceUi();
+}
+
+void TexturePatchDock::RefreshPatchState(
+    const patches::GlobalTextureRemapRules* global_rules,
+    const patches::MapTextureOverridePatch* map_patch,
+    bool read_only) {
+    global_rules_ = global_rules;
+    map_patch_ = map_patch;
+    read_only_ = read_only;
+    readonly_banner_->setVisible(read_only_);
+    PopulateMapTextureList();
+    PopulateOverridesList();
+    RefreshSelectedSurfaceUi();
+}
+
+void TexturePatchDock::SelectFace(int face_index) {
+    selected_face_index_ = face_index;
+    if (map_ && face_index >= 0 && static_cast<std::size_t>(face_index) < map_->faces.size()) {
+        const auto& face = map_->faces[static_cast<std::size_t>(face_index)];
+        if (face.texinfo >= 0 && static_cast<std::size_t>(face.texinfo) < map_->texinfos.size()) {
+            selected_map_texture_ = util::ToLowerAscii(
+                util::NormalizeVirtualPath(map_->texinfos[static_cast<std::size_t>(face.texinfo)].texture));
+        }
+    }
+    RefreshSelectedSurfaceUi();
+}
+
+void TexturePatchDock::SetFacePickModeUi(bool enabled) {
+    QSignalBlocker b(pick_face_btn_);
+    pick_face_btn_->setChecked(enabled);
+}
+
+void TexturePatchDock::SetGlobalRemapEnabledUi(bool enabled) {
+    QSignalBlocker b(enable_global_check_);
+    enable_global_check_->setChecked(enabled);
+}
+
+void TexturePatchDock::Clear() {
+    map_ = nullptr;
+    map_tex_loader_.reset();
+    global_rules_ = nullptr;
+    map_patch_ = nullptr;
+    selected_face_index_ = -1;
+    selected_map_texture_.clear();
+    map_textures_.clear();
+    map_tex_list_->clear();
+    overrides_list_->clear();
+    RefreshSelectedSurfaceUi();
+}
+
+std::string TexturePatchDock::CurrentOriginalTexture() const {
+    if (map_ && selected_face_index_ >= 0 &&
+        static_cast<std::size_t>(selected_face_index_) < map_->faces.size()) {
+        const auto& face = map_->faces[static_cast<std::size_t>(selected_face_index_)];
+        if (face.texinfo >= 0 && static_cast<std::size_t>(face.texinfo) < map_->texinfos.size()) {
+            return util::ToLowerAscii(
+                util::NormalizeVirtualPath(map_->texinfos[static_cast<std::size_t>(face.texinfo)].texture));
+        }
+    }
+    return selected_map_texture_;
+}
+
+void TexturePatchDock::PopulateVfsTextureList() {
+    QSignalBlocker b(vfs_tex_list_);
+    vfs_tex_list_->clear();
+
+    const QString src_filter = vfs_source_combo_->currentData().toString();
+    const QString needle = vfs_filter_edit_->text().trimmed();
+
+    constexpr int kMaxShown = 1200;
+    int matched = 0;
+    int shown = 0;
+
+    for (const auto& t : vfs_textures_) {
+        if (!src_filter.isEmpty() && t.source_id != src_filter.toStdString()) {
+            continue;
+        }
+        const QString qkey = QString::fromStdString(t.key);
+        if (!needle.isEmpty() && !qkey.contains(needle, Qt::CaseInsensitive)) {
+            continue;
+        }
+        ++matched;
+        if (shown < kMaxShown) {
+            auto* item = new QListWidgetItem(
+                QString("%1  [%2]").arg(qkey, QString::fromStdString(t.source_id)),
+                vfs_tex_list_);
+            item->setData(Qt::UserRole, qkey);
+            ++shown;
+        }
+    }
+
+    if (matched > kMaxShown) {
+        vfs_count_label_->setText(
+            QString("Textures: %1 shown of %2 matched (%3 total — refine filter)")
+                .arg(shown).arg(matched).arg(vfs_textures_.size()));
+    } else {
+        vfs_count_label_->setText(QString("Textures: %1 / %2").arg(matched).arg(vfs_textures_.size()));
+    }
+}
+
+void TexturePatchDock::PopulateMapTextureList() {
+    QSignalBlocker b(map_tex_list_);
+    map_tex_list_->clear();
+
+    const QString needle = map_tex_filter_edit_->text().trimmed();
+    for (const auto& e : map_textures_) {
+        const QString qname = QString::fromStdString(e.texture_name);
+        if (!needle.isEmpty() && !qname.contains(needle, Qt::CaseInsensitive)) {
+            continue;
+        }
+
+        QString badge;
+        if (map_patch_ && map_patch_->FindMapRemap(e.texture_name)) {
+            badge += " [Map]";
+        }
+        if (global_rules_ && global_rules_->FindRule(e.texture_name)) {
+            badge += " [Global]";
+        }
+
+        auto* item = new QListWidgetItem(
+            QString("%1  (%2 faces)%3").arg(qname).arg(e.face_count).arg(badge),
+            map_tex_list_);
+        item->setData(Qt::UserRole, qname);
+        item->setData(Qt::UserRole + 1, e.first_face_index);
+        if (!badge.isEmpty()) {
+            item->setForeground(QColor(110, 231, 135));
+        }
+    }
+}
+
+void TexturePatchDock::PopulateOverridesList() {
+    QSignalBlocker b(overrides_list_);
+    overrides_list_->clear();
+
+    std::size_t n_global = 0;
+    std::size_t n_map = 0;
+    std::size_t n_face = 0;
+
+    if (global_rules_) {
+        for (const auto& [orig, r] : global_rules_->Rules()) {
+            auto* item = new QListWidgetItem(
+                QString("[Global] %1 -> %2")
+                    .arg(QString::fromStdString(orig))
+                    .arg(QString::fromStdString(r.target_texture.empty() ? "(grade only)" : r.target_texture)),
+                overrides_list_);
+            item->setData(Qt::UserRole, "global");
+            item->setData(Qt::UserRole + 1, QString::fromStdString(orig));
+            item->setForeground(QColor(147, 197, 253));
+            ++n_global;
+        }
+    }
+
+    if (map_patch_) {
+        for (const auto& [orig, r] : map_patch_->MapRemaps()) {
+            auto* item = new QListWidgetItem(
+                QString("[Map] %1 -> %2")
+                    .arg(QString::fromStdString(orig))
+                    .arg(QString::fromStdString(r.target_texture.empty() ? "(grade only)" : r.target_texture)),
+                overrides_list_);
+            item->setData(Qt::UserRole, "map");
+            item->setData(Qt::UserRole + 1, QString::fromStdString(orig));
+            item->setForeground(QColor(251, 191, 36));
+            ++n_map;
+        }
+
+        for (const auto& [fidx, fov] : map_patch_->FaceOverrides()) {
+            auto* item = new QListWidgetItem(
+                QString("[Face #%1] %2 -> %3")
+                    .arg(fidx)
+                    .arg(QString::fromStdString(fov.original_texture))
+                    .arg(QString::fromStdString(fov.target_texture.empty() ? "(UV/grade)" : fov.target_texture)),
+                overrides_list_);
+            item->setData(Qt::UserRole, "face");
+            item->setData(Qt::UserRole + 1, fidx);
+            item->setForeground(QColor(110, 231, 135));
+            ++n_face;
+        }
+    }
+
+    overrides_summary_label_->setText(
+        QString("Global: %1 | Map remaps: %2 | Face overrides: %3")
+            .arg(n_global).arg(n_map).arg(n_face));
+}
+
+void TexturePatchDock::RefreshSelectedSurfaceUi() {
+    const std::string orig = CurrentOriginalTexture();
+    if (orig.empty()) {
+        surface_info_label_->setText("Click a wall (Alt+LMB or Pick Walls) or pick from Map Textures tab");
+        orig_preview_label_->setPixmap(QPixmap{});
+        orig_preview_label_->setText("Orig");
+        target_preview_label_->setPixmap(QPixmap{});
+        target_preview_label_->setText("Target");
+        UpdateButtonsEnabled();
+        return;
+    }
+
+    patches::ResolvedFaceSurface res;
+    res.effective_texture = orig;
+    if (map_patch_) {
+        res = map_patch_->ResolveForFace(selected_face_index_, orig, global_rules_);
+    } else if (global_rules_) {
+        if (const auto* g = global_rules_->FindRule(orig)) {
+            res.layer = patches::TexturePatchLayer::GlobalRemap;
+            if (!g->target_texture.empty()) res.effective_texture = g->target_texture;
+            res.tint_rgb = g->tint_rgb;
+            res.saturation = g->saturation;
+        }
+    }
+
+    const QString face_str = (selected_face_index_ >= 0)
+        ? QString("Face #%1").arg(selected_face_index_)
+        : QString("Map texture");
+    surface_info_label_->setText(
+        QString("<b>%1</b> | Orig: <b>%2</b><br>Active: <b>%3</b>  [%4]")
+            .arg(face_str)
+            .arg(QString::fromStdString(orig).toHtmlEscaped())
+            .arg(QString::fromStdString(res.effective_texture).toHtmlEscaped())
+            .arg(LayerBadgeText(res.layer)));
+
+    {
+        QSignalBlocker b0(target_tex_edit_);
+        QSignalBlocker b1(tint_r_spin_);
+        QSignalBlocker b2(tint_g_spin_);
+        QSignalBlocker b3(tint_b_spin_);
+        QSignalBlocker b4(sat_spin_);
+        QSignalBlocker b5(shift_s_spin_);
+        QSignalBlocker b6(shift_t_spin_);
+        QSignalBlocker b7(scale_s_spin_);
+        QSignalBlocker b8(scale_t_spin_);
+
+        target_tex_edit_->setText(
+            res.effective_texture == orig ? QString{} : QString::fromStdString(res.effective_texture));
+        tint_r_spin_->setValue(res.tint_rgb.r);
+        tint_g_spin_->setValue(res.tint_rgb.g);
+        tint_b_spin_->setValue(res.tint_rgb.b);
+        sat_spin_->setValue(res.saturation);
+        shift_s_spin_->setValue(res.shift_s);
+        shift_t_spin_->setValue(res.shift_t);
+        scale_s_spin_->setValue(res.scale_s);
+        scale_t_spin_->setValue(res.scale_t);
+    }
+
+    RefreshPreviewPixmaps();
+    UpdateButtonsEnabled();
+}
+
+void TexturePatchDock::RefreshPreviewPixmaps() {
+    const std::string orig = CurrentOriginalTexture();
+    if (orig.empty()) {
+        return;
+    }
+
+    const QPixmap orig_pm = RenderTexturePreview(orig, 62);
+    if (!orig_pm.isNull()) {
+        orig_preview_label_->setPixmap(orig_pm);
+    } else {
+        orig_preview_label_->setPixmap(QPixmap{});
+        orig_preview_label_->setText("N/A");
+    }
+
+    const std::string target_raw = target_tex_edit_->text().trimmed().toStdString();
+    const std::string target_key = target_raw.empty() ? orig : target_raw;
+    const glm::vec3 tint(
+        static_cast<float>(tint_r_spin_->value()),
+        static_cast<float>(tint_g_spin_->value()),
+        static_cast<float>(tint_b_spin_->value()));
+    const float sat = static_cast<float>(sat_spin_->value());
+
+    const QPixmap tgt_pm = RenderTexturePreview(target_key, 62, tint, sat);
+    if (!tgt_pm.isNull()) {
+        target_preview_label_->setPixmap(tgt_pm);
+    } else {
+        target_preview_label_->setPixmap(QPixmap{});
+        target_preview_label_->setText("Missing");
+    }
+}
+
+QPixmap TexturePatchDock::RenderTexturePreview(
+    std::string_view tex_key,
+    int size_px,
+    const glm::vec3& tint_rgb,
+    float saturation) {
+    if (!vfs_ || tex_key.empty()) {
+        return {};
+    }
+
+    const std::string norm = util::NormalizeVirtualPath(tex_key);
+    std::optional<textures::RgbaImage> img;
+
+    if (map_tex_loader_) {
+        img = map_tex_loader_->LoadTexture(norm, prefer_hd_);
+    }
+    if (!img || !img->Valid()) {
+        const std::string src_pref = vfs_->FindMountPrefix(norm);
+        if (!src_pref.empty() && (!map_tex_loader_ || src_pref != map_tex_loader_->Prefix())) {
+            auto& loader = ext_loader_cache_[src_pref];
+            if (!loader) {
+                loader = std::make_shared<textures::TextureLoader>(*vfs_, src_pref);
+            }
+            img = loader->LoadAssetTexture(norm, {}, prefer_hd_);
+        } else if (map_tex_loader_) {
+            img = map_tex_loader_->LoadAssetTexture(norm, {}, prefer_hd_);
+        }
+    }
+
+    if (!img || !img->Valid()) {
+        return {};
+    }
+
+    ApplyPreviewGrade(*img, tint_rgb, saturation);
+    QImage qimg(img->pixels.data(),
+                static_cast<int>(img->width),
+                static_cast<int>(img->height),
+                static_cast<int>(img->width * 4U),
+                QImage::Format_RGBA8888);
+    return QPixmap::fromImage(
+        qimg.copy().scaled(size_px, size_px, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+}
+
+void TexturePatchDock::UpdateButtonsEnabled() {
+    const bool has_map = (map_ != nullptr);
+    const bool editable = has_map && !read_only_;
+    const std::string orig = CurrentOriginalTexture();
+    const bool has_orig = !orig.empty();
+    const bool has_face = (selected_face_index_ >= 0);
+
+    apply_face_btn_->setEnabled(editable && has_face);
+    apply_map_btn_->setEnabled(editable && has_orig);
+    apply_global_btn_->setEnabled(editable && has_orig);
+
+    const bool has_face_ov = has_face && map_patch_ && (map_patch_->FindFaceOverride(selected_face_index_) != nullptr);
+    const bool has_map_ov = has_orig && map_patch_ && (map_patch_->FindMapRemap(orig) != nullptr);
+    const bool has_glob_ov = has_orig && global_rules_ && (global_rules_->FindRule(orig) != nullptr);
+
+    revert_face_btn_->setEnabled(editable && has_face_ov);
+    revert_map_btn_->setEnabled(editable && has_map_ov);
+    revert_global_btn_->setEnabled(editable && has_glob_ov);
+
+    remove_override_btn_->setEnabled(editable);
+    clear_map_patch_btn_->setEnabled(editable && map_patch_ && map_patch_->HasChanges());
+    save_json_btn_->setEnabled(has_map);
+    export_mod_btn_->setEnabled(has_map);
+}
+
+patches::TextureRemapRule TexturePatchDock::BuildRuleFromUi() const {
+    patches::TextureRemapRule r;
+    r.target_texture = util::NormalizeVirtualPath(target_tex_edit_->text().trimmed().toStdString());
+    r.tint_rgb = glm::vec3(
+        static_cast<float>(tint_r_spin_->value()),
+        static_cast<float>(tint_g_spin_->value()),
+        static_cast<float>(tint_b_spin_->value()));
+    r.saturation = static_cast<float>(sat_spin_->value());
+    return r;
+}
+
+patches::FaceTextureOverride TexturePatchDock::BuildFaceOverrideFromUi() const {
+    patches::FaceTextureOverride ov;
+    ov.face_index = selected_face_index_;
+    ov.original_texture = CurrentOriginalTexture();
+    ov.target_texture = util::NormalizeVirtualPath(target_tex_edit_->text().trimmed().toStdString());
+    ov.tint_rgb = glm::vec3(
+        static_cast<float>(tint_r_spin_->value()),
+        static_cast<float>(tint_g_spin_->value()),
+        static_cast<float>(tint_b_spin_->value()));
+    ov.saturation = static_cast<float>(sat_spin_->value());
+    ov.shift_s = static_cast<float>(shift_s_spin_->value());
+    ov.shift_t = static_cast<float>(shift_t_spin_->value());
+    ov.scale_s = static_cast<float>(scale_s_spin_->value());
+    ov.scale_t = static_cast<float>(scale_t_spin_->value());
+    return ov;
+}
+
+void TexturePatchDock::OnPickTintColor() {
+    const QColor init(
+        std::clamp(static_cast<int>(std::lround(tint_r_spin_->value() * 180.0)), 0, 255),
+        std::clamp(static_cast<int>(std::lround(tint_g_spin_->value() * 180.0)), 0, 255),
+        std::clamp(static_cast<int>(std::lround(tint_b_spin_->value() * 180.0)), 0, 255));
+    const QColor chosen = QColorDialog::getColor(init, this, "Choose Surface Tint");
+    if (!chosen.isValid()) {
+        return;
+    }
+    tint_r_spin_->setValue(std::clamp(chosen.redF() * 1.4, 0.10, 2.00));
+    tint_g_spin_->setValue(std::clamp(chosen.greenF() * 1.4, 0.10, 2.00));
+    tint_b_spin_->setValue(std::clamp(chosen.blueF() * 1.4, 0.10, 2.00));
+}
+
+void TexturePatchDock::OnResetGrade() {
+    tint_r_spin_->setValue(1.0);
+    tint_g_spin_->setValue(1.0);
+    tint_b_spin_->setValue(1.0);
+    sat_spin_->setValue(1.0);
+    RefreshPreviewPixmaps();
+}
+
+void TexturePatchDock::OnResetUv() {
+    shift_s_spin_->setValue(0.0);
+    shift_t_spin_->setValue(0.0);
+    scale_s_spin_->setValue(1.0);
+    scale_t_spin_->setValue(1.0);
+}
+
+void TexturePatchDock::OnApplyToFace() {
+    if (selected_face_index_ < 0 || read_only_) return;
+    emit faceOverrideApplied(selected_face_index_, BuildFaceOverrideFromUi());
+}
+
+void TexturePatchDock::OnApplyToMap() {
+    const std::string orig = CurrentOriginalTexture();
+    if (orig.empty() || read_only_) return;
+    emit mapRemapApplied(QString::fromStdString(orig), BuildRuleFromUi());
+}
+
+void TexturePatchDock::OnApplyGlobal() {
+    const std::string orig = CurrentOriginalTexture();
+    if (orig.empty() || read_only_) return;
+    emit globalRemapApplied(QString::fromStdString(orig), BuildRuleFromUi());
+}
+
+void TexturePatchDock::OnRevertFace() {
+    if (selected_face_index_ < 0 || read_only_) return;
+    emit faceOverrideRemoved(selected_face_index_);
+}
+
+void TexturePatchDock::OnRevertMapRule() {
+    const std::string orig = CurrentOriginalTexture();
+    if (orig.empty() || read_only_) return;
+    emit mapRemapRemoved(QString::fromStdString(orig));
+}
+
+void TexturePatchDock::OnRevertGlobalRule() {
+    const std::string orig = CurrentOriginalTexture();
+    if (orig.empty() || read_only_) return;
+    emit globalRemapRemoved(QString::fromStdString(orig));
+}
+
+void TexturePatchDock::OnRemoveSelectedOverride() {
+    if (read_only_) return;
+    const auto* item = overrides_list_->currentItem();
+    if (!item) return;
+
+    const QString kind = item->data(Qt::UserRole).toString();
+    if (kind == "face") {
+        emit faceOverrideRemoved(item->data(Qt::UserRole + 1).toInt());
+    } else if (kind == "map") {
+        emit mapRemapRemoved(item->data(Qt::UserRole + 1).toString());
+    } else if (kind == "global") {
+        emit globalRemapRemoved(item->data(Qt::UserRole + 1).toString());
+    }
+}
+
+} // namespace dequake::app

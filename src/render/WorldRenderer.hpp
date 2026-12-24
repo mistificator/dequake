@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <QOpenGLFunctions_4_5_Core>
@@ -27,8 +28,8 @@ struct WorldRenderSettings {
 
 struct SkyboxConfig {
     std::string name = "unit1_";
-    float rotate_deg = 0.0f; // autorotate == true: град/сек; autorotate == false: статический угол (град)
-    bool autorotate = true;  // В Quake II Remaster "skyautorotate" "0" фиксирует небо на углу skyrotate
+    float rotate_deg = 0.0f;
+    bool autorotate = true;
     glm::vec3 axis{ 0.0f, 0.0f, 1.0f };
 };
 
@@ -54,7 +55,8 @@ public:
     void Render(const glm::mat4& view_proj,
                 const glm::vec3& camera_pos,
                 const WorldRenderSettings& settings,
-                float sky_time_sec = 0.0f);
+                float sky_time_sec = 0.0f,
+                int selected_face_index = -1);
 
     bool HasSkybox() const noexcept { return sky_cubemap_ != 0; }
     bool IsSkyboxRotating() const noexcept;
@@ -68,6 +70,8 @@ private:
         std::uint32_t index_offset = 0;
         std::uint32_t index_count = 0;
         glm::vec3 tint{ 0.75f };
+        glm::vec3 color_tint{ 1.0f, 1.0f, 1.0f };
+        float saturation = 1.0f;
         GLuint texture_id = 0;
         float alpha = 1.0f;
         bool is_sky = false;
@@ -86,6 +90,7 @@ private:
     GLuint vbo_ = 0;
     GLuint ebo_ = 0;
     std::vector<GpuBatch> batches_;
+    std::unordered_map<int, bsp::FaceDrawSpan> face_spans_;
     std::size_t triangle_count_ = 0;
 
     GLuint sky_cubemap_ = 0;

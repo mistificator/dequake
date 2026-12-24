@@ -40,8 +40,13 @@
 
 /* Имена cvar и файлов конфигурации патчей и сохранений RPG */
 #define DEQ_CVAR_OVERRIDES             "dequake_overrides"
+#define DEQ_CVAR_DEBUG_PORT            "dequake_debug_port"
+#define DEQ_CVAR_HUD_PROFILE           "dequake_hud"
+#define DEQ_DEFAULT_DEBUG_PORT         27980
 #define DEQ_CVAR_GAME                  "game"
 #define DEQ_REMAP_RULES_FILENAME       "remap_rules.json"
 #define DEQ_OVERRIDE_FILE_SUFFIX       ".override.json"
+#define DEQ_TEX_REMAP_FILENAME         "texture_remap.json"
+#define DEQ_TEX_OVERRIDE_SUFFIX        ".texoverride.json"
 #define DEQ_RPG_JSON_KEY               "dequake_rpg"
 #define DEQ_RPG_SIDECAR_SUFFIX         ".dqstate.json"

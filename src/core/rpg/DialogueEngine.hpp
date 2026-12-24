@@ -77,6 +77,16 @@ public:
         RpgStateStore& store,
         DialogueExecutionEffects& out_effects);
 
+    // Открывает сессию из уже загруженного/редактируемого DialogueAsset (для Playtest в Студии)
+    static bool OpenSessionFromAsset(
+        DialogueSession& session,
+        DialogueAsset asset,
+        std::string_view start_node_override,
+        std::int32_t npc_edict_num,
+        std::string_view npc_id,
+        RpgStateStore& store,
+        DialogueExecutionEffects& out_effects);
+
     // Сдвигает выделение варианта ответа (delta = -1 / +1)
     static bool MoveSelection(
         DialogueSession& session,

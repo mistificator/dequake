@@ -1,12 +1,11 @@
 #pragma once
 
 #include "bsp/BspTypes.hpp"
-#include "patches/GlobalRemapRules.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,21 +13,27 @@
 #include <utility>
 #include <vector>
 
+#include <glm/vec3.hpp>
+
 namespace dequake::patches {
+
+class GlobalRemapRules;
 
 inline constexpr int kAddedEntityIndexBase = 100000;
 
 enum class EntityPatchStatus : std::uint8_t {
     Unchanged = 0,
-    Remapped,
     Modified,
     Added,
-    Deleted
+    Deleted,
+    Remapped
 };
 
 struct EntityModification {
     int entity_index = -1;
     std::string match_classname;
+    std::optional<glm::vec3> match_origin;
+    std::string match_targetname;
     std::map<std::string, std::string> set_properties;
     std::vector<std::string> remove_properties;
 };
@@ -36,6 +41,8 @@ struct EntityModification {
 struct EntityDeletion {
     int entity_index = -1;
     std::string match_classname;
+    std::optional<glm::vec3> match_origin;
+    std::string match_targetname;
 };
 
 struct AddedEntitySpec {
@@ -44,8 +51,8 @@ struct AddedEntitySpec {
 };
 
 struct AppliedEntitySet {
-    std::vector<bsp::Entity> active_entities;   // Активные сущности для рендера, графа и .ent
-    std::vector<bsp::Entity> deleted_entities;  // Удалённые сущности оригинала (для восстановления в UI)
+    std::vector<bsp::Entity> active_entities;
+    std::vector<bsp::Entity> deleted_entities;
     std::unordered_map<int, EntityPatchStatus> status_by_index;
     std::size_t remapped_count = 0;
 
@@ -54,7 +61,7 @@ struct AppliedEntitySet {
 
 class MapOverridePatch {
 public:
-    static constexpr int kSchemaVersion = 1;
+    static constexpr int kSchemaVersion = 2;
 
     std::string map_name;
     std::string source_virtual_path;
@@ -72,7 +79,12 @@ public:
     static void SaveEntFile(const std::filesystem::path& file_path,
                             const std::vector<bsp::Entity>& active_entities);
 
-    // Применяет Слой 1 (GlobalRemapRules) + Слой 2 (MapOverridePatch) поверх исходного списка сущностей
+    // Привязывает загруженный патч к текущим индексам карты по (classname, origin / targetname),
+    // если индексы в другой версии .bsp сдвинулись (Classic <-> Remaster)
+    std::size_t RebindAnchorsToEntities(
+        std::span<const bsp::Entity> base_entities,
+        std::vector<std::string>* out_notes = nullptr);
+
     AppliedEntitySet ApplyToEntities(
         std::span<const bsp::Entity> base_entities,
         std::vector<std::string>* out_warnings = nullptr,
@@ -91,7 +103,10 @@ public:
     void RemoveProperty(int entity_index,
                         const bsp::Entity* base_entity,
                         std::string_view key);
-    void DeleteEntity(int entity_index, std::string_view match_classname = {});
+    void DeleteEntity(int entity_index,
+                      std::string_view match_classname = {},
+                      std::optional<glm::vec3> match_origin = std::nullopt,
+                      std::string_view match_targetname = {});
     void RestoreDeletedEntity(int entity_index);
     void RevertEntity(int entity_index);
 

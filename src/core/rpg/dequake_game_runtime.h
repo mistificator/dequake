@@ -39,6 +39,7 @@ typedef struct DequakeEngineOps {
     /* Константы конкретного движка (Rerelease: 25ms / div 4; Classic: 100ms / div 1) */
     int tick_ms;
     uint32_t anim_divisor;
+    int cs_statusbar;
     int cs_playerskins;
     int cs_general;
     const char* dll_dir;
@@ -56,6 +57,9 @@ typedef struct DequakeEngineOps {
     const char* (*args)(void);
     const char* (*get_overrides_cvar)(void);
     const char* (*get_game_cvar)(void);
+    const char* (*get_hud_cvar)(void);
+    int         (*get_debug_port_cvar)(void);
+    void        (*add_command_string)(const char* text);
     const char* (*get_mapname)(void);
     int         (*get_maxclients)(void);
     int         (*get_num_edicts)(void);
@@ -65,7 +69,7 @@ typedef struct DequakeEngineOps {
     int  (*modelindex)(const char* name);
     int  (*soundindex)(const char* name);
     void (*play_sound)(int edict_num, int sound_idx);
-    void (*set_configstring)(int index, const char* val);
+    void (*set_configstring)(int index, const char* val); /* Прямой вызов движка (минуя фильтр) */
     void (*linkentity)(int edict_num);
     int  (*is_visible)(int edict_a, int edict_b);
     void (*add_total_monsters)(int delta);
@@ -89,7 +93,7 @@ typedef struct DequakeEngineOps {
     void (*fire_target)(const char* targetname, int activator_idx);
     void (*give_q2_item)(int player_idx, const char* item_name, int32_t count);
 
-    /* Интеграция с диалоговым оверлеем и мягкой паузой */
+    /* Интеграция с диалоговым оверлеем, мягкой паузой, HUD и телепортом */
     int  (*get_player_weapon_id)(int player_idx);
     int  (*map_weapon_index_to_slot)(int item_id); /* Опционально (NULL в Classic) */
     void (*suppress_player_vanilla_layouts)(int player_idx);
@@ -98,10 +102,15 @@ typedef struct DequakeEngineOps {
     void (*set_player_dialogue_protection)(int player_idx, int enable, int advance_air);
     void (*set_edict_frozen)(int idx, int freeze);
     void (*delay_edict_think)(int idx);
+    void (*teleport_player)(int player_idx, float x, float y, float z, float yaw, float pitch);
+    void (*set_player_stroyent_stat)(int player_idx, int32_t value);
 } DequakeEngineOps;
 
 /* Регистрация адаптера движка в GetGameAPI */
 void dequake_rt_attach(const DequakeEngineOps* ops);
+
+/* Перехват CS_STATUSBAR из обёртки gi.configstring (возвращает исходную строку или замену HUD) */
+const char* dequake_rt_filter_configstring(int index, const char* val);
 
 /* Жизненный цикл игры */
 void dequake_rt_on_init(void);
@@ -120,7 +129,7 @@ void dequake_rt_on_read_level_post(int rpg_loaded);
 void dequake_rt_on_run_frame_pre(int main_loop);
 void dequake_rt_on_run_frame_post(int main_loop);
 
-/* Ввод игрока и консольные команды (возвращают 1, если обработано/заблокировано) */
+/* Ввод игрока и консольные команды */
 /* Возвращает: 0 = обычный режим, 1 = модальное окно (диалог/журнал), 2 = безоружный режим (holster) */
 int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_norm, int jump_held);
 int dequake_rt_is_player_modal_open(int player_idx);

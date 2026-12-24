@@ -19,8 +19,6 @@ namespace dequake::render {
 
 namespace {
 
-// Соответствие 6 граней OpenGL cubemap суффиксам Quake II при cubeDir = (-dir.y, dir.z, dir.x):
-// +X (-Y): ft, -X (+Y): bk, +Y (+Z): up, -Y (-Z): dn, +Z (+X): rt, -Z (-X): lf
 constexpr std::array<std::string_view, 6> kQuakeSkySuffixes = {
     "ft", "bk", "up", "dn", "rt", "lf"
 };
@@ -159,6 +157,7 @@ void WorldRenderer::Destroy() {
     if (vao_ != 0) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
     shader_.reset();
     batches_.clear();
+    face_spans_.clear();
     triangle_count_ = 0;
     initialized_ = false;
 }
@@ -213,7 +212,6 @@ void WorldRenderer::UploadSkybox(const textures::TextureLoader* tex_loader, bool
     std::array<std::optional<textures::RgbaImage>, 6> faces;
     int loaded_count = load_all_faces(base_name, faces);
 
-    // Мягкий фоллбэк: если ввели "unit1" без подчёркивания, пробуем "unit1_"
     if (loaded_count == 0 && !base_name.ends_with('_')) {
         loaded_count = load_all_faces(base_name + "_", faces);
     }
@@ -317,12 +315,12 @@ void WorldRenderer::UploadGeometry(
 
     glBindVertexArray(0);
 
-    texture_cache_.ClearTextures();
+    face_spans_ = geom.face_spans;
     batches_.clear();
     batches_.reserve(geom.batches.size());
 
     for (const auto& b : geom.batches) {
-        const bool is_sky = (b.surface_flags & bsp::SurfaceFlags::Sky) != 0;
+        const bool is_sky = b.is_sky || ((b.surface_flags & bsp::SurfaceFlags::Sky) != 0);
         float alpha = 1.0f;
         if ((b.surface_flags & bsp::SurfaceFlags::Trans33) != 0) {
             alpha = 0.33f;
@@ -339,6 +337,8 @@ void WorldRenderer::UploadGeometry(
             b.index_offset,
             b.index_count,
             ColorFromTextureName(b.texture_name),
+            b.color_tint,
+            b.saturation,
             tex_id,
             alpha,
             is_sky
@@ -366,7 +366,8 @@ void WorldRenderer::Render(
     const glm::mat4& view_proj,
     const glm::vec3& camera_pos,
     const WorldRenderSettings& settings,
-    float sky_time_sec) {
+    float sky_time_sec,
+    int selected_face_index) {
     if (!initialized_ || batches_.empty()) {
         return;
     }
@@ -412,8 +413,14 @@ void WorldRenderer::Render(
     glUniform1i(shader_->uniformLocation("uShowUvGrid"), settings.show_uv_grid ? 1 : 0);
 
     const int tint_loc = shader_->uniformLocation("uBatchTint");
+    const int color_tint_loc = shader_->uniformLocation("uColorTint");
+    const int sat_loc = shader_->uniformLocation("uSaturation");
+    const int hi_pass_loc = shader_->uniformLocation("uHighlightPass");
+    const int hi_col_loc = shader_->uniformLocation("uHighlightColor");
     const int sky_loc = shader_->uniformLocation("uIsSky");
     const int alpha_loc = shader_->uniformLocation("uAlpha");
+
+    glUniform1i(hi_pass_loc, 0);
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_CUBE_MAP, sky_cubemap_);
@@ -428,6 +435,8 @@ void WorldRenderer::Render(
             }
             glBindTexture(GL_TEXTURE_2D, batch.texture_id);
             glUniform3fv(tint_loc, 1, glm::value_ptr(batch.tint));
+            glUniform3fv(color_tint_loc, 1, glm::value_ptr(batch.color_tint));
+            glUniform1f(sat_loc, batch.saturation);
             glUniform1i(sky_loc, batch.is_sky ? 1 : 0);
             glUniform1f(alpha_loc, batch.alpha);
 
@@ -449,6 +458,33 @@ void WorldRenderer::Render(
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     draw_pass(true);
+
+    // Проход 3: 3D-подсветка выбранной грани (при редактировании текстур стен)
+    if (selected_face_index >= 0) {
+        if (const auto it = face_spans_.find(selected_face_index);
+            it != face_spans_.end() && it->second.vertex_count >= 3U) {
+            const auto& sp = it->second;
+            glDisable(GL_CULL_FACE);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(-2.0f, -2.0f);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+            glUniform1i(hi_pass_loc, 1);
+            glUniform4f(hi_col_loc, 0.20f, 0.85f, 1.00f, 0.28f);
+            glDrawArrays(GL_TRIANGLE_FAN,
+                         static_cast<GLint>(sp.first_vertex),
+                         static_cast<GLsizei>(sp.vertex_count));
+
+            glDisable(GL_POLYGON_OFFSET_FILL);
+            glLineWidth(2.5f);
+            glUniform4f(hi_col_loc, 0.35f, 0.95f, 1.00f, 0.95f);
+            glDrawArrays(GL_LINE_LOOP,
+                         static_cast<GLint>(sp.first_vertex),
+                         static_cast<GLsizei>(sp.vertex_count));
+            glLineWidth(1.0f);
+            glUniform1i(hi_pass_loc, 0);
+        }
+    }
 
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);

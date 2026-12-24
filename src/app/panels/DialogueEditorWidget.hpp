@@ -1,11 +1,15 @@
 #pragma once
 
+#include "SoundPreviewPlayer.hpp"
 #include "rpg/DialogueTypes.hpp"
+#include "rpg/RpgStateStore.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <QComboBox>
@@ -24,16 +28,22 @@ class DialogueEditorWidget final : public QWidget {
 
 public:
     explicit DialogueEditorWidget(QWidget* parent = nullptr);
+    ~DialogueEditorWidget() override;
 
     void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
+    void SetPlaytestStateProvider(std::function<rpg::RpgStateStore()> provider);
     void RefreshCatalog();
     bool OpenDialogueById(const std::string& dialogue_id);
     bool SaveCurrentDialogue();
     bool MaybeSaveDirty();
     bool IsDirty() const noexcept { return dirty_; }
 
+    // Назначает выбранный в SoundBrowserDock звук в текущий редактируемый узел диалога
+    void SetCurrentNodeSound(const QString& q2_sound_path);
+
 signals:
     void dialogueSaved(const QString& dialogue_id, const QString& saved_path);
+    void openSoundBrowserRequested();
     void statusMessageRequested(const QString& message, int timeout_ms = 4000);
     void editorStatusUpdated(const QString& text);
 
@@ -59,6 +69,8 @@ private:
     void OnNewDialogue();
     void OnReloadDialogue();
     void OnOpenExternalJson();
+    void OnPlaytestDialogue();
+    void OnPlayCurrentNodeSound();
     void OnAddNode();
     void OnRenameNode();
     void OnDeleteNode();
@@ -83,6 +95,9 @@ private:
 
     const vfs::VirtualFileSystem* vfs_ = nullptr;
     std::filesystem::path workspace_output_dir_;
+    std::function<rpg::RpgStateStore()> playtest_state_provider_;
+    SoundPreviewPlayer sound_player_;
+
     std::vector<DialogueEntry> entries_;
     std::vector<std::string> available_portraits_;
 
@@ -99,6 +114,7 @@ private:
     QPushButton* new_dlg_btn_ = nullptr;
     QPushButton* save_dlg_btn_ = nullptr;
     QPushButton* reload_dlg_btn_ = nullptr;
+    QPushButton* playtest_btn_ = nullptr;
     QPushButton* open_json_btn_ = nullptr;
 
     // Средняя колонка: метаданные + список узлов + валидация
@@ -118,6 +134,8 @@ private:
     QLineEdit* node_speaker_edit_ = nullptr;
     QComboBox* node_portrait_combo_ = nullptr;
     QLineEdit* node_sound_edit_ = nullptr;
+    QPushButton* node_sound_play_btn_ = nullptr;
+    QPushButton* node_sound_browse_btn_ = nullptr;
     QPushButton* node_on_enter_btn_ = nullptr;
     QPlainTextEdit* node_text_edit_ = nullptr;
 

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
 #include <QLineEdit>
@@ -90,6 +91,7 @@ private:
     QComboBox* skin_format_combo_ = nullptr;
     QComboBox* atlas_size_combo_ = nullptr;
     QSpinBox* max_verts_spin_ = nullptr;
+    QCheckBox* export_md5_check_ = nullptr;
     QLabel* budget_label_ = nullptr;
 
     QPushButton* auto_fit_btn_ = nullptr;

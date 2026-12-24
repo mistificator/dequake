@@ -142,6 +142,7 @@ void ModelStudioWidget::BuildUi() {
     format_filter_combo_->addItem("MDS (RTCW)", ".mds");
     format_filter_combo_->addItem("MDC (RTCW)", ".mdc");
     format_filter_combo_->addItem("MD5", ".md5mesh");
+    format_filter_combo_->addItem("IQM", ".iqm");
     format_filter_combo_->addItem("glTF/GLB", "gltf");
     format_filter_combo_->addItem("FBX/OBJ", "fbxobj");
     format_filter_combo_->setFixedWidth(104);
@@ -1764,6 +1765,23 @@ void ModelStudioWidget::OnBakeMd2() {
                 .arg(res.weapon_stats.file_size_bytes / 1024);
         }
 
+        if (res.has_md5) {
+            summary += QString("<br><b>Body MD5:</b> %1 verts, %2 tris, %3 joints, %4 frames (%5 + %6 KB)")
+            .arg(res.body_md5_stats.vertex_count)
+                .arg(res.body_md5_stats.triangle_count)
+                .arg(res.body_md5_stats.joint_count)
+                .arg(res.body_md5_stats.frame_count)
+                .arg(res.body_md5_stats.mesh_file_bytes / 1024)
+                .arg(res.body_md5_stats.anim_file_bytes / 1024);
+        }
+        if (res.has_weapon_md5) {
+            summary += QString("<br><b>Weapon MD5:</b> %1 verts, %2 tris (%3 + %4 KB)")
+            .arg(res.weapon_md5_stats.vertex_count)
+                .arg(res.weapon_md5_stats.triangle_count)
+                .arg(res.weapon_md5_stats.mesh_file_bytes / 1024)
+                .arg(res.weapon_md5_stats.anim_file_bytes / 1024);
+        }
+
         if (!res.warnings.empty()) {
             summary += QString("<br><br><span style='color:#ffb84d;'><b>Warnings (%1):</b></span><br>")
             .arg(res.warnings.size());
@@ -1784,11 +1802,19 @@ void ModelStudioWidget::OnBakeMd2() {
         box.setTextFormat(Qt::RichText);
         box.setText(summary);
         QPushButton* open_baked_btn = box.addButton("Open Baked MD2", QMessageBox::AcceptRole);
+        QPushButton* open_md5_btn = res.has_md5
+                                        ? box.addButton("Open Baked MD5", QMessageBox::ActionRole)
+                                        : nullptr;
         box.addButton(QMessageBox::Ok);
         box.exec();
 
         if (box.clickedButton() == open_baked_btn) {
             OpenModel(baked_vpath.toStdString());
+            viewport_->RefreshSlotMaterials(ModelSlot::Primary, prefer_hd_textures_);
+        }
+        else if (open_md5_btn && box.clickedButton() == open_md5_btn) {
+            const std::string md5_vpath = "models/dequake/" + res.actor_id + "/md5/tris.md5mesh";
+            OpenModel(md5_vpath);
             viewport_->RefreshSlotMaterials(ModelSlot::Primary, prefer_hd_textures_);
         }
 

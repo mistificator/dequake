@@ -22,9 +22,9 @@
 #include <vector>
 
 #include <QElapsedTimer>
-#include <QOpenGLWidget>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
+#include <QOpenGLWidget>
 #include <QPointF>
 #include <QTimer>
 
@@ -39,7 +39,8 @@ public:
 
     void SetWorldGeometry(bsp::WorldGeometry geometry,
                           std::shared_ptr<textures::TextureLoader> tex_loader,
-                          bool prefer_hd);
+                          bool prefer_hd,
+                          bool preserve_face_selection = false);
     void SetSkybox(const render::SkyboxConfig& config, bool force_reload = false);
     void ReloadTextures(bool prefer_hd);
 
@@ -55,10 +56,17 @@ public:
     int SelectedEntity() const noexcept { return selected_entity_index_; }
     void FocusOnEntity(int entity_index);
 
+    // Выбор граней BSP для патчинга текстур (ЛКМ в режиме FacePick или Alt+ЛКМ всегда)
+    void SetFacePickMode(bool enabled);
+    bool FacePickMode() const noexcept { return face_pick_mode_; }
+    void SetSelectedFace(int face_index);
+    int SelectedFace() const noexcept { return selected_face_index_; }
+
     void SetCameraPose(const glm::vec3& position, float yaw_deg, float pitch_deg = 0.0f);
     glm::vec3 CameraPosition() const noexcept { return camera_.Position(); }
     glm::vec3 CameraForward() const noexcept { return camera_.Forward(); }
     float CameraYawDeg() const noexcept;
+    float CameraPitchDeg() const noexcept;
 
     // Умное размещение сущности по взгляду камеры с привязкой к полу и учётом габаритов mins/maxs
     glm::vec3 ComputePlacementOrigin(const glm::vec3& mins,
@@ -94,6 +102,7 @@ public:
 signals:
     void statusUpdated(float fps, float camX, float camY, float camZ, float moveSpeed);
     void entitySelected(int entity_index);
+    void faceSelected(int face_index);
     void entityModelsUpdated(const std::vector<config::EntityBox>& boxes,
                              const render::MapEntityLoadSummary& summary);
     void renderError(const QString& message);
@@ -135,9 +144,6 @@ private:
     std::string map_prefix_;
     std::shared_ptr<textures::TextureLoader> tex_loader_;
     bool prefer_hd_ = true;
-    bool show_crosshair_ = true;
-    QOpenGLVertexArrayObject crosshair_vao_;
-    std::unique_ptr<QOpenGLShaderProgram> crosshair_shader_;
 
     bool gl_initialized_ = false;
     bool skybox_needs_reload_ = true;
@@ -147,7 +153,14 @@ private:
     std::optional<std::vector<config::EntityBox>> pending_boxes_;
     std::unordered_map<int, patches::EntityPatchStatus> pending_patch_statuses_;
     std::optional<bsp::EntityLogicGraph> pending_logic_graph_;
+
     int selected_entity_index_ = -1;
+    int selected_face_index_ = -1;
+    bool face_pick_mode_ = false;
+
+    bool show_crosshair_ = true;
+    std::unique_ptr<QOpenGLShaderProgram> crosshair_shader_;
+    QOpenGLVertexArrayObject crosshair_vao_;
 
     QTimer frame_timer_;
     QElapsedTimer clock_;

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "bsp/BspTypes.hpp"
+#include "patches/TexturePatchSet.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <glm/vec2.hpp>
@@ -24,12 +26,25 @@ struct DrawBatch {
     std::uint32_t surface_flags = 0;
     std::uint32_t index_offset = 0;
     std::uint32_t index_count = 0;
+    bool is_sky = false;
+    glm::vec3 color_tint{ 1.0f, 1.0f, 1.0f };
+    float saturation = 1.0f;
+};
+
+struct FaceDrawSpan {
+    int face_index = -1;
+    std::uint32_t first_vertex = 0;
+    std::uint32_t vertex_count = 0;
+    std::string original_texture;
+    std::string effective_texture;
 };
 
 struct WorldGeometry {
     std::vector<WorldVertex> vertices;
     std::vector<std::uint32_t> indices;
+    std::vector<int> triangle_face_indices; // Параллельно indices (1 int на каждый треугольник)
     std::vector<DrawBatch> batches;
+    std::unordered_map<int, FaceDrawSpan> face_spans;
     glm::vec3 bounds_min{ 0.0f };
     glm::vec3 bounds_max{ 0.0f };
 };
@@ -48,7 +63,9 @@ public:
     static WorldGeometry Build(
         const BspMap& map,
         const MeshBuildOptions& options = {},
-        const TextureSizeResolver& tex_size_resolver = {});
+        const TextureSizeResolver& tex_size_resolver = {},
+        const patches::MapTextureOverridePatch* map_tex_patch = nullptr,
+        const patches::GlobalTextureRemapRules* global_tex_rules = nullptr);
 };
 
 } // namespace dequake::bsp

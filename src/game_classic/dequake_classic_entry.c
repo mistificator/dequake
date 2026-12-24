@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #ifdef Q2_DLL_EXPORTED
@@ -59,6 +60,8 @@ static DequakeServerCommandFn s_orig_server_command = NULL;
 static DequakeRunFrameFn s_orig_run_frame = NULL;
 static cvar_t *s_overrides_cvar = NULL;
 static cvar_t *s_game_cvar = NULL;
+static cvar_t *s_hud_cvar = NULL;
+static cvar_t *s_debug_port_cvar = NULL;
 static char s_dll_dir[DEQ_DLL_DIR_BUF_SIZE];
 
 static DequakeFrozenEdict s_frozen[MAX_EDICTS];
@@ -89,6 +92,15 @@ static int EdictIndex(const edict_t *ent) {
         return -1;
     }
     return (int)diff;
+}
+
+/* Перехват configstring из upstream-логики (захват и подмена CS_STATUSBAR) */
+static void Dequake_ConfigString(int num, char *val) {
+    if (!s_has_import || !s_import.configstring) {
+        return;
+    }
+    const char *filtered = dequake_rt_filter_configstring(num, val);
+    s_import.configstring(num, (char *)(filtered ? filtered : ""));
 }
 
 /* --- Реализация DequakeEngineOps для Classic Quake II (Yamagi / Q2RTX / Q2PRO) --- */
@@ -146,6 +158,18 @@ static const char *OpArgv(int n) { return (s_has_import && s_import.argv) ? s_im
 static const char *OpArgs(void) { return (s_has_import && s_import.args) ? s_import.args() : ""; }
 static const char *OpGetOverridesCvar(void) { return s_overrides_cvar ? s_overrides_cvar->string : ""; }
 static const char *OpGetGameCvar(void) { return s_game_cvar ? s_game_cvar->string : ""; }
+static const char *OpGetHudCvar(void) { return s_hud_cvar ? s_hud_cvar->string : ""; }
+
+static int OpGetDebugPortCvar(void) {
+    return s_debug_port_cvar ? (int)s_debug_port_cvar->value : DEQ_DEFAULT_DEBUG_PORT;
+}
+
+static void OpAddCommandString(const char *text) {
+    if (s_has_import && s_import.AddCommandString && text && text[0] != '\0') {
+        s_import.AddCommandString((char *)text);
+    }
+}
+
 static const char *OpGetMapname(void) { return level.mapname; }
 static int OpGetMaxClients(void) { return game.maxclients; }
 static int OpGetNumEdicts(void) { return globals.num_edicts; }
@@ -509,6 +533,50 @@ static void OpDelayEdictThink(int idx) {
     }
 }
 
+static void OpTeleportPlayer(int player_idx, float x, float y, float z, float yaw, float pitch) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->client) return;
+
+    ent->s.origin[0] = x;
+    ent->s.origin[1] = y;
+    ent->s.origin[2] = z;
+    VectorCopy(ent->s.origin, ent->s.old_origin);
+    VectorClear(ent->velocity);
+    ent->s.event = EV_PLAYER_TELEPORT;
+
+    ent->client->ps.pmove.origin[0] = (short)(x * 8.0f);
+    ent->client->ps.pmove.origin[1] = (short)(y * 8.0f);
+    ent->client->ps.pmove.origin[2] = (short)(z * 8.0f);
+    ent->client->ps.pmove.velocity[0] = 0;
+    ent->client->ps.pmove.velocity[1] = 0;
+    ent->client->ps.pmove.velocity[2] = 0;
+
+    {
+        const float target_angles[3] = { pitch, yaw, 0.0f };
+        for (int k = 0; k < 3; ++k) {
+            ent->client->ps.pmove.delta_angles[k] =
+                (short)ANGLE2SHORT(target_angles[k] - ent->client->resp.cmd_angles[k]);
+        }
+        ent->s.angles[0] = 0.0f;
+        ent->s.angles[1] = yaw;
+        ent->s.angles[2] = 0.0f;
+        VectorCopy(target_angles, ent->client->ps.viewangles);
+        VectorCopy(target_angles, ent->client->v_angle);
+    }
+
+    if (s_has_import && s_import.linkentity) {
+        s_import.linkentity(ent);
+    }
+}
+
+static void OpSetPlayerStroyentStat(int player_idx, int32_t value) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->client) return;
+    if (value < -32768) value = -32768;
+    if (value > 32767) value = 32767;
+    ent->client->ps.stats[STAT_FRAGS] = (short)value;
+}
+
 /* --- Хуки game_export_t --- */
 
 static void Dequake_Init(void) {
@@ -617,6 +685,7 @@ static void AttachClassicOps(void) {
     memset(&ops, 0, sizeof(ops));
     ops.tick_ms = DEQ_CLASSIC_TICK_MS;
     ops.anim_divisor = 1U;
+    ops.cs_statusbar = CS_STATUSBAR;
     ops.cs_playerskins = CS_PLAYERSKINS;
     ops.cs_general = CS_GENERAL;
     ops.dll_dir = s_dll_dir;
@@ -632,6 +701,9 @@ static void AttachClassicOps(void) {
     ops.args = &OpArgs;
     ops.get_overrides_cvar = &OpGetOverridesCvar;
     ops.get_game_cvar = &OpGetGameCvar;
+    ops.get_hud_cvar = &OpGetHudCvar;
+    ops.get_debug_port_cvar = &OpGetDebugPortCvar;
+    ops.add_command_string = &OpAddCommandString;
     ops.get_mapname = &OpGetMapname;
     ops.get_maxclients = &OpGetMaxClients;
     ops.get_num_edicts = &OpGetNumEdicts;
@@ -669,6 +741,8 @@ static void AttachClassicOps(void) {
     ops.set_player_dialogue_protection = &OpSetPlayerDialogueProtection;
     ops.set_edict_frozen = &OpSetEdictFrozen;
     ops.delay_edict_think = &OpDelayEdictThink;
+    ops.teleport_player = &OpTeleportPlayer;
+    ops.set_player_stroyent_stat = &OpSetPlayerStroyentStat;
 
     dequake_rt_attach(&ops);
 }
@@ -678,11 +752,18 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     s_has_import = 1;
     s_overrides_cvar = NULL;
     s_game_cvar = NULL;
+    s_hud_cvar = NULL;
+    s_debug_port_cvar = NULL;
     ResetLocalState();
 
     dequake_get_module_dir((const void *)&GetGameAPI, s_dll_dir, sizeof(s_dll_dir));
 
-    game_export_t *ge = DequakeUpstream_GetGameAPI(import);
+    game_import_t hooked_import = import;
+    if (hooked_import.configstring) {
+        hooked_import.configstring = &Dequake_ConfigString;
+    }
+
+    game_export_t *ge = DequakeUpstream_GetGameAPI(hooked_import);
     if (!ge) {
         return NULL;
     }
@@ -690,6 +771,12 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     if (s_import.cvar) {
         s_overrides_cvar = s_import.cvar(DEQ_CVAR_OVERRIDES, "", 0);
         s_game_cvar = s_import.cvar(DEQ_CVAR_GAME, "", 0);
+        s_hud_cvar = s_import.cvar(DEQ_CVAR_HUD_PROFILE, "", 0);
+        {
+            char port_buf[16];
+            snprintf(port_buf, sizeof(port_buf), "%d", DEQ_DEFAULT_DEBUG_PORT);
+            s_debug_port_cvar = s_import.cvar(DEQ_CVAR_DEBUG_PORT, port_buf, 0);
+        }
     }
 
     AttachClassicOps();
@@ -706,6 +793,6 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) { s_orig_server_command = ge->ServerCommand; ge->ServerCommand = &Dequake_ServerCommand; }
     if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)             { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
 
-    OpPrint("[Dequake] Classic gamex86_64.dll adapter initialized (unified RPG runtime)\n");
+    OpPrint("[Dequake] Classic gamex86_64.dll adapter initialized (RPG + HUD profiles + Debug socket)\n");
     return ge;
 }

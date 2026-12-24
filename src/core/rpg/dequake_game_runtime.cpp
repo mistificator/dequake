@@ -1,5 +1,8 @@
 #include "rpg/dequake_game_runtime.h"
+#include "patches/PatchKeys.h"
+#include "rpg/DebugSocketServer.hpp"
 #include "rpg/DialogueEngine.hpp"
+#include "rpg/HudProfileManager.hpp"
 #include "rpg/RpgStateStore.hpp"
 #include "rpg/dequake_dialogue_bridge.h"
 #include "rpg/dequake_rpg_bridge.h"
@@ -14,9 +17,13 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace {
 
@@ -58,6 +65,17 @@ struct ClientUiState {
     uint32_t modal_open_frame = 0;
 };
 
+struct PendingReloadPose {
+    bool active = false;
+    std::string mapname;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    int wait_frames = 0;
+};
+
 DequakeEngineOps s_ops{};
 bool s_attached = false;
 
@@ -70,6 +88,10 @@ bool s_step_10hz_current = false;
 bool s_world_frozen = false;
 bool s_was_frozen_before_save = false;
 std::vector<uint8_t> s_frozen_flags;
+
+dequake::rpg::HudProfileManager s_hud;
+dequake::rpg::DebugSocketServer s_debug_server;
+PendingReloadPose s_pending_reload_pose;
 
 void CopyCStr(char* dst, std::size_t dst_size, const char* src) noexcept {
     if (!dst || dst_size == 0) {
@@ -147,6 +169,24 @@ bool GetInfo(int idx, DequakeEdictInfo& out) noexcept {
     return s_ops.get_edict_info(idx, &out) != 0;
 }
 
+std::vector<std::filesystem::path> CollectSearchDirsVec() {
+    const char* raw_dirs[DEQ_MAX_SEARCH_DIRS]{};
+    const int dir_count = dequake_collect_search_dirs(
+        (s_attached && s_ops.get_overrides_cvar) ? s_ops.get_overrides_cvar() : nullptr,
+        s_attached ? s_ops.dll_dir : nullptr,
+        (s_attached && s_ops.get_game_cvar) ? s_ops.get_game_cvar() : nullptr,
+        raw_dirs);
+
+    std::vector<std::filesystem::path> dirs;
+    dirs.reserve(static_cast<std::size_t>(std::max(0, dir_count)));
+    for (int i = 0; i < dir_count; ++i) {
+        if (raw_dirs[i] && raw_dirs[i][0] != '\0') {
+            dirs.push_back(PathFromUtf8(raw_dirs[i]));
+        }
+    }
+    return dirs;
+}
+
 float DistSq(const float a[3], const float b[3]) noexcept {
     const float dx = a[0] - b[0];
     const float dy = a[1] - b[1];
@@ -187,19 +227,10 @@ bool AnyModalUiOpen() noexcept {
 }
 
 int DetectJournalBgKind() {
-    const char* raw_dirs[DEQ_MAX_SEARCH_DIRS]{};
-    const int dir_count = dequake_collect_search_dirs(
-        s_ops.get_overrides_cvar ? s_ops.get_overrides_cvar() : nullptr,
-        s_ops.dll_dir,
-        s_ops.get_game_cvar ? s_ops.get_game_cvar() : nullptr,
-        raw_dirs);
-
+    const auto dirs = CollectSearchDirsVec();
     bool has_dlg_panel = false;
-    for (int i = 0; i < dir_count; ++i) {
-        if (!raw_dirs[i] || raw_dirs[i][0] == '\0') {
-            continue;
-        }
-        const std::filesystem::path base = PathFromUtf8(raw_dirs[i]) / "pics" / "dequake";
+    for (const auto& dir : dirs) {
+        const std::filesystem::path base = dir / "pics" / "dequake";
         std::error_code ec;
         if (std::filesystem::is_regular_file(base / "journal_bg.png", ec) ||
             std::filesystem::is_regular_file(base / "journal_bg.tga", ec) ||
@@ -213,6 +244,96 @@ int DetectJournalBgKind() {
         }
     }
     return has_dlg_panel ? 1 : 0;
+}
+
+// --- HUD Profiles ---
+
+void PushActiveHudToEngine() {
+    if (!s_attached || !s_ops.set_configstring || s_ops.cs_statusbar < 0) {
+        return;
+    }
+    const std::string& sb = s_hud.ResolveActiveStatusbar();
+    if (s_hud.IsDefaultProfile() && sb.empty()) {
+        return; // Оригинальный statusbar ещё не был перехвачен
+    }
+    s_ops.set_configstring(s_ops.cs_statusbar, sb.c_str());
+}
+
+bool SwitchHudProfile(std::string_view profile_name, std::string* out_error = nullptr) {
+    const auto dirs = CollectSearchDirsVec();
+    if (!s_hud.SetProfile(profile_name, dirs, out_error)) {
+        return false;
+    }
+    PushActiveHudToEngine();
+    return true;
+}
+
+void SyncHudFromCvarIfSet() {
+    if (!s_attached || !s_ops.get_hud_cvar) {
+        return;
+    }
+    const char* raw = s_ops.get_hud_cvar();
+    if (!raw || raw[0] == '\0') {
+        return;
+    }
+    const std::string desired = dequake::util::ToLowerTrimmed(raw);
+    if (!desired.empty() && desired != s_hud.ActiveProfileName()) {
+        std::string err;
+        if (!SwitchHudProfile(desired, &err) && !err.empty()) {
+            const std::string msg = "[Dequake HUD] " + err + "\n";
+            PrintLog(msg.c_str());
+        }
+    }
+}
+
+void UpdateStroyentStats() {
+    if (!s_attached || !s_ops.set_player_stroyent_stat || !s_hud.NeedsStroyentStat()) {
+        return;
+    }
+    const auto& store = dequake::rpg::RpgStateStore::Global();
+    const std::string& key = s_hud.StroyentKey();
+    int32_t value = store.GetVar(key);
+    if (value == 0) {
+        value = store.GetItemCount(key);
+    }
+
+    const int max_cl = std::min(MaxClients(), std::max(0, NumEdicts() - 1));
+    for (int i = 1; i <= max_cl; ++i) {
+        DequakeEdictInfo pl{};
+        if (GetInfo(i, pl) && pl.inuse && pl.is_client) {
+            s_ops.set_player_stroyent_stat(i, value);
+        }
+    }
+}
+
+// --- Debug Socket Server ---
+
+void EnsureDebugServerFromCvar() {
+    if (!s_attached || !s_ops.get_debug_port_cvar) {
+        return;
+    }
+    const int port = s_ops.get_debug_port_cvar();
+    if (port <= 0 || port > 65535) {
+        if (s_debug_server.IsRunning()) {
+            s_debug_server.Stop();
+        }
+        return;
+    }
+    if (s_debug_server.IsRunning() && s_debug_server.Port() == static_cast<uint16_t>(port)) {
+        return;
+    }
+
+    std::string err;
+    if (s_debug_server.Start(static_cast<uint16_t>(port), &err)) {
+        char buf[160]{};
+        std::snprintf(buf, sizeof(buf),
+                      "[Dequake Debug] Listening on 127.0.0.1:%d (hot-reload & live inspect)\n",
+                      port);
+        PrintLog(buf);
+    } else if (!err.empty()) {
+        const std::string msg = "[Dequake Debug] WARN: " + err + "\n";
+        PrintLog(msg.c_str());
+    }
 }
 
 void UnfreezeSingleEdict(int idx) {
@@ -705,7 +826,7 @@ void ApplyDialogueEffects(
             }
             if (ne.has_next_node) {
                 CopyCStr(slot.dialogue_node, sizeof(slot.dialogue_node), ne.next_node);
-                slot.display_name[0] = '\0'; // Обновим отображаемое имя с учётом нового узла
+                slot.display_name[0] = '\0';
             }
         };
 
@@ -794,7 +915,6 @@ void TryOpenDialogueForPlayer(int player_idx, const char* explicit_dialogue_id) 
     ApplyDialogueEffects(player_idx, client_idx, npc_edict_num, eff);
 }
 
-// Парсит полную строку аргументов команды `use` (gi.args()), включая многословные вроде "Super Shotgun"
 int ParseQuickChoiceFromUseArgs(const char* raw_args) noexcept {
     if (!raw_args) {
         return -1;
@@ -825,103 +945,341 @@ int ParseQuickChoiceFromUseArgs(const char* raw_args) noexcept {
     return -2;
 }
 
+// Единый исполнитель dq_rpg по вектору токенов (и для консоли, и для сокет-команды RPG)
+std::string ExecuteRpgSubcommand(const std::vector<std::string>& tokens) {
+    const std::string sub = tokens.empty() ? std::string("status") : dequake::util::ToLowerAscii(tokens[0]);
+
+    if (sub == "status") {
+        CaptureLevelSnapshots();
+        std::string out;
+        if (char* report = dequake_rpg_format_status()) {
+            out = report;
+            dequake_rpg_free_string(report);
+        }
+        return out;
+    }
+
+    if (sub == "setflag" && tokens.size() >= 2U) {
+        const int val = (tokens.size() >= 3U) ? static_cast<int>(std::strtol(tokens[2].c_str(), nullptr, 10)) : 1;
+        dequake_rpg_set_flag(tokens[1].c_str(), val);
+        RefreshOpenJournals();
+        return "[Dequake RPG] flag '" + tokens[1] + "' = " + (val ? "1" : "0");
+    }
+
+    if ((sub == "setvar" || sub == "addvar") && tokens.size() >= 3U) {
+        const int32_t num = static_cast<int32_t>(std::strtol(tokens[2].c_str(), nullptr, 10));
+        int32_t result = num;
+        if (sub == "addvar") {
+            result = dequake_rpg_add_var(tokens[1].c_str(), num);
+        } else {
+            dequake_rpg_set_var(tokens[1].c_str(), num);
+        }
+        RefreshOpenJournals();
+        return "[Dequake RPG] var '" + tokens[1] + "' = " + std::to_string(result);
+    }
+
+    if (sub == "give" && tokens.size() >= 2U) {
+        const int32_t delta = (tokens.size() >= 3U)
+            ? static_cast<int32_t>(std::strtol(tokens[2].c_str(), nullptr, 10))
+            : 1;
+        const int32_t count = dequake_rpg_add_item(tokens[1].c_str(), delta);
+        RefreshOpenJournals();
+        return "[Dequake RPG] item '" + tokens[1] + "' count = " + std::to_string(count);
+    }
+
+    if (sub == "quest" && tokens.size() >= 3U) {
+        const int32_t stage = static_cast<int32_t>(std::strtol(tokens[2].c_str(), nullptr, 10));
+        int status = DEQUAKE_QUEST_ACTIVE;
+        if (tokens.size() >= 4U) {
+            const std::string st = dequake::util::ToLowerAscii(tokens[3]);
+            if (st == "completed") status = DEQUAKE_QUEST_COMPLETED;
+            else if (st == "failed") status = DEQUAKE_QUEST_FAILED;
+            else if (st == "inactive") status = DEQUAKE_QUEST_INACTIVE;
+        }
+        const char* title = (tokens.size() >= 5U) ? tokens[4].c_str() : "";
+        const char* summary = (tokens.size() >= 6U) ? tokens[5].c_str() : "";
+        dequake_rpg_set_quest(tokens[1].c_str(), stage, status, title, summary);
+        RefreshOpenJournals();
+        return "[Dequake RPG] quest '" + tokens[1] + "' stage=" + std::to_string(stage) +
+               " status=" + std::to_string(status);
+    }
+
+    if (sub == "eval" && tokens.size() >= 2U) {
+        std::string expr;
+        for (std::size_t i = 1; i < tokens.size(); ++i) {
+            if (!expr.empty()) expr.push_back(' ');
+            expr += tokens[i];
+        }
+        const int ok = dequake_rpg_eval_condition(expr.c_str());
+        return "[Dequake RPG] eval (" + expr + ") -> " + (ok ? "TRUE" : "FALSE");
+    }
+
+    if (sub == "reset") {
+        dequake_rpg_reset_campaign();
+        RefreshOpenJournals();
+        return "[Dequake RPG] Campaign state reset";
+    }
+
+    return "Usage: dq_rpg <status | setflag <k> [0|1] | setvar <k> <n> | addvar <k> <n> | give <item> [n] | quest <id> <stage> [active|completed|failed] [title] [summary] | eval <expr> | reset>";
+}
+
 void HandleRpgCommand(int arg_offset) {
     if (!s_ops.argc || !s_ops.argv) {
         return;
     }
+    const int argc = s_ops.argc();
+    std::vector<std::string> tokens;
+    for (int i = arg_offset; i < argc; ++i) {
+        if (const char* t = s_ops.argv(i)) {
+            tokens.emplace_back(t);
+        }
+    }
+    const std::string res = ExecuteRpgSubcommand(tokens);
+    if (!res.empty()) {
+        if (res.back() == '\n') PrintLog(res.c_str());
+        else {
+            const std::string line = res + "\n";
+            PrintLog(line.c_str());
+        }
+    }
+}
 
+void HandleHudCommand(int arg_offset) {
+    if (!s_ops.argc || !s_ops.argv) {
+        return;
+    }
+    const int argc = s_ops.argc();
+    if (argc <= arg_offset) {
+        const std::string msg =
+            "[Dequake HUD] active='" + s_hud.ActiveProfileName() +
+            "' (built-in: default, strogg, minimal, hidden; or hud/<name>.hud.json)\n";
+        PrintLog(msg.c_str());
+        return;
+    }
+
+    const char* name = s_ops.argv(arg_offset);
+    std::string err;
+    if (SwitchHudProfile(name ? name : "default", &err)) {
+        const std::string msg = "[Dequake HUD] switched to '" + s_hud.ActiveProfileName() + "'\n";
+        PrintLog(msg.c_str());
+    } else {
+        const std::string msg = "[Dequake HUD] ERROR: " + err + "\n";
+        PrintLog(msg.c_str());
+    }
+}
+
+void HandleDebugCommand(int arg_offset) {
+    if (!s_ops.argc || !s_ops.argv) {
+        return;
+    }
     const int argc = s_ops.argc();
     const char* sub = (argc > arg_offset) ? s_ops.argv(arg_offset) : "status";
 
-    if (StrEqCI(sub, "status")) {
-        CaptureLevelSnapshots();
-        if (char* report = dequake_rpg_format_status()) {
-            PrintLog(report);
-            dequake_rpg_free_string(report);
+    if (StrEqCI(sub, "stop") || StrEqCI(sub, "off")) {
+        s_debug_server.Stop();
+        PrintLog("[Dequake Debug] Server stopped\n");
+        return;
+    }
+
+    if (StrEqCI(sub, "port") && argc > arg_offset + 1) {
+        const int p = static_cast<int>(std::strtol(s_ops.argv(arg_offset + 1), nullptr, 10));
+        if (p <= 0 || p > 65535) {
+            PrintLog("[Dequake Debug] Invalid port (1..65535)\n");
+            return;
         }
-        return;
-    }
-
-    if (StrEqCI(sub, "setflag") && argc > arg_offset + 1) {
-        const char* name = s_ops.argv(arg_offset + 1);
-        const int val = (argc > arg_offset + 2) ? static_cast<int>(std::strtol(s_ops.argv(arg_offset + 2), nullptr, 10)) : 1;
-        dequake_rpg_set_flag(name, val);
-        char buf[160]{};
-        std::snprintf(buf, sizeof(buf), "[Dequake RPG] flag '%s' = %d\n", name, val ? 1 : 0);
-        PrintLog(buf);
-        RefreshOpenJournals();
-        return;
-    }
-
-    if ((StrEqCI(sub, "setvar") || StrEqCI(sub, "addvar")) && argc > arg_offset + 2) {
-        const char* name = s_ops.argv(arg_offset + 1);
-        const int32_t num = static_cast<int32_t>(std::strtol(s_ops.argv(arg_offset + 2), nullptr, 10));
-        int32_t result = num;
-        if (StrEqCI(sub, "addvar")) {
-            result = dequake_rpg_add_var(name, num);
+        std::string err;
+        if (s_debug_server.Start(static_cast<uint16_t>(p), &err)) {
+            char buf[128]{};
+            std::snprintf(buf, sizeof(buf), "[Dequake Debug] Listening on 127.0.0.1:%d\n", p);
+            PrintLog(buf);
         } else {
-            dequake_rpg_set_var(name, num);
+            const std::string msg = "[Dequake Debug] ERROR: " + err + "\n";
+            PrintLog(msg.c_str());
+        }
+        return;
+    }
+
+    char buf[160]{};
+    if (s_debug_server.IsRunning()) {
+        std::snprintf(buf, sizeof(buf),
+                      "[Dequake Debug] Running on 127.0.0.1:%u (clients: %zu)\n",
+                      static_cast<unsigned>(s_debug_server.Port()),
+                      s_debug_server.ClientCount());
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "[Dequake Debug] Stopped (use 'dq_debug port %d' to start)\n",
+                      DEQ_DEFAULT_DEBUG_PORT);
+    }
+    PrintLog(buf);
+}
+
+std::string HandleDebugSocketCommand(std::string_view raw_line) {
+    const std::string_view trimmed = dequake::util::TrimAscii(raw_line);
+    if (trimmed.empty()) {
+        return "ERR empty";
+    }
+
+    const std::size_t sp = trimmed.find(' ');
+    const std::string cmd = dequake::util::ToLowerAscii(
+        (sp == std::string_view::npos) ? trimmed : trimmed.substr(0, sp));
+    const std::string_view rest =
+        (sp == std::string_view::npos) ? std::string_view{} : dequake::util::TrimAscii(trimmed.substr(sp + 1U));
+
+    if (cmd == "ping") {
+        return "OK PONG";
+    }
+
+    if (cmd == "status") {
+        const char* mapname = (s_ops.get_mapname && s_ops.get_mapname()) ? s_ops.get_mapname() : "";
+        std::size_t active_npcs = 0;
+        for (const auto& sl : s_npc_slots) {
+            if (sl.active) ++active_npcs;
+        }
+
+        nlohmann::json j;
+        j["map"] = mapname;
+        j["hud"] = s_hud.ActiveProfileName();
+        j["edicts"] = NumEdicts();
+        j["npcs"] = active_npcs;
+        j["modal"] = AnyModalUiOpen();
+        j["holstered"] = (MaxClients() >= 1 && s_client_ui[0].holstered);
+        j["frozen"] = s_world_frozen;
+
+        DequakeEdictInfo pl{};
+        if (MaxClients() >= 1 && GetInfo(1, pl) && pl.inuse && pl.is_client) {
+            j["player"] = {
+                { "x", pl.origin[0] },
+                { "y", pl.origin[1] },
+                { "z", pl.origin[2] },
+                { "yaw", pl.v_angle[1] },
+                { "pitch", pl.v_angle[0] },
+                { "hp", pl.health }
+            };
+        }
+        return "OK " + j.dump();
+    }
+
+    if (cmd == "get_pos") {
+        DequakeEdictInfo pl{};
+        if (MaxClients() < 1 || !GetInfo(1, pl) || !pl.inuse || !pl.is_client) {
+            return "ERR no_player";
         }
         char buf[160]{};
-        std::snprintf(buf, sizeof(buf), "[Dequake RPG] var '%s' = %d\n", name, result);
-        PrintLog(buf);
-        RefreshOpenJournals();
-        return;
+        std::snprintf(buf, sizeof(buf), "OK %.2f %.2f %.2f %.2f %.2f",
+                      pl.origin[0], pl.origin[1], pl.origin[2], pl.v_angle[1], pl.v_angle[0]);
+        return std::string(buf);
     }
 
-    if (StrEqCI(sub, "give") && argc > arg_offset + 1) {
-        const char* item = s_ops.argv(arg_offset + 1);
-        const int32_t delta = (argc > arg_offset + 2) ? static_cast<int32_t>(std::strtol(s_ops.argv(arg_offset + 2), nullptr, 10)) : 1;
-        const int32_t count = dequake_rpg_add_item(item, delta);
-        char buf[160]{};
-        std::snprintf(buf, sizeof(buf), "[Dequake RPG] item '%s' count = %d\n", item, count);
-        PrintLog(buf);
-        RefreshOpenJournals();
-        return;
-    }
-
-    if (StrEqCI(sub, "quest") && argc > arg_offset + 2) {
-        const char* qid = s_ops.argv(arg_offset + 1);
-        const int32_t stage = static_cast<int32_t>(std::strtol(s_ops.argv(arg_offset + 2), nullptr, 10));
-        int status = DEQUAKE_QUEST_ACTIVE;
-        if (argc > arg_offset + 3) {
-            const char* st = s_ops.argv(arg_offset + 3);
-            if (StrEqCI(st, "completed")) status = DEQUAKE_QUEST_COMPLETED;
-            else if (StrEqCI(st, "failed")) status = DEQUAKE_QUEST_FAILED;
-            else if (StrEqCI(st, "inactive")) status = DEQUAKE_QUEST_INACTIVE;
+    if (cmd == "tp") {
+        if (!s_ops.teleport_player) {
+            return "ERR tp_unsupported";
         }
-        const char* title = (argc > arg_offset + 4) ? s_ops.argv(arg_offset + 4) : "";
-        const char* summary = (argc > arg_offset + 5) ? s_ops.argv(arg_offset + 5) : "";
-        dequake_rpg_set_quest(qid, stage, status, title, summary);
-        char buf[192]{};
-        std::snprintf(buf, sizeof(buf), "[Dequake RPG] quest '%s' stage=%d status=%d\n", qid, stage, status);
-        PrintLog(buf);
-        RefreshOpenJournals();
-        return;
-    }
-
-    if (StrEqCI(sub, "eval") && argc > arg_offset + 1) {
-        std::string expr;
-        for (int i = arg_offset + 1; i < argc; ++i) {
-            if (!expr.empty()) expr.push_back(' ');
-            if (const char* tok = s_ops.argv(i)) expr += tok;
+        DequakeEdictInfo pl{};
+        if (MaxClients() < 1 || !GetInfo(1, pl) || !pl.inuse || !pl.is_client) {
+            return "ERR no_player";
         }
-        const int ok = dequake_rpg_eval_condition(expr.c_str());
-        char buf[256]{};
-        std::snprintf(buf, sizeof(buf), "[Dequake RPG] eval (%s) -> %s\n",
-                      expr.c_str(), ok ? "TRUE" : "FALSE");
-        PrintLog(buf);
-        return;
+        std::istringstream iss{ std::string(rest) };
+        iss.imbue(std::locale::classic());
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!(iss >> x >> y >> z)) {
+            return "ERR usage: TP <x> <y> <z> [yaw] [pitch]";
+        }
+        float yaw = pl.v_angle[1];
+        float pitch = pl.v_angle[0];
+        if (iss >> yaw) {
+            iss >> pitch;
+        }
+        s_ops.teleport_player(1, x, y, z, yaw, pitch);
+        return "OK TP";
     }
 
-    if (StrEqCI(sub, "reset")) {
-        dequake_rpg_reset_campaign();
-        PrintLog("[Dequake RPG] Campaign state reset\n");
-        RefreshOpenJournals();
-        return;
+    if (cmd == "reload" || cmd == "reload_in_place") {
+        if (!s_ops.add_command_string) {
+            return "ERR add_command_unsupported";
+        }
+        const char* cur_map = (s_ops.get_mapname && s_ops.get_mapname()) ? s_ops.get_mapname() : "";
+        std::string target_map = (!rest.empty() && cmd == "reload") ? std::string(rest) : std::string(cur_map);
+        if (target_map.empty()) {
+            return "ERR no_active_map";
+        }
+        // Санитайзинг имени карты против инъекций команд
+        for (char c : target_map) {
+            if (c == ';' || c == '\n' || c == '\r' || c == '"') {
+                return "ERR invalid_map_name";
+            }
+        }
+
+        if (cmd == "reload_in_place") {
+            DequakeEdictInfo pl{};
+            if (MaxClients() >= 1 && GetInfo(1, pl) && pl.inuse && pl.is_client) {
+                s_pending_reload_pose.active = true;
+                s_pending_reload_pose.mapname = target_map;
+                s_pending_reload_pose.x = pl.origin[0];
+                s_pending_reload_pose.y = pl.origin[1];
+                s_pending_reload_pose.z = pl.origin[2];
+                s_pending_reload_pose.yaw = pl.v_angle[1];
+                s_pending_reload_pose.pitch = pl.v_angle[0];
+                s_pending_reload_pose.wait_frames = 3;
+            }
+        } else {
+            s_pending_reload_pose.active = false;
+        }
+
+        const std::string cbuf = "map " + target_map + "\n";
+        s_ops.add_command_string(cbuf.c_str());
+        return (cmd == "reload_in_place" ? "OK RELOAD_IN_PLACE " : "OK RELOAD ") + target_map;
     }
 
-    PrintLog("Usage: dq_rpg <status | setflag <k> [0|1] | setvar <k> <n> | addvar <k> <n> | give <item> [n] | quest <id> <stage> [active|completed|failed] [title] [summary] | eval <expr> | reset>\n");
+    if (cmd == "hud_get") {
+        return "OK " + s_hud.ActiveProfileName();
+    }
+
+    if (cmd == "hud") {
+        std::string err;
+        if (SwitchHudProfile(rest.empty() ? std::string_view("default") : rest, &err)) {
+            return "OK HUD " + s_hud.ActiveProfileName();
+        }
+        return "ERR " + err;
+    }
+
+    if (cmd == "talk") {
+        if (rest.empty()) {
+            return "ERR usage: TALK <dialogue_id>";
+        }
+        if (MaxClients() < 1) {
+            return "ERR no_player";
+        }
+        const std::string dlg_id(rest);
+        TryOpenDialogueForPlayer(1, dlg_id.c_str());
+        return "OK TALK " + dlg_id;
+    }
+
+    if (cmd == "rpg_state") {
+        return "OK " + dequake::rpg::RpgStateStore::Global().SerializeCampaignJson();
+    }
+
+    if (cmd == "rpg") {
+        std::istringstream iss{ std::string(rest) };
+        std::vector<std::string> toks;
+        std::string tok;
+        while (iss >> tok) {
+            toks.push_back(std::move(tok));
+        }
+        std::string res = ExecuteRpgSubcommand(toks);
+        std::replace(res.begin(), res.end(), '\n', ' ');
+        return "OK " + res;
+    }
+
+    if (cmd == "cmd") {
+        if (!s_ops.add_command_string || rest.empty()) {
+            return "ERR usage: CMD <console command>";
+        }
+        const std::string cbuf = std::string(rest) + "\n";
+        s_ops.add_command_string(cbuf.c_str());
+        return "OK CMD";
+    }
+
+    return "ERR unknown_command '" + cmd + "'";
 }
 
 void ApplyActorAnimPostFrame(
@@ -1114,21 +1472,7 @@ void UpdateNpcDirectives(bool post_frame, bool main_loop, bool step_10hz) {
 void RefreshNpcDisplayName(NpcRuntimeSlot& slot) {
     slot.display_name[0] = '\0';
     if (slot.dialogue_id[0] != '\0') {
-        const char* raw_dirs[DEQ_MAX_SEARCH_DIRS]{};
-        const int dir_count = dequake_collect_search_dirs(
-            s_ops.get_overrides_cvar ? s_ops.get_overrides_cvar() : nullptr,
-            s_ops.dll_dir,
-            s_ops.get_game_cvar ? s_ops.get_game_cvar() : nullptr,
-            raw_dirs);
-
-        std::vector<std::filesystem::path> dirs;
-        dirs.reserve(static_cast<std::size_t>(std::max(0, dir_count)));
-        for (int i = 0; i < dir_count; ++i) {
-            if (raw_dirs[i] && raw_dirs[i][0] != '\0') {
-                dirs.push_back(PathFromUtf8(raw_dirs[i]));
-            }
-        }
-
+        const auto dirs = CollectSearchDirsVec();
         const std::string speaker = dequake::rpg::DialogueEngine::ResolveSpeakerName(
             slot.dialogue_id,
             slot.dialogue_node,
@@ -1239,6 +1583,28 @@ void UpdatePlayerDialogues(bool main_loop, bool step_10hz) {
                 ui.last_prompt_npc = 0;
             }
         }
+    }
+}
+
+void ApplyPendingReloadPose() {
+    if (!s_pending_reload_pose.active || !s_ops.teleport_player) {
+        return;
+    }
+    if (s_pending_reload_pose.wait_frames > 0) {
+        --s_pending_reload_pose.wait_frames;
+        return;
+    }
+    DequakeEdictInfo pl{};
+    if (MaxClients() >= 1 && GetInfo(1, pl) && pl.inuse && pl.is_client && !pl.dead && pl.health > 0) {
+        s_ops.teleport_player(
+            1,
+            s_pending_reload_pose.x,
+            s_pending_reload_pose.y,
+            s_pending_reload_pose.z,
+            s_pending_reload_pose.yaw,
+            s_pending_reload_pose.pitch);
+        s_pending_reload_pose.active = false;
+        PrintLog("[Dequake Debug] Restored player pose after hot-reload\n");
     }
 }
 
@@ -1581,6 +1947,9 @@ extern "C" {
 
 void dequake_rt_attach(const DequakeEngineOps* ops) {
     UnfreezeWorldForDialogue();
+    s_debug_server.Stop();
+    s_hud.Reset();
+    s_pending_reload_pose = PendingReloadPose{};
     s_npc_slots.clear();
     std::memset(s_client_ui, 0, sizeof(s_client_ui));
     dequake_dlg_reset_all();
@@ -1591,22 +1960,42 @@ void dequake_rt_attach(const DequakeEngineOps* ops) {
     if (ops) {
         s_ops = *ops;
         s_attached = true;
+        SyncHudFromCvarIfSet();
+        EnsureDebugServerFromCvar();
     } else {
         std::memset(&s_ops, 0, sizeof(s_ops));
         s_attached = false;
     }
 }
 
+const char* dequake_rt_filter_configstring(int index, const char* val) {
+    if (!s_attached || !val || index != s_ops.cs_statusbar) {
+        return val;
+    }
+    s_hud.CaptureVanillaStatusbar(val);
+    if (!s_hud.IsDefaultProfile()) {
+        return s_hud.ResolveActiveStatusbar().c_str();
+    }
+    return val;
+}
+
 void dequake_rt_on_init(void) {
     UnfreezeWorldForDialogue();
+    s_pending_reload_pose = PendingReloadPose{};
+    s_hud.Reset();
     dequake_rpg_reset_campaign();
     dequake_dlg_reset_all();
     s_npc_slots.clear();
     std::memset(s_client_ui, 0, sizeof(s_client_ui));
+    SyncHudFromCvarIfSet();
+    EnsureDebugServerFromCvar();
 }
 
 void dequake_rt_on_shutdown(void) {
     UnfreezeWorldForDialogue();
+    s_debug_server.Stop();
+    s_pending_reload_pose = PendingReloadPose{};
+    s_hud.Reset();
     s_npc_slots.clear();
     std::memset(s_client_ui, 0, sizeof(s_client_ui));
     dequake_dlg_reset_all();
@@ -1621,6 +2010,14 @@ int dequake_rt_prepare_spawn(const char* mapname, const char* entstring, Dequake
     dequake_dlg_reset_all();
     std::memset(s_client_ui, 0, sizeof(s_client_ui));
     dequake_rpg_set_current_map(mapname);
+
+    if (s_pending_reload_pose.active &&
+        (!mapname || !StrEqCI(s_pending_reload_pose.mapname.c_str(), mapname))) {
+        s_pending_reload_pose.active = false;
+    }
+
+    SyncHudFromCvarIfSet();
+    EnsureDebugServerFromCvar();
 
     const char* search_dirs[DEQ_MAX_SEARCH_DIRS]{};
     const int dir_count = dequake_collect_search_dirs(
@@ -1645,6 +2042,9 @@ void dequake_rt_finish_spawn(DequakePatchResult* res, int applied) {
     if (res) {
         dequake_free_patch_result(res);
     }
+    if (!s_hud.IsDefaultProfile()) {
+        PushActiveHudToEngine();
+    }
 }
 
 void dequake_rt_on_write_level_pre(void) {
@@ -1664,12 +2064,16 @@ void dequake_rt_on_write_level_post(void) {
 
 void dequake_rt_on_read_level_post(int rpg_loaded) {
     UnfreezeWorldForDialogue();
+    s_pending_reload_pose.active = false;
     if (rpg_loaded) {
         RestoreLevelSnapshots();
     } else {
         s_npc_slots.clear();
         std::memset(s_client_ui, 0, sizeof(s_client_ui));
         dequake_dlg_reset_all();
+    }
+    if (!s_hud.IsDefaultProfile()) {
+        PushActiveHudToEngine();
     }
 }
 
@@ -1703,6 +2107,17 @@ void dequake_rt_on_run_frame_post(int main_loop) {
     }
     UpdateNpcDirectives(true, main_loop != 0, s_step_10hz_current);
     UpdatePlayerDialogues(main_loop != 0, s_step_10hz_current);
+    UpdateStroyentStats();
+
+    if (main_loop) {
+        ApplyPendingReloadPose();
+    }
+
+    if (s_debug_server.IsRunning()) {
+        s_debug_server.Poll([](std::string_view line) {
+            return HandleDebugSocketCommand(line);
+        });
+    }
 }
 
 int dequake_rt_is_player_modal_open(int player_idx) {
@@ -1723,12 +2138,11 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
 
     auto& ui = s_client_ui[client_idx];
 
-    // 1. Открыт диалог
     if (dequake_dlg_is_open(client_idx)) {
         if ((s_frame_counter - ui.modal_open_frame) >= OpenGraceFrames()) {
             int nav_dir = 0;
-            if (forward_norm > 0.25f)       nav_dir = -1; // W -> вверх
-            else if (forward_norm < -0.25f) nav_dir = 1;  // S -> вниз
+            if (forward_norm > 0.25f)       nav_dir = -1;
+            else if (forward_norm < -0.25f) nav_dir = 1;
 
             if (nav_dir != 0) {
                 if (nav_dir != ui.last_nav_dir ||
@@ -1758,7 +2172,6 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
         return 1;
     }
 
-    // 2. Открыт полноэкранный журнал квестов (F1): полная блокировка + листание A/D или W/S
     if (ui.journal_open) {
         if ((s_frame_counter - ui.modal_open_frame) >= OpenGraceFrames()) {
             int nav_dir = 0;
@@ -1781,7 +2194,6 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
         return 1;
     }
 
-    // 3. Безоружный режим (holster): движение работает, стрельба блокируется в адаптере
     if (ui.holstered) {
         return 2;
     }
@@ -1800,6 +2212,14 @@ int dequake_rt_on_client_command(int player_idx) {
 
     if (StrEqCI(cmd, "dq_rpg")) {
         HandleRpgCommand(1);
+        return 1;
+    }
+    if (StrEqCI(cmd, "dq_hud")) {
+        HandleHudCommand(1);
+        return 1;
+    }
+    if (StrEqCI(cmd, "dq_debug")) {
+        HandleDebugCommand(1);
         return 1;
     }
 
@@ -1839,7 +2259,7 @@ int dequake_rt_on_client_command(int player_idx) {
         return 1;
     }
 
-    // 1. Открыт диалог: перехватываем навигацию и блокируем все оружейные/игровые команды
+    // 1. Открыт диалог
     if (dequake_dlg_is_open(client_idx)) {
         const int32_t speaker_edict = dequake_dlg_get_npc_edict(client_idx);
 
@@ -1932,7 +2352,7 @@ int dequake_rt_on_client_command(int player_idx) {
         return 1;
     }
 
-    // 2. Открыт полноэкранный журнал квестов (F1 / journal)
+    // 2. Открыт полноэкранный журнал квестов
     if (s_client_ui[client_idx].journal_open) {
         if (StrEqCI(cmd, "help") || StrEqCI(cmd, "score") ||
             StrEqCI(cmd, "inven") || StrEqCI(cmd, "dq_close")) {
@@ -1998,13 +2418,13 @@ int dequake_rt_on_client_command(int player_idx) {
         return 1;
     }
 
-    // 3. Перехват F1 (help) -> полноэкранный журнал квестов
+    // 3. Перехват F1 (help) -> журнал квестов
     if (StrEqCI(cmd, "help")) {
         OpenPlayerJournal(player_idx, client_idx, 0);
         return 1;
     }
 
-    // 4. Автовыход из безоружного режима (holster) при явном выборе оружия
+    // 4. Автовыход из безоружного режима при явном выборе оружия
     if (s_client_ui[client_idx].holstered) {
         if (StrEqCI(cmd, "use") || StrEqCI(cmd, "use_only") ||
             StrEqCI(cmd, "use_index") || StrEqCI(cmd, "use_index_only") ||
@@ -2026,8 +2446,17 @@ int dequake_rt_on_server_command(void) {
     if (!s_attached || !s_ops.argc || !s_ops.argv || s_ops.argc() < 2) {
         return 0;
     }
-    if (StrEqCI(s_ops.argv(1), "dq_rpg")) {
+    const char* cmd = s_ops.argv(1);
+    if (StrEqCI(cmd, "dq_rpg")) {
         HandleRpgCommand(2);
+        return 1;
+    }
+    if (StrEqCI(cmd, "dq_hud")) {
+        HandleHudCommand(2);
+        return 1;
+    }
+    if (StrEqCI(cmd, "dq_debug")) {
+        HandleDebugCommand(2);
         return 1;
     }
     return 0;

@@ -761,6 +761,52 @@ bool DialogueEngine::OpenSession(
     return true;
 }
 
+bool DialogueEngine::OpenSessionFromAsset(
+    DialogueSession& session,
+    DialogueAsset asset,
+    std::string_view start_node_override,
+    std::int32_t npc_edict_num,
+    std::string_view npc_id,
+    RpgStateStore& store,
+    DialogueExecutionEffects& out_effects) {
+    CloseSession(session);
+    out_effects = DialogueExecutionEffects{};
+
+    if (asset.nodes.empty()) {
+        return false;
+    }
+
+    std::string start_id = util::ToLowerTrimmed(start_node_override);
+    if (start_id.empty() && !npc_id.empty()) {
+        if (const auto* st = store.FindNpc(npc_id); st && !st->dialogue_node.empty()) {
+            start_id = util::ToLowerTrimmed(st->dialogue_node);
+        }
+    }
+    if (start_id.empty() || !asset.nodes.contains(start_id)) {
+        start_id = util::ToLowerTrimmed(asset.start_node);
+    }
+    if (!asset.nodes.contains(start_id)) {
+        start_id = asset.nodes.begin()->first;
+    }
+
+    session.active = true;
+    session.has_wide_panel = true;
+    session.npc_edict_num = npc_edict_num;
+    session.npc_id = util::ToLowerTrimmed(npc_id);
+    session.asset = std::move(asset);
+    session.current_node_id = std::move(start_id);
+    session.selected_choice = 0;
+
+    if (const DialogueNode* node = session.CurrentNode()) {
+        ExecuteActions(node->on_enter, session, store, out_effects);
+        if (out_effects.play_sound.empty() && !node->sound.empty()) {
+            out_effects.play_sound = node->sound;
+        }
+    }
+
+    return true;
+}
+
 bool DialogueEngine::MoveSelection(
     DialogueSession& session,
     int delta,
