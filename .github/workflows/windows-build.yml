@@ -57,14 +57,15 @@ jobs:
       - name: Configure CMake (MSVC 2022 x64)
         shell: pwsh
         run: |
-          cmake --preset msvc2022-x64 `
+          cmake -S . -B build/msvc2022-x64 `
+            -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
             -DDEQUAKE_BUILD_TESTS=OFF
 
       - name: Build Release (Studio + Game DLLs)
         shell: pwsh
         run: |
-          cmake --build --preset release --parallel
+          cmake --build build/msvc2022-x64 --config Release --parallel
 
       - name: Verify binary layout
         shell: pwsh
