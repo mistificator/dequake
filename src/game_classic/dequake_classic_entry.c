@@ -1,12 +1,14 @@
 #include "header/local.h"
+#include "patches/PatchKeys.h"
+#include "patches/dequake_actor_anim_config.h"
 #include "patches/dequake_game_helpers.h"
-#include "rpg/dequake_dialogue_bridge.h"
+#include "patches/dequake_patch_bridge.h"
 #include "rpg/dequake_game_runtime.h"
 #include "rpg/dequake_rpg_bridge.h"
 
-#include <stddef.h>
-#include <stdint.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef Q2_DLL_EXPORTED
@@ -19,226 +21,197 @@
 
 extern game_export_t *DequakeUpstream_GetGameAPI(game_import_t import);
 
-typedef void (*DequakeInitFn)(void);
-typedef void (*DequakeShutdownFn)(void);
-typedef void (*DequakeSpawnEntitiesFn)(const char *mapname, char *entstring, const char *spawnpoint);
-typedef void (*DequakeWriteGameFn)(const char *filename, qboolean autosave);
-typedef void (*DequakeReadGameFn)(const char *filename);
-typedef void (*DequakeWriteLevelFn)(const char *filename);
-typedef void (*DequakeReadLevelFn)(const char *filename);
-typedef void (*DequakeClientThinkFn)(edict_t *ent, usercmd_t *ucmd);
-typedef void (*DequakeClientCommandFn)(edict_t *ent);
-typedef void (*DequakeServerCommandFn)(void);
-typedef void (*DequakeRunFrameFn)(void);
-
-typedef struct DequakeFrozenEdict {
-    int frozen;
-    int movetype;
-    vec3_t velocity;
-    vec3_t avelocity;
-    void (*touch)(edict_t *self, edict_t *other, cplane_t *plane, csurface_t *surf);
-} DequakeFrozenEdict;
-
-typedef struct DequakeSavedOverlay {
-    int saved;
-    int gunindex;
-    int gunframe;
-} DequakeSavedOverlay;
+typedef void (*InitFn)(void);
+typedef void (*ShutdownFn)(void);
+typedef void (*SpawnEntitiesFn)(const char *, char *, const char *);
+typedef void (*WriteGameFn)(const char *, qboolean);
+typedef void (*ReadGameFn)(const char *);
+typedef void (*WriteLevelFn)(const char *);
+typedef void (*ReadLevelFn)(const char *);
+typedef void (*ClientBeginFn)(edict_t *);
+typedef void (*ClientThinkFn)(edict_t *, usercmd_t *);
+typedef void (*ClientCommandFn)(edict_t *);
+typedef void (*ServerCommandFn)(void);
+typedef void (*RunFrameFn)(void);
+typedef void (*ConfigstringFn)(int, const char *);
 
 static game_import_t s_import;
 static int s_has_import = 0;
-static DequakeInitFn s_orig_init = NULL;
-static DequakeShutdownFn s_orig_shutdown = NULL;
-static DequakeSpawnEntitiesFn s_orig_spawn_entities = NULL;
-static DequakeWriteGameFn s_orig_write_game = NULL;
-static DequakeReadGameFn s_orig_read_game = NULL;
-static DequakeWriteLevelFn s_orig_write_level = NULL;
-static DequakeReadLevelFn s_orig_read_level = NULL;
-static DequakeClientThinkFn s_orig_client_think = NULL;
-static DequakeClientCommandFn s_orig_client_command = NULL;
-static DequakeServerCommandFn s_orig_server_command = NULL;
-static DequakeRunFrameFn s_orig_run_frame = NULL;
+static ConfigstringFn s_orig_configstring = NULL;
+
+static InitFn          s_orig_init = NULL;
+static ShutdownFn      s_orig_shutdown = NULL;
+static SpawnEntitiesFn s_orig_spawn_entities = NULL;
+static WriteGameFn     s_orig_write_game = NULL;
+static ReadGameFn      s_orig_read_game = NULL;
+static WriteLevelFn    s_orig_write_level = NULL;
+static ReadLevelFn     s_orig_read_level = NULL;
+static ClientBeginFn   s_orig_client_begin = NULL;
+static ClientThinkFn   s_orig_client_think = NULL;
+static ClientCommandFn s_orig_client_command = NULL;
+static ServerCommandFn s_orig_server_command = NULL;
+static RunFrameFn      s_orig_run_frame = NULL;
+
 static cvar_t *s_overrides_cvar = NULL;
 static cvar_t *s_game_cvar = NULL;
 static cvar_t *s_hud_cvar = NULL;
 static cvar_t *s_debug_port_cvar = NULL;
 static char s_dll_dir[DEQ_DLL_DIR_BUF_SIZE];
 
-static DequakeFrozenEdict s_frozen[MAX_EDICTS];
-static DequakeSavedOverlay s_saved_overlay[DEQ_MAX_DIALOGUE_CLIENTS];
-static int s_prot_active = 0;
-static int s_prot_had_god = 0;
-static int s_prot_had_notarget = 0;
-
-static void ResetLocalState(void) {
-    memset(s_frozen, 0, sizeof(s_frozen));
-    memset(s_saved_overlay, 0, sizeof(s_saved_overlay));
-    s_prot_active = 0;
-}
-
 static edict_t *EdictByIdx(int idx) {
-    if (!g_edicts || idx < 0 || idx >= globals.num_edicts || idx >= MAX_EDICTS) {
-        return NULL;
-    }
+    if (!g_edicts || idx < 0 || idx >= globals.num_edicts) return NULL;
     return &g_edicts[idx];
 }
 
 static int EdictIndex(const edict_t *ent) {
-    if (!ent || !g_edicts || ent < g_edicts) {
-        return -1;
-    }
+    if (!ent || !g_edicts || ent < g_edicts) return 0;
     const ptrdiff_t diff = ent - g_edicts;
-    if (diff < 0 || diff >= globals.num_edicts || diff >= MAX_EDICTS) {
-        return -1;
-    }
+    if (diff <= 0 || diff >= globals.num_edicts) return 0;
     return (int)diff;
 }
 
-/* Перехват configstring из upstream-логики (захват и подмена CS_STATUSBAR) */
-static void Dequake_ConfigString(int num, char *val) {
-    if (!s_has_import || !s_import.configstring) {
-        return;
-    }
-    const char *filtered = dequake_rt_filter_configstring(num, val);
-    s_import.configstring(num, (char *)(filtered ? filtered : ""));
+static void CopyTrunc(char *dst, size_t dst_size, const char *src) {
+    if (!dst || dst_size == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= dst_size) n = dst_size - 1U;
+    if (n > 0) memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
-/* --- Реализация DequakeEngineOps для Classic Quake II (Yamagi / Q2RTX / Q2PRO) --- */
+static int StartsWithI(const char *str, const char *pref) {
+    if (!str || !pref) return 0;
+    return Q_strncasecmp(str, pref, (int)strlen(pref)) == 0;
+}
+
+static float VecDist(const vec3_t a, const vec3_t b) {
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+static void Dequake_Configstring(int num, const char *str) {
+    dequake_rt_on_configstring(num, str);
+    if (s_orig_configstring) {
+        s_orig_configstring(num, str);
+    }
+}
+
+/* --- Реализация DequakeEngineOps --- */
 
 static void OpPrint(const char *msg) {
-    if (s_has_import && s_import.dprintf && msg && msg[0] != '\0') {
-        s_import.dprintf("%s", msg);
-    }
+    if (s_has_import && s_import.dprintf && msg) s_import.dprintf("%s", msg);
 }
 
 static void OpClientPrint(int idx, const char *msg) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent && msg && msg[0] != '\0' && s_has_import && s_import.cprintf) {
+    if (ent && ent->inuse && ent->client && s_import.cprintf && msg) {
         s_import.cprintf(ent, PRINT_HIGH, "%s\n", msg);
     }
 }
 
 static void OpCenterPrint(int idx, const char *msg) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent && msg && s_has_import && s_import.centerprintf) {
+    if (ent && ent->inuse && ent->client && s_import.centerprintf && msg) {
         s_import.centerprintf(ent, "%s", msg);
     }
 }
 
 static void OpSendLayout(int idx, const char *layout) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent || !ent->client || !layout || !s_has_import ||
-        !s_import.WriteByte || !s_import.WriteString || !s_import.unicast) {
-        return;
-    }
-    ent->client->showscores = false;
+    if (!ent || !ent->inuse || !ent->client || !layout) return;
+    ent->client->showscores = true;
     ent->client->showinventory = false;
     ent->client->showhelp = false;
     s_import.WriteByte(svc_layout);
-    s_import.WriteString(layout);
+    s_import.WriteString((char *)layout);
     s_import.unicast(ent, true);
 }
 
 static void OpClearLayout(int idx) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent || !ent->client) {
-        return;
-    }
+    if (!ent || !ent->inuse || !ent->client) return;
     ent->client->showscores = false;
-    ent->client->ps.stats[STAT_LAYOUTS] &= (short)(~1);
-    if (s_has_import && s_import.WriteByte && s_import.WriteString && s_import.unicast) {
-        s_import.WriteByte(svc_layout);
-        s_import.WriteString("");
-        s_import.unicast(ent, true);
-    }
+    ent->client->showinventory = false;
+    ent->client->showhelp = false;
+    ent->client->ps.stats[STAT_LAYOUTS] = 0;
+    s_import.WriteByte(svc_layout);
+    s_import.WriteString("");
+    s_import.unicast(ent, true);
 }
 
-static int OpArgc(void) { return (s_has_import && s_import.argc) ? s_import.argc() : 0; }
-static const char *OpArgv(int n) { return (s_has_import && s_import.argv) ? s_import.argv(n) : ""; }
-static const char *OpArgs(void) { return (s_has_import && s_import.args) ? s_import.args() : ""; }
+static void OpAddCommandString(const char *cmd) {
+    if (s_import.AddCommandString && cmd) s_import.AddCommandString((char *)cmd);
+}
+
+static int OpArgc(void) { return s_import.argc ? s_import.argc() : 0; }
+static const char *OpArgv(int n) { return s_import.argv ? s_import.argv(n) : ""; }
+static const char *OpArgs(void) { return s_import.args ? s_import.args() : ""; }
 static const char *OpGetOverridesCvar(void) { return s_overrides_cvar ? s_overrides_cvar->string : ""; }
 static const char *OpGetGameCvar(void) { return s_game_cvar ? s_game_cvar->string : ""; }
 static const char *OpGetHudCvar(void) { return s_hud_cvar ? s_hud_cvar->string : ""; }
-
-static int OpGetDebugPortCvar(void) {
-    return s_debug_port_cvar ? (int)s_debug_port_cvar->value : DEQ_DEFAULT_DEBUG_PORT;
-}
-
-static void OpAddCommandString(const char *text) {
-    if (s_has_import && s_import.AddCommandString && text && text[0] != '\0') {
-        s_import.AddCommandString((char *)text);
-    }
-}
-
+static int OpGetDebugPortCvar(void) { return s_debug_port_cvar ? (int)s_debug_port_cvar->value : DEQ_DEFAULT_DEBUG_PORT; }
 static const char *OpGetMapname(void) { return level.mapname; }
-static int OpGetMaxClients(void) { return game.maxclients; }
+static int OpGetMaxclients(void) { return game.maxclients; }
 static int OpGetNumEdicts(void) { return globals.num_edicts; }
-static int OpGetMaxEdicts(void) { return MAX_EDICTS; }
+static int OpGetMaxEdicts(void) { return game.maxentities; }
 
-static int OpModelIndex(const char *name) {
-    return (s_has_import && s_import.modelindex && name) ? s_import.modelindex((char *)name) : 0;
-}
-
-static int OpSoundIndex(const char *name) {
-    return (s_has_import && s_import.soundindex && name) ? s_import.soundindex((char *)name) : 0;
-}
+static int OpModelindex(const char *name) { return (s_import.modelindex && name) ? s_import.modelindex((char *)name) : 0; }
+static int OpSoundindex(const char *name) { return (s_import.soundindex && name) ? s_import.soundindex((char *)name) : 0; }
+static int OpImageindex(const char *name) { return (s_import.imageindex && name) ? s_import.imageindex((char *)name) : 0; }
 
 static void OpPlaySound(int idx, int sound_idx) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent && sound_idx > 0 && s_has_import && s_import.sound) {
+    if (ent && ent->inuse && sound_idx > 0 && s_import.sound) {
         s_import.sound(ent, CHAN_VOICE, sound_idx, 1.0f, ATTN_NORM, 0.0f);
     }
 }
 
 static void OpSetConfigstring(int cs_idx, const char *val) {
-    if (s_has_import && s_import.configstring && val) {
-        s_import.configstring(cs_idx, (char *)val);
-    }
+    if (s_orig_configstring && val) s_orig_configstring(cs_idx, val);
 }
 
-static void OpLinkEntity(int idx) {
+static void OpLinkentity(int idx) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent && s_has_import && s_import.linkentity) {
-        s_import.linkentity(ent);
-    }
+    if (ent && ent->inuse && s_import.linkentity) s_import.linkentity(ent);
 }
 
 static int OpIsVisible(int a_idx, int b_idx) {
     edict_t *a = EdictByIdx(a_idx);
     edict_t *b = EdictByIdx(b_idx);
-    return (a && b && visible(a, b)) ? 1 : 0;
+    if (!a || !b || !a->inuse || !b->inuse) return 0;
+    return visible(a, b) ? 1 : 0;
 }
 
 static void OpAddTotalMonsters(int delta) {
-    if (delta < 0 && level.total_monsters < -delta) {
-        level.total_monsters = 0;
-    } else {
-        level.total_monsters += delta;
-    }
+    int next = level.total_monsters + delta;
+    if (next < 0) next = 0;
+    level.total_monsters = next;
 }
 
 static int OpGetEdictInfo(int idx, DequakeEdictInfo *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
     edict_t *ent = EdictByIdx(idx);
-    if (!ent || !out) {
-        return 0;
-    }
-    out->inuse = ent->inuse ? 1 : 0;
+    if (!ent || !ent->inuse) return 0;
+
+    out->inuse = 1;
     out->is_client = (ent->client != NULL) ? 1 : 0;
     out->is_monster = (ent->svflags & SVF_MONSTER) ? 1 : 0;
     out->is_deadmonster = (ent->svflags & SVF_DEADMONSTER) ? 1 : 0;
     out->is_good_guy = (ent->monsterinfo.aiflags & AI_GOOD_GUY) ? 1 : 0;
-    out->is_do_not_count = 0;
+    out->is_do_not_count = (ent->monsterinfo.aiflags & AI_GOOD_GUY) ? 1 : 0;
     out->is_hold_frame = (ent->monsterinfo.aiflags & AI_HOLD_FRAME) ? 1 : 0;
-    out->dead = (ent->deadflag != DEAD_NO) ? 1 : 0;
+    out->dead = (ent->deadflag != DEAD_NO || ent->health <= 0) ? 1 : 0;
     out->on_ground = (ent->groundentity != NULL) ? 1 : 0;
-    out->health = (int32_t)ent->health;
-    out->max_health = (int32_t)ent->max_health;
+    out->health = ent->health;
+    out->max_health = ent->max_health;
     out->viewheight = (float)ent->viewheight;
-    out->modelindex = (int32_t)ent->s.modelindex;
-    out->skinnum = (int32_t)ent->s.skinnum;
-    out->frame = (int32_t)ent->s.frame;
-    out->enemy_idx = ent->enemy ? EdictIndex(ent->enemy) : 0;
-    if (out->enemy_idx < 0) out->enemy_idx = 0;
+    out->modelindex = ent->s.modelindex;
+    out->skinnum = ent->s.skinnum;
+    out->frame = ent->s.frame;
+    out->enemy_idx = EdictIndex(ent->enemy);
     out->classname = ent->classname;
     out->target = ent->target;
     out->targetname = ent->targetname;
@@ -248,17 +221,27 @@ static int OpGetEdictInfo(int idx, DequakeEdictInfo *out) {
     out->velocity[0] = ent->velocity[0];
     out->velocity[1] = ent->velocity[1];
     out->velocity[2] = ent->velocity[2];
+    out->yaw = ent->s.angles[YAW];
+
     if (ent->client) {
         out->v_angle[0] = ent->client->v_angle[0];
         out->v_angle[1] = ent->client->v_angle[1];
         out->v_angle[2] = ent->client->v_angle[2];
+        const int arm_idx = ArmorIndex(ent);
+        out->player_armor = (arm_idx > 0) ? ent->client->pers.inventory[arm_idx] : 0;
+
+        gitem_t *it_bul = FindItem("bullets");
+        gitem_t *it_shl = FindItem("shells");
+        const int bul = it_bul ? ent->client->pers.inventory[ITEM_INDEX(it_bul)] : 50;
+        const int shl = it_shl ? ent->client->pers.inventory[ITEM_INDEX(it_shl)] : 20;
+        out->player_low_ammo = (bul < 25 && shl < 10) ? 1 : 0;
     }
     return 1;
 }
 
 static void OpSetEdictModel(int idx, int set_m, int midx, int set_s, int snum, int set_m2, int midx2) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
+    if (!ent || !ent->inuse) return;
     if (set_m)  ent->s.modelindex = midx;
     if (set_s)  ent->s.skinnum = snum;
     if (set_m2) ent->s.modelindex2 = midx2;
@@ -266,28 +249,34 @@ static void OpSetEdictModel(int idx, int set_m, int midx, int set_s, int snum, i
 
 static void OpSetEdictFrame(int idx, int32_t frame) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent) ent->s.frame = frame;
+    if (ent && ent->inuse) ent->s.frame = frame;
+}
+
+static void OpSetEdictHealth(int idx, int32_t hp, int32_t max_hp) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse) return;
+    ent->health = hp;
+    if (max_hp > 0) ent->max_health = max_hp;
 }
 
 static void OpSetEdictOriginXY(int idx, float x, float y) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent) {
-        ent->s.origin[0] = x;
-        ent->s.origin[1] = y;
-    }
+    if (!ent || !ent->inuse) return;
+    ent->s.origin[0] = x;
+    ent->s.origin[1] = y;
+    s_import.linkentity(ent);
 }
 
 static void OpSetEdictVelocityXY(int idx, float vx, float vy) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent) {
-        ent->velocity[0] = vx;
-        ent->velocity[1] = vy;
-    }
+    if (!ent || !ent->inuse) return;
+    ent->velocity[0] = vx;
+    ent->velocity[1] = vy;
 }
 
 static void OpApplyCorpsePhysics(int idx, float maxs_z, float vel_damp) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
+    if (!ent || !ent->inuse) return;
     ent->think = NULL;
     ent->nextthink = 0;
     ent->movetype = MOVETYPE_TOSS;
@@ -296,12 +285,13 @@ static void OpApplyCorpsePhysics(int idx, float maxs_z, float vel_damp) {
     ent->velocity[0] *= vel_damp;
     ent->velocity[1] *= vel_damp;
     ent->s.modelindex2 = 0;
+    s_import.linkentity(ent);
 }
 
 static void OpClearActorAutoFields(int idx, int clear_target, int clear_targetname) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
-    if (clear_target)     ent->target = NULL;
+    if (!ent || !ent->inuse) return;
+    if (clear_target) ent->target = NULL;
     if (clear_targetname) ent->targetname = NULL;
     ent->use = NULL;
 }
@@ -309,14 +299,14 @@ static void OpClearActorAutoFields(int idx, int clear_target, int clear_targetna
 static void OpSetNpcAiFlags(int idx, int good_guy, int do_not_count) {
     edict_t *ent = EdictByIdx(idx);
     (void)do_not_count;
-    if (!ent) return;
-    if (good_guy == 1)      ent->monsterinfo.aiflags |= AI_GOOD_GUY;
-    else if (good_guy == 0) ent->monsterinfo.aiflags &= ~AI_GOOD_GUY;
+    if (!ent || !ent->inuse) return;
+    if (good_guy) ent->monsterinfo.aiflags |= AI_GOOD_GUY;
+    else          ent->monsterinfo.aiflags &= ~AI_GOOD_GUY;
 }
 
 static void OpCalmMonster(int idx) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
+    if (!ent || !ent->inuse) return;
     ent->enemy = NULL;
     ent->oldenemy = NULL;
     if (ent->movetarget && ent->monsterinfo.walk) {
@@ -329,288 +319,489 @@ static void OpCalmMonster(int idx) {
 
 static void OpSetMonsterEnemy(int idx, int enemy_idx, int call_found_target) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
-    if (enemy_idx <= 0) {
-        ent->enemy = NULL;
-        ent->oldenemy = NULL;
-        return;
-    }
-    edict_t *enemy = EdictByIdx(enemy_idx);
-    if (enemy) {
-        ent->enemy = enemy;
-        if (call_found_target) {
-            FoundTarget(ent);
-        }
+    if (!ent || !ent->inuse) return;
+    edict_t *target = (enemy_idx > 0) ? EdictByIdx(enemy_idx) : NULL;
+    ent->enemy = target;
+    if (target && call_found_target) {
+        FoundTarget(ent);
     }
 }
 
 static void OpSetNpcGodmode(int idx, int enable, int min_health_buf) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
-    if (min_health_buf > 0) {
-        if (ent->health < min_health_buf) ent->health = min_health_buf;
-        if (ent->max_health < ent->health) ent->max_health = ent->health;
-    }
+    if (!ent || !ent->inuse) return;
     if (enable) {
         ent->flags |= FL_GODMODE;
+        if (min_health_buf > 0 && ent->health < min_health_buf) {
+            ent->health = min_health_buf;
+            ent->max_health = min_health_buf;
+        }
+    } else {
+        ent->flags &= ~FL_GODMODE;
     }
 }
 
 static void OpHealToMax(int idx) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent && ent->max_health > 0 && ent->health < ent->max_health) {
+    if (ent && ent->inuse && ent->max_health > 0 && ent->health < ent->max_health) {
         ent->health = ent->max_health;
     }
 }
 
 static void OpFaceYaw(int idx, float ideal_yaw) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent) {
-        ent->ideal_yaw = ideal_yaw;
-        M_ChangeYaw(ent);
-    }
+    if (!ent || !ent->inuse) return;
+    ent->ideal_yaw = ideal_yaw;
+    M_ChangeYaw(ent);
 }
 
 static void OpFireTarget(const char *targetname, int activator_idx) {
+    if (!targetname || targetname[0] == '\0') return;
     edict_t *act = EdictByIdx(activator_idx);
-    if (!targetname || !g_edicts) return;
-    for (int i = game.maxclients + 1; i < globals.num_edicts; ++i) {
-        edict_t *t = &g_edicts[i];
-        if (t->inuse && t->targetname && Q_stricmp(t->targetname, targetname) == 0 && t->use) {
-            t->use(t, act, act);
-        }
-    }
+    edict_t temp;
+    memset(&temp, 0, sizeof(temp));
+    temp.target = (char *)targetname;
+    G_UseTargets(&temp, act ? act : &g_edicts[0]);
 }
 
 static void OpGiveQ2Item(int player_idx, const char *item_name, int32_t count) {
-    edict_t *player = EdictByIdx(player_idx);
-    if (!player || !player->client || !item_name || count <= 0) return;
-    if (Q_stricmp(item_name, "health") == 0) {
-        const int max_hp = (player->max_health > 0) ? player->max_health : 100;
-        player->health += (int)count;
-        if (player->health > max_hp) player->health = max_hp;
-        return;
-    }
-    gitem_t *item = FindItemByClassname((char *)item_name);
-    if (!item) item = FindItem((char *)item_name);
-    if (item) {
-        player->client->pers.inventory[ITEM_INDEX(item)] += (int)count;
-    }
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client || !item_name) return;
+    gitem_t *it = FindItemByClassname((char *)item_name);
+    if (!it) it = FindItem((char *)item_name);
+    if (!it) return;
+    ent->client->pers.inventory[ITEM_INDEX(it)] += (count > 0 ? count : 1);
 }
+
+/* --- Новые операции для напарников (Спринт C) --- */
+
+static int OpWalkmoveEdict(int idx, float yaw, float dist) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag != DEAD_NO) return 0;
+    return M_walkmove(ent, yaw, dist) ? 1 : 0;
+}
+
+static void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse) return;
+    if (downed) {
+        ent->solid = SOLID_NOT;
+        ent->takedamage = DAMAGE_NO;
+        ent->enemy = NULL;
+        ent->oldenemy = NULL;
+        VectorClear(ent->velocity);
+        ent->maxs[2] = -8.0f;
+        ent->s.frame = anim_frame;
+        ent->monsterinfo.aiflags |= AI_STAND_GROUND;
+        for (int e = game.maxclients + 1; e < globals.num_edicts; ++e) {
+            edict_t *m = &g_edicts[e];
+            if (m->inuse && m->enemy == ent) {
+                m->enemy = NULL;
+                m->oldenemy = NULL;
+            }
+        }
+    } else {
+        ent->solid = SOLID_BBOX;
+        ent->takedamage = DAMAGE_AIM;
+        ent->maxs[2] = 32.0f;
+        ent->s.frame = anim_frame;
+        ent->monsterinfo.aiflags &= ~AI_STAND_GROUND;
+        if (ent->monsterinfo.stand) ent->monsterinfo.stand(ent);
+    }
+    s_import.linkentity(ent);
+}
+
+static int OpTeleportEdictNear(int idx, const float ref_origin[3], float ref_yaw) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || !ref_origin) return 0;
+
+    const float rad = ref_yaw * (3.14159265f / 180.0f);
+    const float fx = cosf(rad);
+    const float fy = sinf(rad);
+    const float rx = -fy;
+    const float ry = fx;
+
+    const float offsets[6][2] = {
+        { -64.0f,  44.0f }, { -64.0f, -44.0f },
+        { -96.0f,   0.0f }, {   0.0f,  64.0f },
+        {   0.0f, -64.0f }, {  64.0f,  44.0f }
+    };
+
+    for (int k = 0; k < 6; ++k) {
+        vec3_t cand;
+        cand[0] = ref_origin[0] + fx * offsets[k][0] + rx * offsets[k][1];
+        cand[1] = ref_origin[1] + fy * offsets[k][0] + ry * offsets[k][1];
+        cand[2] = ref_origin[2] + 8.0f;
+        trace_t tr = s_import.trace(cand, ent->mins, ent->maxs, cand, ent, MASK_MONSTERSOLID);
+        if (!tr.startsolid && !tr.allsolid) {
+            VectorCopy(cand, ent->s.origin);
+            ent->s.angles[YAW] = ref_yaw;
+            VectorClear(ent->velocity);
+            s_import.linkentity(ent);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int OpSpawnCompanionActor(const float origin[3], float yaw) {
+    if (!origin) return 0;
+    edict_t *ent = G_Spawn();
+    if (!ent) return 0;
+
+    memset(&st, 0, sizeof(st));
+    ent->classname = DEQ_CLASS_MISC_ACTOR;
+    ent->s.origin[0] = origin[0];
+    ent->s.origin[1] = origin[1];
+    ent->s.origin[2] = origin[2];
+    ent->s.angles[0] = 0.0f;
+    ent->s.angles[1] = yaw;
+    ent->s.angles[2] = 0.0f;
+    ent->targetname = "deq_squad_tn";
+    ent->target = "deq_squad_tg";
+    ED_CallSpawn(ent);
+    ent->target = NULL;
+    ent->targetname = NULL;
+    ent->use = NULL;
+    s_import.linkentity(ent);
+    return EdictIndex(ent);
+}
+
+static int OpFindNearbyPickup(int npc_idx, int player_idx, int desired_mask, float radius, DequakePickupInfo *out_pickup) {
+    if (!out_pickup || desired_mask == 0) return 0;
+    memset(out_pickup, 0, sizeof(*out_pickup));
+
+    edict_t *npc = EdictByIdx(npc_idx);
+    edict_t *player = EdictByIdx(player_idx);
+    if (!npc || !npc->inuse) return 0;
+
+    float best_dist = radius;
+    int found = 0;
+
+    for (int i = game.maxclients + 1; i < globals.num_edicts; ++i) {
+        edict_t *item = &g_edicts[i];
+        if (!item->inuse || !item->classname || (item->svflags & SVF_NOCLIENT) || item->solid == SOLID_NOT) {
+            continue;
+        }
+
+        int kind = 0;
+        int amount = 0;
+        if ((desired_mask & 1) && StartsWithI(item->classname, "item_health")) {
+            kind = 1;
+            if (strstr(item->classname, "small")) amount = 5;
+            else if (strstr(item->classname, "mega")) amount = 100;
+            else if (strstr(item->classname, "large")) amount = 25;
+            else amount = 10;
+        } else if ((desired_mask & 2) && StartsWithI(item->classname, "item_armor")) {
+            kind = 2;
+            if (strstr(item->classname, "shard")) amount = 5;
+            else if (strstr(item->classname, "jacket")) amount = 25;
+            else if (strstr(item->classname, "combat")) amount = 50;
+            else amount = 100;
+        } else if ((desired_mask & 4) && StartsWithI(item->classname, "ammo_")) {
+            kind = 3;
+            amount = 25;
+        }
+        if (kind == 0) continue;
+
+        const float d_npc = VecDist(item->s.origin, npc->s.origin);
+        if (d_npc >= best_dist) continue;
+        if (!visible(npc, item)) continue;
+
+        const float d_pl = (player && player->inuse) ? VecDist(item->s.origin, player->s.origin) : 9999.0f;
+        best_dist = d_npc;
+        found = 1;
+        out_pickup->item_edict = i;
+        out_pickup->kind = kind;
+        out_pickup->amount = amount;
+        out_pickup->origin[0] = item->s.origin[0];
+        out_pickup->origin[1] = item->s.origin[1];
+        out_pickup->origin[2] = item->s.origin[2];
+        out_pickup->dist_to_npc = d_npc;
+        out_pickup->dist_to_player = d_pl;
+    }
+    return found;
+}
+
+static void OpConsumePickup(int item_edict, int npc_idx) {
+    edict_t *item = EdictByIdx(item_edict);
+    edict_t *npc = EdictByIdx(npc_idx);
+    if (!item || !item->inuse) return;
+    if (npc && npc->inuse && s_import.soundindex && s_import.sound) {
+        const int sidx = s_import.soundindex("items/pkup.wav");
+        if (sidx > 0) s_import.sound(npc, CHAN_ITEM, sidx, 0.8f, ATTN_NORM, 0.0f);
+    }
+    G_FreeEdict(item);
+}
+
+static int OpHasHostilesNearby(int npc_idx, float radius) {
+    edict_t *npc = EdictByIdx(npc_idx);
+    if (!npc || !npc->inuse) return 0;
+    for (int i = game.maxclients + 1; i < globals.num_edicts; ++i) {
+        edict_t *m = &g_edicts[i];
+        if (!m->inuse || !(m->svflags & SVF_MONSTER) || (m->svflags & SVF_DEADMONSTER)) continue;
+        if (m->deadflag != DEAD_NO || m->health <= 0) continue;
+        if (m->monsterinfo.aiflags & AI_GOOD_GUY) continue;
+        if (VecDist(m->s.origin, npc->s.origin) <= radius) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* --- Игрок, оверлеи, герой и диспетчер --- */
 
 static int OpGetPlayerWeaponId(int player_idx) {
-    edict_t *player = EdictByIdx(player_idx);
-    return (player && player->client && player->client->pers.weapon)
-        ? ITEM_INDEX(player->client->pers.weapon)
-        : 0;
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client || !ent->client->pers.weapon) return 0;
+    return ITEM_INDEX(ent->client->pers.weapon);
 }
 
-static void OpSuppressPlayerVanillaLayouts(int player_idx) {
-    edict_t *player = EdictByIdx(player_idx);
-    if (player && player->client) {
-        player->client->showscores = false;
-        player->client->showinventory = false;
-        player->client->showhelp = false;
-    }
+static int OpMapWeaponIndexToSlot(int item_id) {
+    if (item_id <= 0 || item_id >= game.num_items) return -1;
+    const gitem_t *it = &itemlist[item_id];
+    if (!it->classname) return -1;
+    if (Q_stricmp(it->classname, "weapon_blaster") == 0)         return 0;
+    if (Q_stricmp(it->classname, "weapon_shotgun") == 0)         return 1;
+    if (Q_stricmp(it->classname, "weapon_supershotgun") == 0)    return 2;
+    if (Q_stricmp(it->classname, "weapon_machinegun") == 0)      return 3;
+    if (Q_stricmp(it->classname, "weapon_chaingun") == 0)        return 4;
+    if (Q_stricmp(it->classname, "weapon_grenadelauncher") == 0) return 5;
+    if (Q_stricmp(it->classname, "weapon_rocketlauncher") == 0)  return 6;
+    if (Q_stricmp(it->classname, "weapon_hyperblaster") == 0)    return 7;
+    if (Q_stricmp(it->classname, "weapon_railgun") == 0)         return 8;
+    return -1;
+}
+
+static void OpSuppressVanillaLayouts(int player_idx) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client) return;
+    ent->client->showinventory = false;
+    ent->client->showhelp = false;
 }
 
 static void OpApplyPlayerOverlay(int player_idx, int modal_ui_open, int holstered) {
-    edict_t *player = EdictByIdx(player_idx);
-    if (!player || !player->client) return;
-    gclient_t *cl = player->client;
-    const int c_idx = player_idx - 1;
-
-    if (c_idx >= 0 && c_idx < DEQ_MAX_DIALOGUE_CLIENTS) {
-        if (!s_saved_overlay[c_idx].saved) {
-            s_saved_overlay[c_idx].saved = 1;
-            s_saved_overlay[c_idx].gunindex = cl->ps.gunindex;
-            s_saved_overlay[c_idx].gunframe = cl->ps.gunframe;
-        } else if (cl->ps.gunindex > 0) {
-            s_saved_overlay[c_idx].gunindex = cl->ps.gunindex;
-            s_saved_overlay[c_idx].gunframe = cl->ps.gunframe;
-        }
-    }
-
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client) return;
     if (modal_ui_open) {
-        cl->ps.stats[STAT_LAYOUTS] |= 1;
-        cl->newweapon = NULL;
-        cl->ps.pmove.pm_type = PM_FREEZE;
-        cl->ps.gunindex = 0;
-        cl->ps.gunframe = 0;
-        VectorClear(player->velocity);
+        ent->client->ps.stats[STAT_LAYOUTS] = 1;
+        ent->client->ps.gunindex = 0;
+        ent->client->newweapon = NULL;
     } else if (holstered) {
-        cl->ps.gunindex = 0;
-        cl->ps.gunframe = 0;
+        ent->client->ps.gunindex = 0;
     }
 }
 
 static void OpRestorePlayerOverlay(int player_idx, int keep_holstered) {
-    edict_t *player = EdictByIdx(player_idx);
-    if (!player || !player->client) return;
-    gclient_t *cl = player->client;
-    const int c_idx = player_idx - 1;
-
-    cl->ps.pmove.pm_type = PM_NORMAL;
-    cl->ps.stats[STAT_LAYOUTS] &= (short)(~1);
-    G_SetStats(player);
-
-    if (keep_holstered) {
-        cl->ps.gunindex = 0;
-        cl->ps.gunframe = 0;
-        return;
-    }
-
-    if (cl->pers.weapon && cl->pers.weapon->view_model && cl->pers.weapon->view_model[0] != '\0' &&
-        s_has_import && s_import.modelindex) {
-        cl->ps.gunindex = s_import.modelindex(cl->pers.weapon->view_model);
-    } else if (c_idx >= 0 && c_idx < DEQ_MAX_DIALOGUE_CLIENTS && s_saved_overlay[c_idx].saved) {
-        cl->ps.gunindex = s_saved_overlay[c_idx].gunindex;
-    }
-    if (c_idx >= 0 && c_idx < DEQ_MAX_DIALOGUE_CLIENTS) {
-        if (s_saved_overlay[c_idx].saved) {
-            cl->ps.gunframe = s_saved_overlay[c_idx].gunframe;
-        }
-        s_saved_overlay[c_idx].saved = 0;
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client) return;
+    ent->client->ps.stats[STAT_LAYOUTS] = 0;
+    if (!keep_holstered && ent->client->pers.weapon && ent->client->pers.weapon->view_model) {
+        ent->client->ps.gunindex = s_import.modelindex(ent->client->pers.weapon->view_model);
     }
 }
 
 static void OpSetPlayerDialogueProtection(int player_idx, int enable, int advance_air) {
-    edict_t *player = EdictByIdx(player_idx);
-    if (!player || !player->client) return;
-    if (enable) {
-        if (!s_prot_active) {
-            s_prot_had_god = (player->flags & FL_GODMODE) ? 1 : 0;
-            s_prot_had_notarget = (player->flags & FL_NOTARGET) ? 1 : 0;
-            s_prot_active = 1;
-        }
-        player->flags |= (FL_GODMODE | FL_NOTARGET);
-        if (advance_air && player->air_finished > 0.0f) {
-            player->air_finished += FRAMETIME;
-        }
-    } else if (s_prot_active) {
-        if (!s_prot_had_god)      player->flags &= ~FL_GODMODE;
-        if (!s_prot_had_notarget) player->flags &= ~FL_NOTARGET;
-        s_prot_active = 0;
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse) return;
+    if (enable) ent->flags |= FL_GODMODE;
+    else        ent->flags &= ~FL_GODMODE;
+    if (advance_air) {
+        ent->air_finished += FRAMETIME;
+    }
+}
+
+static void OpSetPlayerPose(int player_idx, const float origin[3], float yaw, float pitch) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client || !origin) return;
+    ent->s.origin[0] = origin[0];
+    ent->s.origin[1] = origin[1];
+    ent->s.origin[2] = origin[2];
+    VectorClear(ent->velocity);
+    ent->client->ps.pmove.delta_angles[YAW] = ANGLE2SHORT(yaw - ent->client->resp.cmd_angles[YAW]);
+    ent->client->ps.pmove.delta_angles[PITCH] = ANGLE2SHORT(pitch - ent->client->resp.cmd_angles[PITCH]);
+    ent->client->ps.viewangles[PITCH] = pitch;
+    ent->client->ps.viewangles[YAW] = yaw;
+    ent->client->ps.viewangles[ROLL] = 0.0f;
+    VectorCopy(ent->client->ps.viewangles, ent->client->v_angle);
+    s_import.linkentity(ent);
+}
+
+static void OpSetPlayerStroyentStat(int player_idx, int value) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (ent && ent->inuse && ent->client) {
+        ent->client->ps.stats[STAT_FRAGS] = (short)value;
+    }
+}
+
+static void OpGetPlayerName(int player_idx, char *out_buf, size_t out_size) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (ent && ent->inuse && ent->client) {
+        CopyTrunc(out_buf, out_size, ent->client->pers.netname);
+    } else if (out_buf && out_size > 0) {
+        out_buf[0] = '\0';
+    }
+}
+
+static void OpSetPlayerSkin(int player_idx, const char *model_skin) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (!ent || !ent->inuse || !ent->client || !model_skin || model_skin[0] == '\0') return;
+    Info_SetValueForKey(ent->client->pers.userinfo, "skin", (char *)model_skin);
+    ClientUserinfoChanged(ent, ent->client->pers.userinfo);
+}
+
+static void OpGetMissionInfo(int player_idx, DequakeMissionInfo *out_info, int *out_has_unread_help) {
+    if (out_has_unread_help) *out_has_unread_help = 0;
+    if (!out_info) return;
+    memset(out_info, 0, sizeof(*out_info));
+    CopyTrunc(out_info->map_title, sizeof(out_info->map_title), level.level_name[0] ? level.level_name : level.mapname);
+    CopyTrunc(out_info->help_message_1, sizeof(out_info->help_message_1), game.helpmessage1);
+    CopyTrunc(out_info->help_message_2, sizeof(out_info->help_message_2), game.helpmessage2);
+    out_info->killed_monsters = level.killed_monsters;
+    out_info->total_monsters = level.total_monsters;
+    out_info->found_secrets = level.found_secrets;
+    out_info->total_secrets = level.total_secrets;
+
+    edict_t *ent = EdictByIdx(player_idx);
+    if (ent && ent->inuse && ent->client && out_has_unread_help) {
+        *out_has_unread_help = (ent->client->pers.game_helpchanged != game.helpchanged) ? 1 : 0;
+    }
+}
+
+static void OpMarkHelpRead(int player_idx) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (ent && ent->inuse && ent->client) {
+        ent->client->pers.game_helpchanged = game.helpchanged;
+        ent->client->pers.helpchanged = 0;
     }
 }
 
 static void OpSetEdictFrozen(int idx, int freeze) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent) return;
-    DequakeFrozenEdict *st = &s_frozen[idx];
-    if (freeze) {
-        if (!st->frozen) {
-            st->frozen = 1;
-            st->movetype = ent->movetype;
-            VectorCopy(ent->velocity, st->velocity);
-            VectorCopy(ent->avelocity, st->avelocity);
-            st->touch = ent->touch;
-        }
-        ent->movetype = MOVETYPE_NONE;
-        VectorClear(ent->velocity);
-        VectorClear(ent->avelocity);
-        ent->touch = NULL;
-    } else if (st->frozen) {
-        if (ent->inuse) {
-            ent->movetype = st->movetype;
-            VectorCopy(st->velocity, ent->velocity);
-            VectorCopy(st->avelocity, ent->avelocity);
-            ent->touch = st->touch;
-        }
-        st->frozen = 0;
-    }
+    if (!ent || !ent->inuse) return;
+    if (freeze) ent->flags |= FL_NO_KNOCKBACK;
+    else        ent->flags &= ~FL_NO_KNOCKBACK;
 }
 
 static void OpDelayEdictThink(int idx) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse) return;
-    ent->movetype = MOVETYPE_NONE;
-    VectorClear(ent->velocity);
-    VectorClear(ent->avelocity);
-    ent->touch = NULL;
-    if (ent->nextthink > 0.0f) {
+    if (ent && ent->inuse && ent->nextthink > 0.0f) {
         ent->nextthink += FRAMETIME;
     }
 }
 
-static void OpTeleportPlayer(int player_idx, float x, float y, float z, float yaw, float pitch) {
-    edict_t *ent = EdictByIdx(player_idx);
-    if (!ent || !ent->client) return;
+static void AttachClassicOps(void) {
+    DequakeEngineOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.tick_ms = DEQ_CLASSIC_TICK_MS;
+    ops.anim_divisor = 1;
+    ops.cs_playerskins = CS_PLAYERSKINS;
+    ops.cs_general = CS_GENERAL;
+    ops.cs_statusbar = CS_STATUSBAR;
+    ops.dll_dir = s_dll_dir;
 
-    ent->s.origin[0] = x;
-    ent->s.origin[1] = y;
-    ent->s.origin[2] = z;
-    VectorCopy(ent->s.origin, ent->s.old_origin);
-    VectorClear(ent->velocity);
-    ent->s.event = EV_PLAYER_TELEPORT;
+    ops.print = &OpPrint;
+    ops.client_print = &OpClientPrint;
+    ops.center_print = &OpCenterPrint;
+    ops.send_layout = &OpSendLayout;
+    ops.clear_layout = &OpClearLayout;
+    ops.add_command_string = &OpAddCommandString;
 
-    ent->client->ps.pmove.origin[0] = (short)(x * 8.0f);
-    ent->client->ps.pmove.origin[1] = (short)(y * 8.0f);
-    ent->client->ps.pmove.origin[2] = (short)(z * 8.0f);
-    ent->client->ps.pmove.velocity[0] = 0;
-    ent->client->ps.pmove.velocity[1] = 0;
-    ent->client->ps.pmove.velocity[2] = 0;
+    ops.argc = &OpArgc;
+    ops.argv = &OpArgv;
+    ops.args = &OpArgs;
+    ops.get_overrides_cvar = &OpGetOverridesCvar;
+    ops.get_game_cvar = &OpGetGameCvar;
+    ops.get_hud_cvar = &OpGetHudCvar;
+    ops.get_debug_port_cvar = &OpGetDebugPortCvar;
+    ops.get_mapname = &OpGetMapname;
+    ops.get_maxclients = &OpGetMaxclients;
+    ops.get_num_edicts = &OpGetNumEdicts;
+    ops.get_max_edicts = &OpGetMaxEdicts;
 
-    {
-        const float target_angles[3] = { pitch, yaw, 0.0f };
-        for (int k = 0; k < 3; ++k) {
-            ent->client->ps.pmove.delta_angles[k] =
-                (short)ANGLE2SHORT(target_angles[k] - ent->client->resp.cmd_angles[k]);
-        }
-        ent->s.angles[0] = 0.0f;
-        ent->s.angles[1] = yaw;
-        ent->s.angles[2] = 0.0f;
-        VectorCopy(target_angles, ent->client->ps.viewangles);
-        VectorCopy(target_angles, ent->client->v_angle);
-    }
+    ops.modelindex = &OpModelindex;
+    ops.soundindex = &OpSoundindex;
+    ops.imageindex = &OpImageindex;
+    ops.play_sound = &OpPlaySound;
+    ops.set_configstring = &OpSetConfigstring;
+    ops.linkentity = &OpLinkentity;
+    ops.is_visible = &OpIsVisible;
+    ops.add_total_monsters = &OpAddTotalMonsters;
 
-    if (s_has_import && s_import.linkentity) {
-        s_import.linkentity(ent);
-    }
+    ops.get_edict_info = &OpGetEdictInfo;
+    ops.set_edict_model = &OpSetEdictModel;
+    ops.set_edict_frame = &OpSetEdictFrame;
+    ops.set_edict_health = &OpSetEdictHealth;
+    ops.set_edict_origin_xy = &OpSetEdictOriginXY;
+    ops.set_edict_velocity_xy = &OpSetEdictVelocityXY;
+    ops.apply_corpse_physics = &OpApplyCorpsePhysics;
+    ops.clear_actor_auto_fields = &OpClearActorAutoFields;
+    ops.set_npc_ai_flags = &OpSetNpcAiFlags;
+    ops.calm_monster = &OpCalmMonster;
+    ops.set_monster_enemy = &OpSetMonsterEnemy;
+    ops.set_npc_godmode = &OpSetNpcGodmode;
+    ops.heal_to_max = &OpHealToMax;
+    ops.face_yaw = &OpFaceYaw;
+    ops.fire_target = &OpFireTarget;
+    ops.give_q2_item = &OpGiveQ2Item;
+
+    ops.walkmove_edict = &OpWalkmoveEdict;
+    ops.set_edict_downed = &OpSetEdictDowned;
+    ops.teleport_edict_near = &OpTeleportEdictNear;
+    ops.spawn_companion_actor = &OpSpawnCompanionActor;
+    ops.find_nearby_pickup = &OpFindNearbyPickup;
+    ops.consume_pickup = &OpConsumePickup;
+    ops.has_hostiles_nearby = &OpHasHostilesNearby;
+
+    ops.get_player_weapon_id = &OpGetPlayerWeaponId;
+    ops.map_weapon_index_to_slot = &OpMapWeaponIndexToSlot;
+    ops.suppress_player_vanilla_layouts = &OpSuppressVanillaLayouts;
+    ops.apply_player_overlay = &OpApplyPlayerOverlay;
+    ops.restore_player_overlay = &OpRestorePlayerOverlay;
+    ops.set_player_dialogue_protection = &OpSetPlayerDialogueProtection;
+    ops.set_player_pose = &OpSetPlayerPose;
+    ops.set_player_stroyent_stat = &OpSetPlayerStroyentStat;
+    ops.get_player_name = &OpGetPlayerName;
+    ops.set_player_skin = &OpSetPlayerSkin;
+    ops.get_mission_info = &OpGetMissionInfo;
+    ops.mark_help_read = &OpMarkHelpRead;
+
+    ops.set_edict_frozen = &OpSetEdictFrozen;
+    ops.delay_edict_think = &OpDelayEdictThink;
+
+    dequake_rt_attach(&ops);
 }
 
-static void OpSetPlayerStroyentStat(int player_idx, int32_t value) {
-    edict_t *ent = EdictByIdx(player_idx);
-    if (!ent || !ent->client) return;
-    if (value < -32768) value = -32768;
-    if (value > 32767) value = 32767;
-    ent->client->ps.stats[STAT_FRAGS] = (short)value;
-}
-
-/* --- Хуки game_export_t --- */
+/* --- Перехваченные хуки game_export_t --- */
 
 static void Dequake_Init(void) {
-    ResetLocalState();
-    dequake_rt_on_init();
     if (s_orig_init) s_orig_init();
+    dequake_rt_on_init();
 }
 
 static void Dequake_Shutdown(void) {
-    ResetLocalState();
     dequake_rt_on_shutdown();
     if (s_orig_shutdown) s_orig_shutdown();
 }
 
 static void Dequake_SpawnEntities(const char *mapname, char *entstring, const char *spawnpoint) {
     if (!s_orig_spawn_entities) return;
-    ResetLocalState();
     DequakePatchResult res;
     const int applied = dequake_rt_prepare_spawn(mapname, entstring, &res);
-    char *final_entities = (applied && res.patched_entities) ? res.patched_entities : entstring;
-    s_orig_spawn_entities(mapname, final_entities, spawnpoint);
+    char *final_ents = (applied && res.patched_entities) ? res.patched_entities : entstring;
+    s_orig_spawn_entities(mapname, final_ents, spawnpoint);
     dequake_rt_finish_spawn(&res, applied);
 }
 
 static void Dequake_WriteGame(const char *filename, qboolean autosave) {
+    dequake_rt_on_write_game_pre();
     if (s_orig_write_game) s_orig_write_game(filename, autosave);
     dequake_rpg_save_campaign_file(filename);
 }
 
 static void Dequake_ReadGame(const char *filename) {
     if (s_orig_read_game) s_orig_read_game(filename);
-    if (dequake_rpg_load_campaign_file(filename)) {
-        OpPrint("[Dequake RPG] Loaded campaign state sidecar\n");
-    }
+    dequake_rpg_load_campaign_file(filename);
 }
 
 static void Dequake_WriteLevel(const char *filename) {
@@ -621,9 +812,15 @@ static void Dequake_WriteLevel(const char *filename) {
 }
 
 static void Dequake_ReadLevel(const char *filename) {
-    ResetLocalState();
     if (s_orig_read_level) s_orig_read_level(filename);
-    dequake_rt_on_read_level_post(dequake_rpg_load_level_file(filename));
+    const int loaded = dequake_rpg_load_level_file(filename);
+    dequake_rt_on_read_level_post(loaded);
+}
+
+static void Dequake_ClientBegin(edict_t *ent) {
+    if (s_orig_client_begin) s_orig_client_begin(ent);
+    const int idx = EdictIndex(ent);
+    if (idx > 0) dequake_rt_on_client_begin(idx);
 }
 
 static void Dequake_ClientThink(edict_t *ent, usercmd_t *ucmd) {
@@ -649,10 +846,9 @@ static void Dequake_ClientThink(edict_t *ent, usercmd_t *ucmd) {
             }
             return;
         }
-
         if (mode == 2) {
             usercmd_t unarmed = *ucmd;
-            unarmed.buttons = (byte)(unarmed.buttons & ~BUTTON_ATTACK);
+            unarmed.buttons &= ~BUTTON_ATTACK;
             s_orig_client_think(ent, &unarmed);
             if (dequake_rt_is_player_holstered(idx)) {
                 OpApplyPlayerOverlay(idx, 0, 1);
@@ -664,7 +860,10 @@ static void Dequake_ClientThink(edict_t *ent, usercmd_t *ucmd) {
 }
 
 static void Dequake_ClientCommand(edict_t *ent) {
-    if (dequake_rt_on_client_command(EdictIndex(ent))) return;
+    const int idx = EdictIndex(ent);
+    if (idx > 0 && dequake_rt_on_client_command(idx)) {
+        return;
+    }
     if (s_orig_client_command) s_orig_client_command(ent);
 }
 
@@ -680,119 +879,43 @@ static void Dequake_RunFrame(void) {
     dequake_rt_on_run_frame_post(1);
 }
 
-static void AttachClassicOps(void) {
-    DequakeEngineOps ops;
-    memset(&ops, 0, sizeof(ops));
-    ops.tick_ms = DEQ_CLASSIC_TICK_MS;
-    ops.anim_divisor = 1U;
-    ops.cs_statusbar = CS_STATUSBAR;
-    ops.cs_playerskins = CS_PLAYERSKINS;
-    ops.cs_general = CS_GENERAL;
-    ops.dll_dir = s_dll_dir;
-
-    ops.print = &OpPrint;
-    ops.client_print = &OpClientPrint;
-    ops.center_print = &OpCenterPrint;
-    ops.send_layout = &OpSendLayout;
-    ops.clear_layout = &OpClearLayout;
-
-    ops.argc = &OpArgc;
-    ops.argv = &OpArgv;
-    ops.args = &OpArgs;
-    ops.get_overrides_cvar = &OpGetOverridesCvar;
-    ops.get_game_cvar = &OpGetGameCvar;
-    ops.get_hud_cvar = &OpGetHudCvar;
-    ops.get_debug_port_cvar = &OpGetDebugPortCvar;
-    ops.add_command_string = &OpAddCommandString;
-    ops.get_mapname = &OpGetMapname;
-    ops.get_maxclients = &OpGetMaxClients;
-    ops.get_num_edicts = &OpGetNumEdicts;
-    ops.get_max_edicts = &OpGetMaxEdicts;
-
-    ops.modelindex = &OpModelIndex;
-    ops.soundindex = &OpSoundIndex;
-    ops.play_sound = &OpPlaySound;
-    ops.set_configstring = &OpSetConfigstring;
-    ops.linkentity = &OpLinkEntity;
-    ops.is_visible = &OpIsVisible;
-    ops.add_total_monsters = &OpAddTotalMonsters;
-
-    ops.get_edict_info = &OpGetEdictInfo;
-    ops.set_edict_model = &OpSetEdictModel;
-    ops.set_edict_frame = &OpSetEdictFrame;
-    ops.set_edict_origin_xy = &OpSetEdictOriginXY;
-    ops.set_edict_velocity_xy = &OpSetEdictVelocityXY;
-    ops.apply_corpse_physics = &OpApplyCorpsePhysics;
-    ops.clear_actor_auto_fields = &OpClearActorAutoFields;
-    ops.set_npc_ai_flags = &OpSetNpcAiFlags;
-    ops.calm_monster = &OpCalmMonster;
-    ops.set_monster_enemy = &OpSetMonsterEnemy;
-    ops.set_npc_godmode = &OpSetNpcGodmode;
-    ops.heal_to_max = &OpHealToMax;
-    ops.face_yaw = &OpFaceYaw;
-    ops.fire_target = &OpFireTarget;
-    ops.give_q2_item = &OpGiveQ2Item;
-
-    ops.get_player_weapon_id = &OpGetPlayerWeaponId;
-    ops.map_weapon_index_to_slot = NULL;
-    ops.suppress_player_vanilla_layouts = &OpSuppressPlayerVanillaLayouts;
-    ops.apply_player_overlay = &OpApplyPlayerOverlay;
-    ops.restore_player_overlay = &OpRestorePlayerOverlay;
-    ops.set_player_dialogue_protection = &OpSetPlayerDialogueProtection;
-    ops.set_edict_frozen = &OpSetEdictFrozen;
-    ops.delay_edict_think = &OpDelayEdictThink;
-    ops.teleport_player = &OpTeleportPlayer;
-    ops.set_player_stroyent_stat = &OpSetPlayerStroyentStat;
-
-    dequake_rt_attach(&ops);
-}
-
 DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     s_import = import;
     s_has_import = 1;
-    s_overrides_cvar = NULL;
-    s_game_cvar = NULL;
-    s_hud_cvar = NULL;
-    s_debug_port_cvar = NULL;
-    ResetLocalState();
+    s_orig_configstring = import.configstring;
+
+    game_import_t wrapped = import;
+    wrapped.configstring = &Dequake_Configstring;
 
     dequake_get_module_dir((const void *)&GetGameAPI, s_dll_dir, sizeof(s_dll_dir));
 
-    game_import_t hooked_import = import;
-    if (hooked_import.configstring) {
-        hooked_import.configstring = &Dequake_ConfigString;
-    }
-
-    game_export_t *ge = DequakeUpstream_GetGameAPI(hooked_import);
-    if (!ge) {
-        return NULL;
-    }
+    game_export_t *ge = DequakeUpstream_GetGameAPI(wrapped);
+    if (!ge) return NULL;
 
     if (s_import.cvar) {
         s_overrides_cvar = s_import.cvar(DEQ_CVAR_OVERRIDES, "", 0);
         s_game_cvar = s_import.cvar(DEQ_CVAR_GAME, "", 0);
-        s_hud_cvar = s_import.cvar(DEQ_CVAR_HUD_PROFILE, "", 0);
-        {
-            char port_buf[16];
-            snprintf(port_buf, sizeof(port_buf), "%d", DEQ_DEFAULT_DEBUG_PORT);
-            s_debug_port_cvar = s_import.cvar(DEQ_CVAR_DEBUG_PORT, port_buf, 0);
-        }
+        s_hud_cvar = s_import.cvar(DEQ_CVAR_HUD, "", 0);
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%d", DEQ_DEFAULT_DEBUG_PORT);
+        s_debug_port_cvar = s_import.cvar(DEQ_CVAR_DEBUG_PORT, port_str, 0);
     }
 
     AttachClassicOps();
 
-    if (ge->Init && ge->Init != &Dequake_Init)                         { s_orig_init = ge->Init; ge->Init = &Dequake_Init; }
-    if (ge->Shutdown && ge->Shutdown != &Dequake_Shutdown)             { s_orig_shutdown = ge->Shutdown; ge->Shutdown = &Dequake_Shutdown; }
+    if (ge->Init && ge->Init != &Dequake_Init)                            { s_orig_init = ge->Init; ge->Init = &Dequake_Init; }
+    if (ge->Shutdown && ge->Shutdown != &Dequake_Shutdown)                { s_orig_shutdown = ge->Shutdown; ge->Shutdown = &Dequake_Shutdown; }
     if (ge->SpawnEntities && ge->SpawnEntities != &Dequake_SpawnEntities) { s_orig_spawn_entities = ge->SpawnEntities; ge->SpawnEntities = &Dequake_SpawnEntities; }
-    if (ge->WriteGame && ge->WriteGame != &Dequake_WriteGame)          { s_orig_write_game = ge->WriteGame; ge->WriteGame = &Dequake_WriteGame; }
-    if (ge->ReadGame && ge->ReadGame != &Dequake_ReadGame)             { s_orig_read_game = ge->ReadGame; ge->ReadGame = &Dequake_ReadGame; }
-    if (ge->WriteLevel && ge->WriteLevel != &Dequake_WriteLevel)       { s_orig_write_level = ge->WriteLevel; ge->WriteLevel = &Dequake_WriteLevel; }
-    if (ge->ReadLevel && ge->ReadLevel != &Dequake_ReadLevel)          { s_orig_read_level = ge->ReadLevel; ge->ReadLevel = &Dequake_ReadLevel; }
-    if (ge->ClientThink && ge->ClientThink != &Dequake_ClientThink)    { s_orig_client_think = ge->ClientThink; ge->ClientThink = &Dequake_ClientThink; }
+    if (ge->WriteGame && ge->WriteGame != &Dequake_WriteGame)             { s_orig_write_game = ge->WriteGame; ge->WriteGame = &Dequake_WriteGame; }
+    if (ge->ReadGame && ge->ReadGame != &Dequake_ReadGame)                { s_orig_read_game = ge->ReadGame; ge->ReadGame = &Dequake_ReadGame; }
+    if (ge->WriteLevel && ge->WriteLevel != &Dequake_WriteLevel)          { s_orig_write_level = ge->WriteLevel; ge->WriteLevel = &Dequake_WriteLevel; }
+    if (ge->ReadLevel && ge->ReadLevel != &Dequake_ReadLevel)             { s_orig_read_level = ge->ReadLevel; ge->ReadLevel = &Dequake_ReadLevel; }
+    if (ge->ClientBegin && ge->ClientBegin != &Dequake_ClientBegin)       { s_orig_client_begin = ge->ClientBegin; ge->ClientBegin = &Dequake_ClientBegin; }
+    if (ge->ClientThink && ge->ClientThink != &Dequake_ClientThink)       { s_orig_client_think = ge->ClientThink; ge->ClientThink = &Dequake_ClientThink; }
     if (ge->ClientCommand && ge->ClientCommand != &Dequake_ClientCommand) { s_orig_client_command = ge->ClientCommand; ge->ClientCommand = &Dequake_ClientCommand; }
     if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) { s_orig_server_command = ge->ServerCommand; ge->ServerCommand = &Dequake_ServerCommand; }
-    if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)             { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
+    if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)                { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
 
-    OpPrint("[Dequake] Classic gamex86_64.dll adapter initialized (RPG + HUD profiles + Debug socket)\n");
+    OpPrint("[Dequake] Classic gamex86_64.dll adapter initialized (Sprint C)\n");
     return ge;
 }

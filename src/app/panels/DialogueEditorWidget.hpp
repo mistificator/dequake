@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SoundPreviewPlayer.hpp"
+#include "panels/DialogueGraphView.hpp"
 #include "rpg/DialogueTypes.hpp"
 #include "rpg/RpgStateStore.hpp"
 #include "vfs/VirtualFileSystem.hpp"
@@ -18,6 +19,7 @@
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QWidget>
 
@@ -31,15 +33,15 @@ public:
     ~DialogueEditorWidget() override;
 
     void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
+    void SetPlaytestInitialState(rpg::RpgStateStore state);
     void SetPlaytestStateProvider(std::function<rpg::RpgStateStore()> provider);
     void RefreshCatalog();
     bool OpenDialogueById(const std::string& dialogue_id);
+    bool SetCurrentNodeSound(const QString& q2_sound_path);
+    bool AssignSoundToCurrentNode(const QString& q2_sound_path) { return SetCurrentNodeSound(q2_sound_path); }
     bool SaveCurrentDialogue();
     bool MaybeSaveDirty();
     bool IsDirty() const noexcept { return dirty_; }
-
-    // Назначает выбранный в SoundBrowserDock звук в текущий редактируемый узел диалога
-    void SetCurrentNodeSound(const QString& q2_sound_path);
 
 signals:
     void dialogueSaved(const QString& dialogue_id, const QString& saved_path);
@@ -59,6 +61,7 @@ private:
     void PopulateDialogueList();
     void PopulatePortraitCombos();
     void PopulateNodeList(const std::string& select_node_id = {});
+    void RefreshGraphView();
     void PopulateNodeEditor();
     void PopulateChoicesTable(int select_row = -1);
     void PopulateSelectedChoiceEditor();
@@ -70,7 +73,7 @@ private:
     void OnReloadDialogue();
     void OnOpenExternalJson();
     void OnPlaytestDialogue();
-    void OnPlayCurrentNodeSound();
+    void OnPreviewNodeSound();
     void OnAddNode();
     void OnRenameNode();
     void OnDeleteNode();
@@ -95,6 +98,7 @@ private:
 
     const vfs::VirtualFileSystem* vfs_ = nullptr;
     std::filesystem::path workspace_output_dir_;
+    rpg::RpgStateStore playtest_initial_state_;
     std::function<rpg::RpgStateStore()> playtest_state_provider_;
     SoundPreviewPlayer sound_player_;
 
@@ -114,17 +118,19 @@ private:
     QPushButton* new_dlg_btn_ = nullptr;
     QPushButton* save_dlg_btn_ = nullptr;
     QPushButton* reload_dlg_btn_ = nullptr;
-    QPushButton* playtest_btn_ = nullptr;
     QPushButton* open_json_btn_ = nullptr;
+    QPushButton* playtest_btn_ = nullptr;
 
-    // Средняя колонка: метаданные + список узлов + валидация
+    // Средняя колонка: метаданные + вкладки List / Visual Graph + валидация
     QLabel* active_file_label_ = nullptr;
     QLineEdit* default_speaker_edit_ = nullptr;
     QComboBox* default_portrait_combo_ = nullptr;
     QComboBox* start_node_combo_ = nullptr;
     QLabel* portrait_preview_label_ = nullptr;
 
+    QTabWidget* nodes_view_tabs_ = nullptr;
     QListWidget* node_list_ = nullptr;
+    DialogueGraphView* graph_view_ = nullptr;
     QPushButton* add_node_btn_ = nullptr;
     QPushButton* rename_node_btn_ = nullptr;
     QPushButton* delete_node_btn_ = nullptr;

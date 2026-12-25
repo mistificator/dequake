@@ -4,6 +4,7 @@
 #include "bsp/EntityLogicGraph.hpp"
 #include "config/EntityDefRegistry.hpp"
 #include "models/PlayerModelCatalog.hpp"
+#include "panels/CompanionInspectorPanel.hpp"
 #include "patches/MapOverridePatch.hpp"
 
 #include <string>
@@ -74,6 +75,7 @@ private:
     void PopulateNpcControls(const bsp::Entity* entity);
     void PopulateActorAppearanceControls(const bsp::Entity* entity);
     void PopulateRpgControls(const bsp::Entity* entity);
+    void PopulateCompanionControls(const bsp::Entity* entity);
     void PopulateLinksList(const bsp::Entity* entity);
     void PopulateLinkHelper(const bsp::Entity* entity);
     void PopulatePatchSummaryList();
@@ -114,6 +116,7 @@ private:
 
     // Вкладки нижней части
     QTabWidget* detail_tabs_ = nullptr;
+    int companion_tab_index_ = -1;
     int links_tab_index_ = -1;
     int patch_tab_index_ = -1;
 
@@ -147,7 +150,10 @@ private:
     QPushButton* delete_ent_btn_ = nullptr;
     QPushButton* revert_ent_btn_ = nullptr;
 
-    // Вкладка 2: Logic Links + Link Helper
+    // Вкладка 2: Companion AI Flags & Banter Zones
+    CompanionInspectorPanel* companion_panel_ = nullptr;
+
+    // Вкладка 3: Logic Links + Link Helper
     QLabel* links_summary_label_ = nullptr;
     QListWidget* links_list_ = nullptr;
     QComboBox* link_key_combo_ = nullptr;
@@ -157,7 +163,7 @@ private:
     QPushButton* link_apply_btn_ = nullptr;
     QPushButton* link_clear_btn_ = nullptr;
 
-    // Вкладка 3: Patch Changes + добавление новых сущностей
+    // Вкладка 4: Patch Changes + добавление новых сущностей
     QComboBox* spawn_class_combo_ = nullptr;
     QPushButton* spawn_here_btn_ = nullptr;
     QLabel* patch_summary_label_ = nullptr;

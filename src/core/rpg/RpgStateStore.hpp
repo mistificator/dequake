@@ -19,6 +19,52 @@ enum class RpgQuestStatus : std::int32_t {
     Failed    = 3
 };
 
+enum class RpgHeroGender : std::int32_t {
+    Male   = 0,
+    Female = 1
+};
+
+enum class RpgSquadOrder : std::int32_t {
+    Follow = 0,
+    Hold   = 1
+};
+
+struct RpgHeroProfile {
+    bool created = false;
+    RpgHeroGender gender = RpgHeroGender::Male;
+    std::string name = "Bitterman";
+    std::string model_skin = "male/grunt"; // Формат Q2 userinfo skin: "male/grunt", "female/athena"
+};
+
+struct RpgSquadMember {
+    std::string npc_id;
+    std::string display_name;
+    std::string classname;      // "misc_actor" или "misc_actor_<id>"
+    std::string player_skin;    // "male/grunt", "female/athena", ...
+    std::string custom_model;   // "models/dequake/<id>/tris.md2"
+    std::string model2;         // VWeap ("players/male/w_machinegun.md2")
+    std::int32_t skinnum = 0;
+    std::string dialogue_id;
+    std::string dialogue_node;
+    std::int32_t ai_flags = 0;
+    std::int32_t health = 100;
+    std::int32_t max_health = 100;
+    std::int32_t armor = 0;
+    std::int32_t ammo = 80;
+    RpgSquadOrder order = RpgSquadOrder::Follow;
+    bool downed = false;
+};
+
+struct RpgMissionInfo {
+    std::string map_title;
+    std::string help_message_1;
+    std::string help_message_2;
+    std::int32_t killed_monsters = 0;
+    std::int32_t total_monsters = 0;
+    std::int32_t found_secrets = 0;
+    std::int32_t total_secrets = 0;
+};
+
 struct RpgQuestEntry {
     std::string id;
     std::string title;
@@ -60,18 +106,42 @@ struct RpgLevelNpcSnapshot {
     std::int32_t anim_frame = 0;
     std::int32_t anim_end_frame = 0;
     bool anim_was_dead = false;
+    std::int32_t ai_flags = 0;
+    std::int32_t armor = 0;
+    std::int32_t ammo = 80;
+    bool downed = false;
 };
 
 class RpgStateStore {
 public:
-    static constexpr int kSchemaVersion = 1;
-    static constexpr int kJournalPageCount = 2; // 0 = Quest Log, 1 = Inventory & Stats
+    static constexpr int kSchemaVersion = 2;
+    static constexpr int kJournalPageCount = 3; // 0 = Mission Computer, 1 = Quests & Squad, 2 = Inventory & Hero
     static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
 
     static RpgStateStore& Global();
 
     void ResetCampaign();
     void ResetLevel();
+
+    // --- Профиль героя ---
+    const RpgHeroProfile& Hero() const noexcept { return hero_; }
+    void SetHeroProfile(RpgHeroGender gender, std::string_view name, std::string_view model_skin, bool mark_created = true);
+    void SetHeroName(std::string_view name);
+    bool IsHeroCreated() const noexcept { return hero_.created; }
+
+    // Подстановка переменных в тексте диалогов и реплик:
+    // {player_name}, {g:мужской|женский}, {var:key}, {item:key}
+    std::string ExpandTextTemplates(std::string_view text) const;
+
+    // --- Отряд напарников (переживает смену уровней и Save/Load) ---
+    void AddOrUpdateSquadMember(const RpgSquadMember& member);
+    bool RemoveSquadMember(std::string_view npc_id);
+    bool IsInSquad(std::string_view npc_id) const noexcept;
+    RpgSquadMember* FindSquadMemberMut(std::string_view npc_id) noexcept;
+    const RpgSquadMember* FindSquadMember(std::string_view npc_id) const noexcept;
+    const std::vector<RpgSquadMember>& SquadMembers() const noexcept { return squad_members_; }
+    void SetSquadOrderAll(RpgSquadOrder order);
+    void SetSquadOrder(std::string_view npc_id, RpgSquadOrder order);
 
     // --- Глобальное состояние кампании ---
     void SetFlag(std::string_view name, bool value);
@@ -108,7 +178,7 @@ public:
     const std::unordered_map<std::string, RpgQuestEntry>& Quests() const noexcept { return quests_; }
     const std::unordered_map<std::string, RpgNamedNpcState>& NamedNpcs() const noexcept { return named_npcs_; }
 
-    // --- Вычислитель выражений (для dequake_spawn_if и условий диалогов) ---
+    // --- Вычислитель выражений (для dequake_spawn_if, зон и условий диалогов) ---
     bool EvaluateCondition(std::string_view expr) const;
 
     // --- Снимки текущей локации (для Save/Load и возврата на карту в хабе) ---
@@ -146,13 +216,21 @@ public:
         const std::filesystem::path& base_save_path,
         std::string& out_payload_json);
 
+    // Генерация окна КПК/журнала Quake II (SVC_LAYOUT):
+    // page 0 = Mission Computer (диспетчер), page 1 = Quests & Squad, page 2 = Inventory & Hero
     // bg_kind: 0 = inventory (фоллбэк), 1 = полноэкранный из dlg_panel, 2 = выделенный dequake/journal_bg
-    std::string BuildQuake2JournalLayout(int page, int bg_kind = 1) const;
+    std::string BuildQuake2JournalLayout(
+        int page,
+        int bg_kind = 1,
+        const RpgMissionInfo* mission = nullptr) const;
 
     std::string FormatStatusReport() const;
 
 private:
     RpgNamedNpcState& GetOrCreateNpc(std::string_view npc_id);
+
+    RpgHeroProfile hero_;
+    std::vector<RpgSquadMember> squad_members_;
 
     std::unordered_map<std::string, bool> flags_;
     std::unordered_map<std::string, std::int32_t> vars_;

@@ -1,50 +1,18 @@
 #include "rpg/dequake_rpg_bridge.h"
 #include "patches/PatchKeys.h"
 #include "rpg/RpgStateStore.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <string>
-#include <string_view>
 
-namespace {
-
-char* DuplicateString(std::string_view sv, size_t* out_size = nullptr) noexcept {
-    if (out_size) {
-        *out_size = 0;
-    }
-    char* buf = static_cast<char*>(std::malloc(sv.size() + 1U));
-    if (!buf) {
-        return nullptr;
-    }
-    if (!sv.empty()) {
-        std::memcpy(buf, sv.data(), sv.size());
-    }
-    buf[sv.size()] = '\0';
-    if (out_size) {
-        *out_size = sv.size();
-    }
-    return buf;
-}
-
-void CopyTruncated(char* dst, std::size_t dst_size, std::string_view src) noexcept {
-    if (!dst || dst_size == 0) {
-        return;
-    }
-    const std::size_t n = std::min(src.size(), dst_size - 1U);
-    if (n > 0) {
-        std::memcpy(dst, src.data(), n);
-    }
-    dst[n] = '\0';
-}
-
-std::string_view SafeView(const char* s) noexcept {
-    return s ? std::string_view(s) : std::string_view{};
-}
-
-} // namespace
+using dequake::util::CopyTruncated;
+using dequake::util::DuplicateCString;
+using dequake::util::PathFromUtf8;
+using dequake::util::SafeView;
 
 extern "C" {
 
@@ -57,6 +25,154 @@ void dequake_rpg_reset_campaign(void) {
 void dequake_rpg_reset_level(void) {
     try {
         dequake::rpg::RpgStateStore::Global().ResetLevel();
+    } catch (...) {}
+}
+
+void dequake_rpg_get_hero(DequakeHeroProfile* out_hero) {
+    if (!out_hero) return;
+    std::memset(out_hero, 0, sizeof(*out_hero));
+    try {
+        const auto& h = dequake::rpg::RpgStateStore::Global().Hero();
+        out_hero->created = h.created ? 1 : 0;
+        out_hero->gender = (h.gender == dequake::rpg::RpgHeroGender::Female)
+                               ? DEQUAKE_GENDER_FEMALE : DEQUAKE_GENDER_MALE;
+        CopyTruncated(out_hero->name, sizeof(out_hero->name), h.name);
+        CopyTruncated(out_hero->model_skin, sizeof(out_hero->model_skin), h.model_skin);
+    } catch (...) {}
+}
+
+void dequake_rpg_set_hero(int gender, const char* name, const char* model_skin, int mark_created) {
+    try {
+        const auto g = (gender == DEQUAKE_GENDER_FEMALE)
+        ? dequake::rpg::RpgHeroGender::Female
+        : dequake::rpg::RpgHeroGender::Male;
+        dequake::rpg::RpgStateStore::Global().SetHeroProfile(
+            g, SafeView(name), SafeView(model_skin), mark_created != 0);
+    } catch (...) {}
+}
+
+void dequake_rpg_set_hero_name(const char* name) {
+    try {
+        dequake::rpg::RpgStateStore::Global().SetHeroName(SafeView(name));
+    } catch (...) {}
+}
+
+int dequake_rpg_is_hero_created(void) {
+    try {
+        return dequake::rpg::RpgStateStore::Global().IsHeroCreated() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t dequake_rpg_expand_text(const char* text, char* out_buf, size_t out_buf_size) {
+    if (!out_buf || out_buf_size == 0) return 0;
+    out_buf[0] = '\0';
+    if (!text) return 0;
+    try {
+        const std::string expanded = dequake::rpg::RpgStateStore::Global().ExpandTextTemplates(text);
+        CopyTruncated(out_buf, out_buf_size, expanded);
+        return std::min(expanded.size(), out_buf_size - 1U);
+    } catch (...) {
+        return 0;
+    }
+}
+
+void dequake_rpg_squad_upsert(const DequakeSquadMember* member) {
+    if (!member || member->npc_id[0] == '\0') return;
+    try {
+        dequake::rpg::RpgSquadMember m;
+        m.npc_id = member->npc_id;
+        m.display_name = member->display_name;
+        m.classname = member->classname;
+        m.player_skin = member->player_skin;
+        m.custom_model = member->custom_model;
+        m.model2 = member->model2;
+        m.skinnum = member->skinnum;
+        m.dialogue_id = member->dialogue_id;
+        m.dialogue_node = member->dialogue_node;
+        m.ai_flags = member->ai_flags;
+        m.health = member->health;
+        m.max_health = member->max_health;
+        m.armor = member->armor;
+        m.ammo = member->ammo;
+        m.order = (member->order == DEQUAKE_SQUAD_HOLD)
+                      ? dequake::rpg::RpgSquadOrder::Hold
+                      : dequake::rpg::RpgSquadOrder::Follow;
+        m.downed = (member->downed != 0);
+        dequake::rpg::RpgStateStore::Global().AddOrUpdateSquadMember(m);
+    } catch (...) {}
+}
+
+int dequake_rpg_squad_remove(const char* npc_id) {
+    try {
+        return dequake::rpg::RpgStateStore::Global().RemoveSquadMember(SafeView(npc_id)) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int dequake_rpg_squad_contains(const char* npc_id) {
+    try {
+        return dequake::rpg::RpgStateStore::Global().IsInSquad(SafeView(npc_id)) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t dequake_rpg_squad_count(void) {
+    try {
+        return dequake::rpg::RpgStateStore::Global().SquadMembers().size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+int dequake_rpg_squad_get(size_t index, DequakeSquadMember* out_member) {
+    if (!out_member) return 0;
+    std::memset(out_member, 0, sizeof(*out_member));
+    try {
+        const auto& list = dequake::rpg::RpgStateStore::Global().SquadMembers();
+        if (index >= list.size()) return 0;
+        const auto& m = list[index];
+        CopyTruncated(out_member->npc_id, sizeof(out_member->npc_id), m.npc_id);
+        CopyTruncated(out_member->display_name, sizeof(out_member->display_name), m.display_name);
+        CopyTruncated(out_member->classname, sizeof(out_member->classname), m.classname);
+        CopyTruncated(out_member->player_skin, sizeof(out_member->player_skin), m.player_skin);
+        CopyTruncated(out_member->custom_model, sizeof(out_member->custom_model), m.custom_model);
+        CopyTruncated(out_member->model2, sizeof(out_member->model2), m.model2);
+        out_member->skinnum = m.skinnum;
+        CopyTruncated(out_member->dialogue_id, sizeof(out_member->dialogue_id), m.dialogue_id);
+        CopyTruncated(out_member->dialogue_node, sizeof(out_member->dialogue_node), m.dialogue_node);
+        out_member->ai_flags = m.ai_flags;
+        out_member->health = m.health;
+        out_member->max_health = m.max_health;
+        out_member->armor = m.armor;
+        out_member->ammo = m.ammo;
+        out_member->order = (m.order == dequake::rpg::RpgSquadOrder::Hold)
+                                ? DEQUAKE_SQUAD_HOLD : DEQUAKE_SQUAD_FOLLOW;
+        out_member->downed = m.downed ? 1 : 0;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void dequake_rpg_squad_set_order_all(int order) {
+    try {
+        const auto ord = (order == DEQUAKE_SQUAD_HOLD)
+        ? dequake::rpg::RpgSquadOrder::Hold
+        : dequake::rpg::RpgSquadOrder::Follow;
+        dequake::rpg::RpgStateStore::Global().SetSquadOrderAll(ord);
+    } catch (...) {}
+}
+
+void dequake_rpg_squad_set_order(const char* npc_id, int order) {
+    try {
+        const auto ord = (order == DEQUAKE_SQUAD_HOLD)
+        ? dequake::rpg::RpgSquadOrder::Hold
+        : dequake::rpg::RpgSquadOrder::Follow;
+        dequake::rpg::RpgStateStore::Global().SetSquadOrder(SafeView(npc_id), ord);
     } catch (...) {}
 }
 
@@ -188,9 +304,7 @@ void dequake_rpg_clear_level_snapshots(void) {
 }
 
 void dequake_rpg_push_level_snapshot(const DequakeLevelNpcSnapshot* snap) {
-    if (!snap || snap->edict_num <= 0) {
-        return;
-    }
+    if (!snap || snap->edict_num <= 0) return;
     try {
         dequake::rpg::RpgLevelNpcSnapshot s;
         s.edict_num = snap->edict_num;
@@ -212,6 +326,10 @@ void dequake_rpg_push_level_snapshot(const DequakeLevelNpcSnapshot* snap) {
         s.anim_frame = snap->anim_frame;
         s.anim_end_frame = snap->anim_end_frame;
         s.anim_was_dead = (snap->anim_was_dead != 0);
+        s.ai_flags = snap->ai_flags;
+        s.armor = snap->armor;
+        s.ammo = snap->ammo;
+        s.downed = (snap->downed != 0);
         dequake::rpg::RpgStateStore::Global().PushLevelSnapshot(std::move(s));
     } catch (...) {}
 }
@@ -225,15 +343,11 @@ size_t dequake_rpg_get_level_snapshot_count(void) {
 }
 
 int dequake_rpg_get_level_snapshot(size_t index, DequakeLevelNpcSnapshot* out_snap) {
-    if (!out_snap) {
-        return 0;
-    }
+    if (!out_snap) return 0;
     std::memset(out_snap, 0, sizeof(*out_snap));
     try {
         const auto& list = dequake::rpg::RpgStateStore::Global().LevelSnapshots();
-        if (index >= list.size()) {
-            return 0;
-        }
+        if (index >= list.size()) return 0;
         const auto& s = list[index];
         out_snap->edict_num = s.edict_num;
         CopyTruncated(out_snap->npc_id, sizeof(out_snap->npc_id), s.npc_id);
@@ -254,6 +368,10 @@ int dequake_rpg_get_level_snapshot(size_t index, DequakeLevelNpcSnapshot* out_sn
         out_snap->anim_frame = s.anim_frame;
         out_snap->anim_end_frame = s.anim_end_frame;
         out_snap->anim_was_dead = s.anim_was_dead ? 1 : 0;
+        out_snap->ai_flags = s.ai_flags;
+        out_snap->armor = s.armor;
+        out_snap->ammo = s.ammo;
+        out_snap->downed = s.downed ? 1 : 0;
         return 1;
     } catch (...) {
         return 0;
@@ -261,32 +379,21 @@ int dequake_rpg_get_level_snapshot(size_t index, DequakeLevelNpcSnapshot* out_sn
 }
 
 char* dequake_rpg_inject_campaign_json(const char* base_json, size_t* out_size) {
-    if (out_size) {
-        *out_size = 0;
-    }
-    if (!base_json) {
-        return nullptr;
-    }
+    if (out_size) *out_size = 0;
+    if (!base_json) return nullptr;
     try {
         const std::string payload = dequake::rpg::RpgStateStore::Global().SerializeCampaignJson();
         const std::string merged = dequake::rpg::RpgStateStore::InjectKeyIntoJsonObject(
             base_json, DEQ_RPG_JSON_KEY, payload);
-        if (merged.empty()) {
-            return nullptr;
-        }
-        return DuplicateString(merged, out_size);
+        return merged.empty() ? nullptr : DuplicateCString(merged, out_size);
     } catch (...) {
         return nullptr;
     }
 }
 
 char* dequake_rpg_extract_campaign_json(const char* in_json, int* out_loaded) {
-    if (out_loaded) {
-        *out_loaded = 0;
-    }
-    if (!in_json) {
-        return nullptr;
-    }
+    if (out_loaded) *out_loaded = 0;
+    if (!in_json) return nullptr;
     try {
         auto& store = dequake::rpg::RpgStateStore::Global();
         std::string payload;
@@ -296,7 +403,7 @@ char* dequake_rpg_extract_campaign_json(const char* in_json, int* out_loaded) {
             if (store.DeserializeCampaignJson(payload) && out_loaded) {
                 *out_loaded = 1;
             }
-            return DuplicateString(clean);
+            return DuplicateCString(clean);
         }
         store.ResetCampaign();
         return nullptr;
@@ -306,32 +413,21 @@ char* dequake_rpg_extract_campaign_json(const char* in_json, int* out_loaded) {
 }
 
 char* dequake_rpg_inject_level_json(const char* base_json, size_t* out_size) {
-    if (out_size) {
-        *out_size = 0;
-    }
-    if (!base_json) {
-        return nullptr;
-    }
+    if (out_size) *out_size = 0;
+    if (!base_json) return nullptr;
     try {
         const std::string payload = dequake::rpg::RpgStateStore::Global().SerializeLevelJson();
         const std::string merged = dequake::rpg::RpgStateStore::InjectKeyIntoJsonObject(
             base_json, DEQ_RPG_JSON_KEY, payload);
-        if (merged.empty()) {
-            return nullptr;
-        }
-        return DuplicateString(merged, out_size);
+        return merged.empty() ? nullptr : DuplicateCString(merged, out_size);
     } catch (...) {
         return nullptr;
     }
 }
 
 char* dequake_rpg_extract_level_json(const char* in_json, int* out_loaded) {
-    if (out_loaded) {
-        *out_loaded = 0;
-    }
-    if (!in_json) {
-        return nullptr;
-    }
+    if (out_loaded) *out_loaded = 0;
+    if (!in_json) return nullptr;
     try {
         auto& store = dequake::rpg::RpgStateStore::Global();
         std::string payload;
@@ -341,7 +437,7 @@ char* dequake_rpg_extract_level_json(const char* in_json, int* out_loaded) {
             if (store.DeserializeLevelJson(payload) && out_loaded) {
                 *out_loaded = 1;
             }
-            return DuplicateString(clean);
+            return DuplicateCString(clean);
         }
         store.ResetLevel();
         return nullptr;
@@ -351,13 +447,11 @@ char* dequake_rpg_extract_level_json(const char* in_json, int* out_loaded) {
 }
 
 int dequake_rpg_save_campaign_file(const char* base_save_filename) {
-    if (!base_save_filename || base_save_filename[0] == '\0') {
-        return 0;
-    }
+    if (!base_save_filename || base_save_filename[0] == '\0') return 0;
     try {
         const std::string payload = dequake::rpg::RpgStateStore::Global().SerializeCampaignJson();
         return dequake::rpg::RpgStateStore::SaveSidecarFile(
-                   std::filesystem::u8path(base_save_filename), payload) ? 1 : 0;
+                   PathFromUtf8(base_save_filename), payload) ? 1 : 0;
     } catch (...) {
         return 0;
     }
@@ -371,8 +465,7 @@ int dequake_rpg_load_campaign_file(const char* base_save_filename) {
             return 0;
         }
         std::string payload;
-        if (!dequake::rpg::RpgStateStore::LoadSidecarFile(
-                std::filesystem::u8path(base_save_filename), payload)) {
+        if (!dequake::rpg::RpgStateStore::LoadSidecarFile(PathFromUtf8(base_save_filename), payload)) {
             store.ResetCampaign();
             return 0;
         }
@@ -383,13 +476,11 @@ int dequake_rpg_load_campaign_file(const char* base_save_filename) {
 }
 
 int dequake_rpg_save_level_file(const char* base_save_filename) {
-    if (!base_save_filename || base_save_filename[0] == '\0') {
-        return 0;
-    }
+    if (!base_save_filename || base_save_filename[0] == '\0') return 0;
     try {
         const std::string payload = dequake::rpg::RpgStateStore::Global().SerializeLevelJson();
         return dequake::rpg::RpgStateStore::SaveSidecarFile(
-                   std::filesystem::u8path(base_save_filename), payload) ? 1 : 0;
+                   PathFromUtf8(base_save_filename), payload) ? 1 : 0;
     } catch (...) {
         return 0;
     }
@@ -403,8 +494,7 @@ int dequake_rpg_load_level_file(const char* base_save_filename) {
             return 0;
         }
         std::string payload;
-        if (!dequake::rpg::RpgStateStore::LoadSidecarFile(
-                std::filesystem::u8path(base_save_filename), payload)) {
+        if (!dequake::rpg::RpgStateStore::LoadSidecarFile(PathFromUtf8(base_save_filename), payload)) {
             store.ResetLevel();
             return 0;
         }
@@ -418,21 +508,36 @@ int dequake_rpg_journal_page_count(void) {
     return dequake::rpg::RpgStateStore::kJournalPageCount;
 }
 
-size_t dequake_rpg_build_journal_layout(int page, int bg_kind, char* out_buf, size_t out_buf_size) {
+size_t dequake_rpg_build_journal_layout(
+    int page,
+    int bg_kind,
+    const DequakeMissionInfo* mission,
+    char* out_buf,
+    size_t out_buf_size) {
     if (!out_buf || out_buf_size == 0) {
         return 0;
     }
     out_buf[0] = '\0';
     try {
+        dequake::rpg::RpgMissionInfo cpp_mission;
+        const dequake::rpg::RpgMissionInfo* mission_ptr = nullptr;
+        if (mission) {
+            cpp_mission.map_title = mission->map_title;
+            cpp_mission.help_message_1 = mission->help_message_1;
+            cpp_mission.help_message_2 = mission->help_message_2;
+            cpp_mission.killed_monsters = mission->killed_monsters;
+            cpp_mission.total_monsters = mission->total_monsters;
+            cpp_mission.found_secrets = mission->found_secrets;
+            cpp_mission.total_secrets = mission->total_secrets;
+            mission_ptr = &cpp_mission;
+        }
         const std::string layout =
-            dequake::rpg::RpgStateStore::Global().BuildQuake2JournalLayout(page, bg_kind);
+            dequake::rpg::RpgStateStore::Global().BuildQuake2JournalLayout(page, bg_kind, mission_ptr);
         if (layout.empty()) {
             return 0;
         }
-        const std::size_t n = std::min(layout.size(), out_buf_size - 1U);
-        std::memcpy(out_buf, layout.data(), n);
-        out_buf[n] = '\0';
-        return n;
+        CopyTruncated(out_buf, out_buf_size, layout);
+        return std::min(layout.size(), out_buf_size - 1U);
     } catch (...) {
         return 0;
     }
@@ -440,8 +545,7 @@ size_t dequake_rpg_build_journal_layout(int page, int bg_kind, char* out_buf, si
 
 char* dequake_rpg_format_status(void) {
     try {
-        const std::string report = dequake::rpg::RpgStateStore::Global().FormatStatusReport();
-        return DuplicateString(report);
+        return DuplicateCString(dequake::rpg::RpgStateStore::Global().FormatStatusReport());
     } catch (...) {
         return nullptr;
     }

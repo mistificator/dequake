@@ -62,7 +62,21 @@ typedef struct DequakeEntityDirective {
     int has_provoked;
     int32_t skinnum;           /* Номер скина (из ключа skin или RpgStateStore) */
     int has_skinnum;
+    int32_t ai_flags;          /* Битовая маска DEQ_AI_FLAG_* (dequake_ai_flags) */
+    int has_ai_flags;
 } DequakeEntityDirective;
+
+/* Точечный сферический триггер контекстной фразы напарника на участке карты */
+typedef struct DequakeBanterZone {
+    char zone_id[64];          /* targetname или авто-ID зоны (для однократного срабатывания через flag) */
+    float origin[3];
+    float radius;
+    char npc_id[64];           /* Какой напарник должен быть рядом (пусто -> любой из отряда) */
+    char text[192];            /* Фраза в HUD (поддерживает {player_name}, {g:m|f}) */
+    char sound[128];           /* Опциональный звук озвучки */
+    char set_node[64];         /* Опциональное переключение dialogue_node у напарника */
+    char condition[160];       /* Опциональное условие RpgStateStore (dequake_spawn_if) */
+} DequakeBanterZone;
 
 typedef struct DequakePatchResult {
     int patch_found;
@@ -80,6 +94,8 @@ typedef struct DequakePatchResult {
     size_t skipped_by_rpg_count;
     DequakeEntityDirective* directives;
     size_t directive_count;
+    DequakeBanterZone* banter_zones;
+    size_t banter_zone_count;
 } DequakePatchResult;
 
 int dequake_patch_entities(

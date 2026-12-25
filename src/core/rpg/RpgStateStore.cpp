@@ -1,14 +1,12 @@
 #include "rpg/RpgStateStore.hpp"
 #include "patches/PatchKeys.h"
+#include "util/ParseUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <fstream>
 #include <sstream>
-#include <utility>
-#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -30,152 +28,61 @@ const char* QuestStatusName(RpgQuestStatus st) noexcept {
     }
 }
 
-const char* QuestStatusTag(RpgQuestStatus st) noexcept {
-    switch (st) {
-    case RpgQuestStatus::Active:    return "[ACT]";
-    case RpgQuestStatus::Completed: return "[OK]";
-    case RpgQuestStatus::Failed:    return "[FAIL]";
-    case RpgQuestStatus::Inactive:
-    default:                        return "[--]";
-    }
-}
-
-int QuestStatusSortOrder(RpgQuestStatus st) noexcept {
-    switch (st) {
-    case RpgQuestStatus::Active:    return 0;
-    case RpgQuestStatus::Completed: return 1;
-    case RpgQuestStatus::Failed:    return 2;
-    case RpgQuestStatus::Inactive:
-    default:                        return 3;
-    }
-}
-
-RpgQuestStatus ParseQuestStatus(std::string_view raw) noexcept {
-    const std::string lower = util::ToLowerTrimmed(raw);
+RpgQuestStatus ParseQuestStatusName(std::string_view sv) noexcept {
+    const std::string lower = util::ToLowerTrimmed(sv);
     if (lower == "active" || lower == "1")    return RpgQuestStatus::Active;
     if (lower == "completed" || lower == "2") return RpgQuestStatus::Completed;
     if (lower == "failed" || lower == "3")    return RpgQuestStatus::Failed;
     return RpgQuestStatus::Inactive;
 }
 
-std::string SanitizeLayoutText(std::string_view raw, std::size_t max_chars) {
-    std::string out;
-    out.reserve(std::min(raw.size(), max_chars));
-    for (unsigned char c : raw) {
-        if (out.size() >= max_chars) {
-            break;
-        }
-        if (c == '"') {
-            out.push_back('\'');
-        } else if (c == '\r' || c == '\n' || c == '\t') {
-            out.push_back(' ');
-        } else if (c >= 32) {
-            out.push_back(static_cast<char>(c));
-        }
+const char* DispositionName(int disp) noexcept {
+    switch (disp) {
+    case DEQUAKE_DISP_PASSIVE:  return "passive";
+    case DEQUAKE_DISP_NEUTRAL:  return "neutral";
+    case DEQUAKE_DISP_FRIENDLY: return "friendly";
+    case DEQUAKE_DISP_HOSTILE:  return "hostile";
+    case DEQUAKE_DISP_DEFAULT:
+    default:                    return "default";
     }
-    return out;
 }
 
-nlohmann::json RangeToJson(const DequakeAnimRange& r) {
-    return nlohmann::json{
-        { "first", r.first },
-        { "last", r.last },
-        { "step_ms", r.step_ms }
-    };
+int ParseDispositionToken(std::string_view sv) noexcept {
+    const std::string lower = util::ToLowerTrimmed(sv);
+    if (lower == "passive")  return DEQUAKE_DISP_PASSIVE;
+    if (lower == "neutral")  return DEQUAKE_DISP_NEUTRAL;
+    if (lower == "friendly") return DEQUAKE_DISP_FRIENDLY;
+    if (lower == "hostile")  return DEQUAKE_DISP_HOSTILE;
+    return DEQUAKE_DISP_DEFAULT;
 }
 
-DequakeAnimRange RangeFromJson(const nlohmann::json& j) {
-    DequakeAnimRange r{};
-    if (j.is_object()) {
-        r.first = j.value("first", 0);
-        r.last = j.value("last", 0);
-        r.step_ms = j.value("step_ms", 100);
-    }
-    return r;
+std::filesystem::path MakeSidecarPath(const std::filesystem::path& base_save_path) {
+    auto p = base_save_path;
+    p += DEQ_RPG_SIDECAR_SUFFIX;
+    return p;
 }
 
-nlohmann::json LayoutToJson(const DequakeActorAnimLayout& lay) {
-    nlohmann::json pain_arr = nlohmann::json::array();
-    const int pcnt = std::clamp(lay.pain_count, 0, 3);
-    for (int i = 0; i < pcnt; ++i) {
-        pain_arr.push_back(RangeToJson(lay.pain[i]));
-    }
-    nlohmann::json death_arr = nlohmann::json::array();
-    const int dcnt = std::clamp(lay.death_count, 0, 3);
-    for (int i = 0; i < dcnt; ++i) {
-        death_arr.push_back(RangeToJson(lay.death[i]));
-    }
-
-    return nlohmann::json{
-        { "is_custom", lay.is_custom != 0 },
-        { "stand", RangeToJson(lay.stand) },
-        { "walk", RangeToJson(lay.walk) },
-        { "has_real_walk", lay.has_real_walk != 0 },
-        { "run", RangeToJson(lay.run) },
-        { "attack", RangeToJson(lay.attack) },
-        { "attack_fire_frame", lay.attack_fire_frame },
-        { "pain", std::move(pain_arr) },
-        { "death", std::move(death_arr) }
-    };
-}
-
-DequakeActorAnimLayout LayoutFromJson(const nlohmann::json& j) {
-    DequakeActorAnimLayout lay{};
-    if (!j.is_object()) {
-        return lay;
-    }
-    lay.is_custom = j.value("is_custom", false) ? 1 : 0;
-    if (j.contains("stand"))  lay.stand  = RangeFromJson(j["stand"]);
-    if (j.contains("walk"))   lay.walk   = RangeFromJson(j["walk"]);
-    lay.has_real_walk = j.value("has_real_walk", false) ? 1 : 0;
-    if (j.contains("run"))    lay.run    = RangeFromJson(j["run"]);
-    if (j.contains("attack")) lay.attack = RangeFromJson(j["attack"]);
-    lay.attack_fire_frame = j.value("attack_fire_frame", -1);
-
-    if (j.contains("pain") && j["pain"].is_array()) {
-        for (const auto& item : j["pain"]) {
-            if (lay.pain_count >= 3) break;
-            lay.pain[lay.pain_count++] = RangeFromJson(item);
-        }
-    }
-    if (j.contains("death") && j["death"].is_array()) {
-        for (const auto& item : j["death"]) {
-            if (lay.death_count >= 3) break;
-            lay.death[lay.death_count++] = RangeFromJson(item);
-        }
-    }
-    return lay;
-}
-
-std::filesystem::path BuildSidecarPath(const std::filesystem::path& base_save_path) {
-    std::filesystem::path out = base_save_path;
-    out += DEQ_RPG_SIDECAR_SUFFIX;
-    return out;
-}
-
-class ConditionEvaluator {
+class ConditionParser {
 public:
-    ConditionEvaluator(std::string_view src, const RpgStateStore& store)
-        : src_(src), store_(store) {}
+    ConditionParser(std::string_view expr, const RpgStateStore& store)
+        : s_(expr), store_(store) {}
 
-    bool Eval() {
+    bool Parse() {
         SkipWs();
-        if (pos_ >= src_.size()) {
-            return true;
-        }
+        if (pos_ >= s_.size()) return true;
         return ParseOr();
     }
 
 private:
     void SkipWs() noexcept {
-        while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) {
             ++pos_;
         }
     }
 
     bool Match(std::string_view lit) noexcept {
         SkipWs();
-        if (src_.substr(pos_).starts_with(lit)) {
+        if (s_.substr(pos_, lit.size()) == lit) {
             pos_ += lit.size();
             return true;
         }
@@ -201,112 +108,149 @@ private:
     }
 
     bool ParseUnary() {
-        SkipWs();
-        if (pos_ < src_.size() && src_[pos_] == '!') {
-            ++pos_;
+        if (Match("!")) {
             return !ParseUnary();
         }
         if (Match("(")) {
-            const bool val = ParseOr();
+            const bool inner = ParseOr();
             Match(")");
-            return val;
+            return inner;
         }
         return ParseComparison();
     }
 
-    std::string_view ReadAtomToken() noexcept {
+    std::string ReadToken() {
         SkipWs();
         const std::size_t start = pos_;
-        if (pos_ < src_.size() && (src_[pos_] == '-' || src_[pos_] == '+')) {
-            ++pos_;
-        }
-        while (pos_ < src_.size()) {
-            const unsigned char c = static_cast<unsigned char>(src_[pos_]);
-            if (std::isalnum(c) || c == '_' || c == ':' || c == '.' || c == '/') {
+        while (pos_ < s_.size()) {
+            const unsigned char c = static_cast<unsigned char>(s_[pos_]);
+            if (std::isalnum(c) || c == '_' || c == ':' || c == '-' || c == '.') {
                 ++pos_;
             } else {
                 break;
             }
         }
-        return src_.substr(start, pos_ - start);
+        return std::string(s_.substr(start, pos_ - start));
     }
 
-    bool ParseComparison() {
-        const std::string_view lhs_tok = ReadAtomToken();
-        if (lhs_tok.empty()) {
-            return false;
+    bool ResolveAtom(std::string_view token, std::int32_t& out_num, std::string& out_str) const {
+        const std::string lower = util::ToLowerTrimmed(token);
+        out_num = 0;
+        out_str.clear();
+
+        if (lower == "true")         { out_num = 1; return true; }
+        if (lower == "false")        { out_num = 0; return true; }
+        if (lower == "hero_created") { out_num = store_.IsHeroCreated() ? 1 : 0; return true; }
+
+        if (lower.starts_with("flag:")) {
+            out_num = store_.GetFlag(lower.substr(5U)) ? 1 : 0;
+            return true;
         }
-        const std::int32_t lhs = Resolve(lhs_tok);
-
-        if (Match("==")) return lhs == Resolve(ReadAtomToken());
-        if (Match("!=")) return lhs != Resolve(ReadAtomToken());
-        if (Match(">=")) return lhs >= Resolve(ReadAtomToken());
-        if (Match("<=")) return lhs <= Resolve(ReadAtomToken());
-        if (Match(">"))  return lhs >  Resolve(ReadAtomToken());
-        if (Match("<"))  return lhs <  Resolve(ReadAtomToken());
-
-        return lhs != 0;
-    }
-
-    std::int32_t Resolve(std::string_view tok) const {
-        if (tok.empty()) {
-            return 0;
+        if (lower.starts_with("var:")) {
+            out_num = store_.GetVar(lower.substr(4U));
+            return true;
         }
-        std::int32_t parsed = 0;
-        const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), parsed);
-        if (ec == std::errc{} && ptr == tok.data() + tok.size()) {
-            return parsed;
+        if (lower.starts_with("item:")) {
+            out_num = store_.GetItemCount(lower.substr(5U));
+            return true;
         }
-
-        const std::string lower = util::ToLowerAscii(tok);
-        if (lower == "true")  return 1;
-        if (lower == "false") return 0;
-
-        if (lower.starts_with("flag:"))         return store_.GetFlag(lower.substr(5U)) ? 1 : 0;
-        if (lower.starts_with("var:"))          return store_.GetVar(lower.substr(4U));
-        if (lower.starts_with("item:"))         return store_.GetItemCount(lower.substr(5U));
         if (lower.starts_with("quest:")) {
             const auto* q = store_.FindQuest(lower.substr(6U));
-            return q ? q->stage : 0;
+            out_num = q ? q->stage : 0;
+            return true;
         }
         if (lower.starts_with("quest_status:")) {
             const auto* q = store_.FindQuest(lower.substr(13U));
-            return q ? static_cast<std::int32_t>(q->status) : 0;
+            const auto st = q ? q->status : RpgQuestStatus::Inactive;
+            out_num = static_cast<std::int32_t>(st);
+            out_str = QuestStatusName(st);
+            return true;
         }
         if (lower.starts_with("npc_dead:")) {
             const auto* n = store_.FindNpc(lower.substr(9U));
-            return (n && n->dead) ? 1 : 0;
+            out_num = (n && n->dead) ? 1 : 0;
+            return true;
         }
         if (lower.starts_with("npc_disp:")) {
             const auto* n = store_.FindNpc(lower.substr(9U));
-            return (n && n->has_disposition) ? static_cast<std::int32_t>(n->disposition) : DEQUAKE_DISP_DEFAULT;
+            const int d = (n && n->has_disposition) ? n->disposition : DEQUAKE_DISP_DEFAULT;
+            out_num = d;
+            out_str = DispositionName(d);
+            return true;
+        }
+        if (lower.starts_with("in_squad:")) {
+            out_num = store_.IsInSquad(lower.substr(9U)) ? 1 : 0;
+            return true;
+        }
+        if (lower.starts_with("hero_gender:")) {
+            const std::string want = lower.substr(12U);
+            const bool is_female = (store_.Hero().gender == RpgHeroGender::Female);
+            out_num = ((want == "female" || want == "f") ? is_female : !is_female) ? 1 : 0;
+            return true;
         }
 
-        if (const auto it = store_.Vars().find(lower); it != store_.Vars().end()) {
-            return it->second;
-        }
-        if (const auto it = store_.Flags().find(lower); it != store_.Flags().end()) {
-            return it->second ? 1 : 0;
-        }
-        if (const auto it = store_.Inventory().find(lower); it != store_.Inventory().end()) {
-            return it->second;
-        }
-        if (const auto* q = store_.FindQuest(lower)) {
-            return q->stage;
+        if (const auto parsed = util::ParseIntExact(lower)) {
+            out_num = static_cast<std::int32_t>(*parsed);
+            return true;
         }
 
-        if (lower == "default" || lower == "inactive") return 0;
-        if (lower == "hostile" || lower == "active")   return 1;
-        if (lower == "passive" || lower == "completed") return 2;
-        if (lower == "neutral" || lower == "failed")   return 3;
-        if (lower == "friendly")                       return 4;
-
-        return 0;
+        out_str = lower;
+        out_num = store_.GetFlag(lower) ? 1 : 0;
+        return false;
     }
 
-    std::string_view src_;
-    std::size_t pos_ = 0;
+    bool ParseComparison() {
+        const std::string lhs_tok = ReadToken();
+        if (lhs_tok.empty()) return false;
+
+        std::int32_t lhs_num = 0;
+        std::string lhs_str;
+        ResolveAtom(lhs_tok, lhs_num, lhs_str);
+
+        enum class Op { None, Eq, Ne, Ge, Le, Gt, Lt };
+        Op op = Op::None;
+        if (Match("=="))      op = Op::Eq;
+        else if (Match("!=")) op = Op::Ne;
+        else if (Match(">=")) op = Op::Ge;
+        else if (Match("<=")) op = Op::Le;
+        else if (Match(">"))  op = Op::Gt;
+        else if (Match("<"))  op = Op::Lt;
+
+        if (op == Op::None) {
+            return lhs_num != 0;
+        }
+
+        const std::string rhs_tok = ReadToken();
+        std::int32_t rhs_num = 0;
+        std::string rhs_str;
+        const bool rhs_resolved_num = ResolveAtom(rhs_tok, rhs_num, rhs_str);
+
+        if (!lhs_str.empty() && !rhs_resolved_num) {
+            const std::string rlow = util::ToLowerTrimmed(rhs_tok);
+            if (op == Op::Eq) return lhs_str == rlow;
+            if (op == Op::Ne) return lhs_str != rlow;
+        }
+
+        if (!rhs_resolved_num && lhs_tok.starts_with("quest_status:")) {
+            rhs_num = static_cast<std::int32_t>(ParseQuestStatusName(rhs_tok));
+        } else if (!rhs_resolved_num && lhs_tok.starts_with("npc_disp:")) {
+            rhs_num = ParseDispositionToken(rhs_tok);
+        }
+
+        switch (op) {
+        case Op::Eq: return lhs_num == rhs_num;
+        case Op::Ne: return lhs_num != rhs_num;
+        case Op::Ge: return lhs_num >= rhs_num;
+        case Op::Le: return lhs_num <= rhs_num;
+        case Op::Gt: return lhs_num > rhs_num;
+        case Op::Lt: return lhs_num < rhs_num;
+        default:     return lhs_num != 0;
+        }
+    }
+
+    std::string_view s_;
     const RpgStateStore& store_;
+    std::size_t pos_ = 0;
 };
 
 } // namespace
@@ -317,81 +261,218 @@ RpgStateStore& RpgStateStore::Global() {
 }
 
 void RpgStateStore::ResetCampaign() {
+    hero_ = RpgHeroProfile{};
+    squad_members_.clear();
     flags_.clear();
     vars_.clear();
     inventory_.clear();
     quests_.clear();
     named_npcs_.clear();
-    ResetLevel();
-}
-
-void RpgStateStore::ResetLevel() {
     current_map_.clear();
     level_snapshots_.clear();
 }
 
-void RpgStateStore::SetFlag(std::string_view name, bool value) {
-    const std::string key = NormalizeKey(name);
-    if (!key.empty()) {
-        flags_[key] = value;
+void RpgStateStore::ResetLevel() {
+    level_snapshots_.clear();
+}
+
+void RpgStateStore::SetHeroProfile(
+    RpgHeroGender gender,
+    std::string_view name,
+    std::string_view model_skin,
+    bool mark_created) {
+    hero_.gender = gender;
+    const std::string_view trimmed_name = util::TrimAscii(name);
+    if (!trimmed_name.empty()) {
+        hero_.name.assign(trimmed_name);
     }
+    const std::string_view trimmed_skin = util::TrimAscii(model_skin);
+    if (!trimmed_skin.empty()) {
+        hero_.model_skin.assign(trimmed_skin);
+    } else {
+        hero_.model_skin = (gender == RpgHeroGender::Female) ? "female/athena" : "male/grunt";
+    }
+    if (mark_created) {
+        hero_.created = true;
+        SetFlag("hero_created", true);
+    }
+}
+
+void RpgStateStore::SetHeroName(std::string_view name) {
+    const std::string_view trimmed = util::TrimAscii(name);
+    if (!trimmed.empty()) {
+        hero_.name.assign(trimmed);
+    }
+}
+
+std::string RpgStateStore::ExpandTextTemplates(std::string_view text) const {
+    if (text.find('{') == std::string_view::npos) {
+        return std::string(text);
+    }
+
+    std::string out;
+    out.reserve(text.size() + 16U);
+
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t open = text.find('{', pos);
+        if (open == std::string_view::npos) {
+            out.append(text.substr(pos));
+            break;
+        }
+        out.append(text.substr(pos, open - pos));
+
+        const std::size_t close = text.find('}', open + 1U);
+        if (close == std::string_view::npos) {
+            out.append(text.substr(open));
+            break;
+        }
+
+        const std::string_view token = text.substr(open + 1U, close - open - 1U);
+        const std::string lower = util::ToLowerTrimmed(token);
+
+        if (lower == "player_name" || lower == "hero_name") {
+            out.append(hero_.name.empty() ? std::string("Marine") : hero_.name);
+        } else if (token.size() >= 3U && (token[0] == 'g' || token[0] == 'G') && token[1] == ':') {
+            const std::string_view forms = token.substr(2U);
+            const std::size_t bar = forms.find('|');
+            if (bar != std::string_view::npos) {
+                const std::string_view male_form = forms.substr(0, bar);
+                const std::string_view female_form = forms.substr(bar + 1U);
+                out.append(hero_.gender == RpgHeroGender::Female ? female_form : male_form);
+            } else {
+                out.append(forms);
+            }
+        } else if (lower.starts_with("var:")) {
+            out.append(std::to_string(GetVar(lower.substr(4U))));
+        } else if (lower.starts_with("item:")) {
+            out.append(std::to_string(GetItemCount(lower.substr(5U))));
+        } else {
+            out.push_back('{');
+            out.append(token);
+            out.push_back('}');
+        }
+
+        pos = close + 1U;
+    }
+
+    return out;
+}
+
+void RpgStateStore::AddOrUpdateSquadMember(const RpgSquadMember& member) {
+    const std::string key = NormalizeKey(member.npc_id);
+    if (key.empty()) return;
+
+    RpgSquadMember normalized = member;
+    normalized.npc_id = key;
+    if (normalized.display_name.empty()) {
+        normalized.display_name = key;
+    }
+
+    for (auto& existing : squad_members_) {
+        if (existing.npc_id == key) {
+            existing = std::move(normalized);
+            return;
+        }
+    }
+    squad_members_.push_back(std::move(normalized));
+}
+
+bool RpgStateStore::RemoveSquadMember(std::string_view npc_id) {
+    const std::string key = NormalizeKey(npc_id);
+    if (key.empty()) return false;
+    const auto old_size = squad_members_.size();
+    squad_members_.erase(
+        std::remove_if(squad_members_.begin(), squad_members_.end(),
+                       [&](const RpgSquadMember& m) { return m.npc_id == key; }),
+        squad_members_.end());
+    return squad_members_.size() != old_size;
+}
+
+bool RpgStateStore::IsInSquad(std::string_view npc_id) const noexcept {
+    return FindSquadMember(npc_id) != nullptr;
+}
+
+RpgSquadMember* RpgStateStore::FindSquadMemberMut(std::string_view npc_id) noexcept {
+    const std::string key = NormalizeKey(npc_id);
+    for (auto& m : squad_members_) {
+        if (m.npc_id == key) return &m;
+    }
+    return nullptr;
+}
+
+const RpgSquadMember* RpgStateStore::FindSquadMember(std::string_view npc_id) const noexcept {
+    const std::string key = NormalizeKey(npc_id);
+    for (const auto& m : squad_members_) {
+        if (m.npc_id == key) return &m;
+    }
+    return nullptr;
+}
+
+void RpgStateStore::SetSquadOrderAll(RpgSquadOrder order) {
+    for (auto& m : squad_members_) {
+        m.order = order;
+    }
+}
+
+void RpgStateStore::SetSquadOrder(std::string_view npc_id, RpgSquadOrder order) {
+    if (auto* m = FindSquadMemberMut(npc_id)) {
+        m->order = order;
+    }
+}
+
+void RpgStateStore::SetFlag(std::string_view name, bool value) {
+    const std::string k = NormalizeKey(name);
+    if (!k.empty()) flags_[k] = value;
 }
 
 bool RpgStateStore::GetFlag(std::string_view name) const noexcept {
-    const std::string key = NormalizeKey(name);
-    const auto it = flags_.find(key);
-    return (it != flags_.end()) ? it->second : false;
+    const std::string k = NormalizeKey(name);
+    if (const auto it = flags_.find(k); it != flags_.end()) return it->second;
+    return false;
 }
 
 void RpgStateStore::SetVar(std::string_view name, std::int32_t value) {
-    const std::string key = NormalizeKey(name);
-    if (!key.empty()) {
-        vars_[key] = value;
-    }
+    const std::string k = NormalizeKey(name);
+    if (!k.empty()) vars_[k] = value;
 }
 
 std::int32_t RpgStateStore::AddVar(std::string_view name, std::int32_t delta) {
-    const std::string key = NormalizeKey(name);
-    if (key.empty()) {
-        return 0;
-    }
-    const std::int32_t next = GetVar(key) + delta;
-    vars_[key] = next;
+    const std::string k = NormalizeKey(name);
+    if (k.empty()) return 0;
+    const std::int32_t next = GetVar(k) + delta;
+    vars_[k] = next;
     return next;
 }
 
 std::int32_t RpgStateStore::GetVar(std::string_view name) const noexcept {
-    const std::string key = NormalizeKey(name);
-    const auto it = vars_.find(key);
-    return (it != vars_.end()) ? it->second : 0;
+    const std::string k = NormalizeKey(name);
+    if (const auto it = vars_.find(k); it != vars_.end()) return it->second;
+    return 0;
 }
 
 void RpgStateStore::SetItemCount(std::string_view item_id, std::int32_t count) {
-    const std::string key = NormalizeKey(item_id);
-    if (key.empty()) {
-        return;
-    }
+    const std::string k = NormalizeKey(item_id);
+    if (k.empty()) return;
     if (count <= 0) {
-        inventory_.erase(key);
+        inventory_.erase(k);
     } else {
-        inventory_[key] = count;
+        inventory_[k] = count;
     }
 }
 
 std::int32_t RpgStateStore::AddItem(std::string_view item_id, std::int32_t delta) {
-    const std::string key = NormalizeKey(item_id);
-    if (key.empty()) {
-        return 0;
-    }
-    const std::int32_t next = std::max<std::int32_t>(0, GetItemCount(key) + delta);
-    SetItemCount(key, next);
+    const std::string k = NormalizeKey(item_id);
+    if (k.empty()) return 0;
+    const std::int32_t next = std::max<std::int32_t>(0, GetItemCount(k) + delta);
+    SetItemCount(k, next);
     return next;
 }
 
 std::int32_t RpgStateStore::GetItemCount(std::string_view item_id) const noexcept {
-    const std::string key = NormalizeKey(item_id);
-    const auto it = inventory_.find(key);
-    return (it != inventory_.end()) ? it->second : 0;
+    const std::string k = NormalizeKey(item_id);
+    if (const auto it = inventory_.find(k); it != inventory_.end()) return it->second;
+    return 0;
 }
 
 void RpgStateStore::SetQuest(
@@ -400,92 +481,83 @@ void RpgStateStore::SetQuest(
     RpgQuestStatus status,
     std::string_view title,
     std::string_view summary) {
-    const std::string key = NormalizeKey(quest_id);
-    if (key.empty()) {
-        return;
-    }
-    auto& q = quests_[key];
-    q.id = key;
+    const std::string k = NormalizeKey(quest_id);
+    if (k.empty()) return;
+    auto& q = quests_[k];
+    q.id = k;
     q.stage = stage;
     q.status = status;
-    if (!title.empty()) {
-        q.title.assign(title);
-    } else if (q.title.empty()) {
-        q.title = key;
-    }
-    if (!summary.empty()) {
-        q.summary.assign(summary);
-    }
+    if (!title.empty())   q.title = std::string(title);
+    if (!summary.empty()) q.summary = std::string(summary);
 }
 
 const RpgQuestEntry* RpgStateStore::FindQuest(std::string_view quest_id) const noexcept {
-    const std::string key = NormalizeKey(quest_id);
-    const auto it = quests_.find(key);
-    return (it != quests_.end()) ? &it->second : nullptr;
+    const std::string k = NormalizeKey(quest_id);
+    if (const auto it = quests_.find(k); it != quests_.end()) return &it->second;
+    return nullptr;
 }
 
 RpgNamedNpcState& RpgStateStore::GetOrCreateNpc(std::string_view npc_id) {
-    const std::string key = NormalizeKey(npc_id);
-    auto& st = named_npcs_[key];
-    if (st.npc_id.empty()) {
-        st.npc_id = key;
-    }
+    const std::string k = NormalizeKey(npc_id);
+    auto& st = named_npcs_[k];
+    if (st.npc_id.empty()) st.npc_id = k;
     return st;
 }
 
 void RpgStateStore::SetNpcDisposition(std::string_view npc_id, int disposition) {
-    if (NormalizeKey(npc_id).empty()) return;
+    if (npc_id.empty()) return;
     auto& st = GetOrCreateNpc(npc_id);
     st.disposition = disposition;
     st.has_disposition = true;
 }
 
 void RpgStateStore::SetNpcImmortal(std::string_view npc_id, bool immortal) {
-    if (NormalizeKey(npc_id).empty()) return;
+    if (npc_id.empty()) return;
     auto& st = GetOrCreateNpc(npc_id);
     st.immortal = immortal;
     st.has_immortal = true;
 }
 
 void RpgStateStore::SetNpcDead(std::string_view npc_id, bool dead) {
-    if (NormalizeKey(npc_id).empty()) return;
+    if (npc_id.empty()) return;
     GetOrCreateNpc(npc_id).dead = dead;
 }
 
 void RpgStateStore::SetNpcProvoked(std::string_view npc_id, bool provoked) {
-    if (NormalizeKey(npc_id).empty()) return;
+    if (npc_id.empty()) return;
     GetOrCreateNpc(npc_id).provoked = provoked;
 }
 
 void RpgStateStore::SetNpcSkinnum(std::string_view npc_id, std::int32_t skinnum) {
-    if (NormalizeKey(npc_id).empty()) return;
+    if (npc_id.empty()) return;
     auto& st = GetOrCreateNpc(npc_id);
     st.skinnum = skinnum;
     st.has_skinnum = true;
 }
 
 void RpgStateStore::SetNpcDialogueNode(std::string_view npc_id, std::string_view node_id) {
-    if (NormalizeKey(npc_id).empty()) return;
-    GetOrCreateNpc(npc_id).dialogue_node.assign(node_id);
+    if (npc_id.empty()) return;
+    const std::string norm = NormalizeKey(node_id);
+    GetOrCreateNpc(npc_id).dialogue_node = norm;
+    if (auto* sq = FindSquadMemberMut(npc_id)) {
+        sq->dialogue_node = norm;
+    }
 }
 
 const RpgNamedNpcState* RpgStateStore::FindNpc(std::string_view npc_id) const noexcept {
-    const std::string key = NormalizeKey(npc_id);
-    const auto it = named_npcs_.find(key);
-    return (it != named_npcs_.end()) ? &it->second : nullptr;
+    const std::string k = NormalizeKey(npc_id);
+    if (const auto it = named_npcs_.find(k); it != named_npcs_.end()) return &it->second;
+    return nullptr;
 }
 
 bool RpgStateStore::EvaluateCondition(std::string_view expr) const {
-    const std::string_view trimmed = util::TrimAscii(expr);
-    if (trimmed.empty()) {
-        return true;
-    }
-    ConditionEvaluator ev(trimmed, *this);
-    return ev.Eval();
+    if (util::TrimAscii(expr).empty()) return true;
+    ConditionParser parser(expr, *this);
+    return parser.Parse();
 }
 
 void RpgStateStore::SetCurrentMap(std::string_view map_name) {
-    current_map_ = util::ToLowerTrimmed(map_name);
+    current_map_ = NormalizeKey(map_name);
 }
 
 void RpgStateStore::ClearLevelSnapshots() {
@@ -499,36 +571,66 @@ void RpgStateStore::PushLevelSnapshot(RpgLevelNpcSnapshot snapshot) {
 std::string RpgStateStore::SerializeCampaignJson() const {
     nlohmann::json root;
     root["schema_version"] = kSchemaVersion;
-    root["scope"] = "campaign";
+    root["hero"] = {
+        { "created", hero_.created },
+        { "gender", hero_.gender == RpgHeroGender::Female ? "female" : "male" },
+        { "name", hero_.name },
+        { "model_skin", hero_.model_skin }
+    };
+
+    nlohmann::json sq_arr = nlohmann::json::array();
+    for (const auto& m : squad_members_) {
+        sq_arr.push_back({
+            { "npc_id", m.npc_id },
+            { "display_name", m.display_name },
+            { "classname", m.classname },
+            { "player_skin", m.player_skin },
+            { "custom_model", m.custom_model },
+            { "model2", m.model2 },
+            { "skinnum", m.skinnum },
+            { "dialogue_id", m.dialogue_id },
+            { "dialogue_node", m.dialogue_node },
+            { "ai_flags", m.ai_flags },
+            { "health", m.health },
+            { "max_health", m.max_health },
+            { "armor", m.armor },
+            { "ammo", m.ammo },
+            { "order", static_cast<int>(m.order) },
+            { "downed", m.downed }
+        });
+    }
+    root["squad"] = std::move(sq_arr);
+
     root["flags"] = flags_;
     root["vars"] = vars_;
     root["inventory"] = inventory_;
 
-    nlohmann::json quests_obj = nlohmann::json::object();
+    nlohmann::json q_obj = nlohmann::json::object();
     for (const auto& [id, q] : quests_) {
-        quests_obj[id] = {
+        q_obj[id] = {
             { "title", q.title },
             { "summary", q.summary },
             { "stage", q.stage },
-            { "status", QuestStatusName(q.status) }
+            { "status", static_cast<int>(q.status) }
         };
     }
-    root["quests"] = std::move(quests_obj);
+    root["quests"] = std::move(q_obj);
 
-    nlohmann::json npcs_obj = nlohmann::json::object();
+    nlohmann::json npc_obj = nlohmann::json::object();
     for (const auto& [id, n] : named_npcs_) {
-        nlohmann::json item = {
+        npc_obj[id] = {
+            { "disposition", n.disposition },
+            { "has_disposition", n.has_disposition },
+            { "immortal", n.immortal },
+            { "has_immortal", n.has_immortal },
             { "dead", n.dead },
-            { "provoked", n.provoked }
+            { "provoked", n.provoked },
+            { "skinnum", n.skinnum },
+            { "has_skinnum", n.has_skinnum },
+            { "dialogue_node", n.dialogue_node }
         };
-        if (n.has_disposition) item["disposition"] = n.disposition;
-        if (n.has_immortal)    item["immortal"] = n.immortal;
-        if (n.has_skinnum)     item["skinnum"] = n.skinnum;
-        if (!n.dialogue_node.empty()) item["dialogue_node"] = n.dialogue_node;
-        npcs_obj[id] = std::move(item);
     }
-    root["named_npcs"] = std::move(npcs_obj);
-
+    root["named_npcs"] = std::move(npc_obj);
     return root.dump();
 }
 
@@ -538,69 +640,86 @@ bool RpgStateStore::DeserializeCampaignJson(std::string_view json_text) {
         return false;
     }
 
-    flags_.clear();
-    vars_.clear();
-    inventory_.clear();
-    quests_.clear();
-    named_npcs_.clear();
+    ResetCampaign();
+
+    if (root.contains("hero") && root["hero"].is_object()) {
+        const auto& h = root["hero"];
+        hero_.created = h.value("created", false);
+        const std::string g = util::ToLowerTrimmed(h.value("gender", std::string("male")));
+        hero_.gender = (g == "female" || g == "f") ? RpgHeroGender::Female : RpgHeroGender::Male;
+        hero_.name = h.value("name", std::string("Bitterman"));
+        hero_.model_skin = h.value("model_skin", std::string("male/grunt"));
+    }
+
+    if (root.contains("squad") && root["squad"].is_array()) {
+        for (const auto& item : root["squad"]) {
+            if (!item.is_object()) continue;
+            RpgSquadMember m;
+            m.npc_id = NormalizeKey(item.value("npc_id", std::string{}));
+            if (m.npc_id.empty()) continue;
+            m.display_name = item.value("display_name", m.npc_id);
+            m.classname = item.value("classname", std::string(DEQ_CLASS_MISC_ACTOR));
+            m.player_skin = item.value("player_skin", std::string{});
+            m.custom_model = item.value("custom_model", std::string{});
+            m.model2 = item.value("model2", std::string{});
+            m.skinnum = item.value("skinnum", 0);
+            m.dialogue_id = item.value("dialogue_id", std::string{});
+            m.dialogue_node = item.value("dialogue_node", std::string{});
+            m.ai_flags = item.value("ai_flags", 0);
+            m.health = item.value("health", 100);
+            m.max_health = item.value("max_health", 100);
+            m.armor = item.value("armor", 0);
+            m.ammo = item.value("ammo", 80);
+            m.order = static_cast<RpgSquadOrder>(std::clamp(item.value("order", 0), 0, 1));
+            m.downed = item.value("downed", false);
+            squad_members_.push_back(std::move(m));
+        }
+    }
 
     if (root.contains("flags") && root["flags"].is_object()) {
         for (const auto& [k, v] : root["flags"].items()) {
-            if (v.is_boolean()) {
-                flags_[NormalizeKey(k)] = v.get<bool>();
-            }
+            if (v.is_boolean()) flags_[NormalizeKey(k)] = v.get<bool>();
         }
     }
-
     if (root.contains("vars") && root["vars"].is_object()) {
         for (const auto& [k, v] : root["vars"].items()) {
-            if (v.is_number_integer()) {
-                vars_[NormalizeKey(k)] = v.get<std::int32_t>();
-            }
+            if (v.is_number_integer()) vars_[NormalizeKey(k)] = v.get<std::int32_t>();
         }
     }
-
     if (root.contains("inventory") && root["inventory"].is_object()) {
         for (const auto& [k, v] : root["inventory"].items()) {
-            if (v.is_number_integer() && v.get<std::int32_t>() > 0) {
-                inventory_[NormalizeKey(k)] = v.get<std::int32_t>();
+            if (v.is_number_integer()) {
+                const auto cnt = v.get<std::int32_t>();
+                if (cnt > 0) inventory_[NormalizeKey(k)] = cnt;
             }
         }
     }
-
     if (root.contains("quests") && root["quests"].is_object()) {
-        for (const auto& [k, v] : root["quests"].items()) {
-            if (!v.is_object()) continue;
+        for (const auto& [id, qj] : root["quests"].items()) {
+            if (!qj.is_object()) continue;
             RpgQuestEntry q;
-            q.id = NormalizeKey(k);
-            q.title = v.value("title", q.id);
-            q.summary = v.value("summary", std::string{});
-            q.stage = v.value("stage", 0);
-            q.status = ParseQuestStatus(v.value("status", std::string("inactive")));
+            q.id = NormalizeKey(id);
+            q.title = qj.value("title", std::string{});
+            q.summary = qj.value("summary", std::string{});
+            q.stage = qj.value("stage", 0);
+            q.status = static_cast<RpgQuestStatus>(std::clamp(qj.value("status", 0), 0, 3));
             quests_[q.id] = std::move(q);
         }
     }
-
     if (root.contains("named_npcs") && root["named_npcs"].is_object()) {
-        for (const auto& [k, v] : root["named_npcs"].items()) {
-            if (!v.is_object()) continue;
+        for (const auto& [id, nj] : root["named_npcs"].items()) {
+            if (!nj.is_object()) continue;
             RpgNamedNpcState n;
-            n.npc_id = NormalizeKey(k);
-            n.dead = v.value("dead", false);
-            n.provoked = v.value("provoked", false);
-            if (v.contains("disposition") && v["disposition"].is_number_integer()) {
-                n.disposition = v["disposition"].get<int>();
-                n.has_disposition = true;
-            }
-            if (v.contains("immortal") && v["immortal"].is_boolean()) {
-                n.immortal = v["immortal"].get<bool>();
-                n.has_immortal = true;
-            }
-            if (v.contains("skinnum") && v["skinnum"].is_number_integer()) {
-                n.skinnum = v["skinnum"].get<std::int32_t>();
-                n.has_skinnum = true;
-            }
-            n.dialogue_node = v.value("dialogue_node", std::string{});
+            n.npc_id = NormalizeKey(id);
+            n.disposition = nj.value("disposition", DEQUAKE_DISP_DEFAULT);
+            n.has_disposition = nj.value("has_disposition", false);
+            n.immortal = nj.value("immortal", false);
+            n.has_immortal = nj.value("has_immortal", false);
+            n.dead = nj.value("dead", false);
+            n.provoked = nj.value("provoked", false);
+            n.skinnum = nj.value("skinnum", 0);
+            n.has_skinnum = nj.value("has_skinnum", false);
+            n.dialogue_node = nj.value("dialogue_node", std::string{});
             named_npcs_[n.npc_id] = std::move(n);
         }
     }
@@ -611,35 +730,62 @@ bool RpgStateStore::DeserializeCampaignJson(std::string_view json_text) {
 std::string RpgStateStore::SerializeLevelJson() const {
     nlohmann::json root;
     root["schema_version"] = kSchemaVersion;
-    root["scope"] = "level";
     root["map"] = current_map_;
+
+    auto pack_range = [](const DequakeAnimRange& r) {
+        return nlohmann::json{ { "f", r.first }, { "l", r.last }, { "ms", r.step_ms } };
+    };
 
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& s : level_snapshots_) {
-        nlohmann::json item = {
+        nlohmann::json obj = {
             { "edict_num", s.edict_num },
+            { "npc_id", s.npc_id },
+            { "dialogue_id", s.dialogue_id },
+            { "dialogue_node", s.dialogue_node },
             { "disposition", s.disposition },
             { "immortal", s.immortal },
             { "provoked", s.provoked },
             { "last_health", s.last_health },
+            { "player_skin", s.player_skin },
+            { "custom_model", s.custom_model },
+            { "model2", s.model2 },
             { "skinnum", s.skinnum },
+            { "has_anim_layout", s.has_anim_layout },
             { "anim_enabled", s.anim_enabled },
             { "anim_state", s.anim_state },
             { "anim_frame", s.anim_frame },
             { "anim_end_frame", s.anim_end_frame },
-            { "anim_was_dead", s.anim_was_dead }
+            { "anim_was_dead", s.anim_was_dead },
+            { "ai_flags", s.ai_flags },
+            { "armor", s.armor },
+            { "ammo", s.ammo },
+            { "downed", s.downed }
         };
-        if (!s.npc_id.empty())        item["npc_id"] = s.npc_id;
-        if (!s.dialogue_id.empty())   item["dialogue_id"] = s.dialogue_id;
-        if (!s.dialogue_node.empty()) item["dialogue_node"] = s.dialogue_node;
-        if (!s.player_skin.empty())   item["player_skin"] = s.player_skin;
-        if (!s.custom_model.empty())  item["custom_model"] = s.custom_model;
-        if (!s.model2.empty())        item["model2"] = s.model2;
-        if (s.has_anim_layout)        item["anim_layout"] = LayoutToJson(s.anim_layout);
-        arr.push_back(std::move(item));
+        if (s.has_anim_layout) {
+            nlohmann::json pain_arr = nlohmann::json::array();
+            for (int i = 0; i < std::clamp(s.anim_layout.pain_count, 0, 3); ++i) {
+                pain_arr.push_back(pack_range(s.anim_layout.pain[i]));
+            }
+            nlohmann::json death_arr = nlohmann::json::array();
+            for (int i = 0; i < std::clamp(s.anim_layout.death_count, 0, 3); ++i) {
+                death_arr.push_back(pack_range(s.anim_layout.death[i]));
+            }
+            obj["anim_layout"] = {
+                { "is_custom", s.anim_layout.is_custom },
+                { "stand", pack_range(s.anim_layout.stand) },
+                { "walk", pack_range(s.anim_layout.walk) },
+                { "has_real_walk", s.anim_layout.has_real_walk },
+                { "run", pack_range(s.anim_layout.run) },
+                { "attack", pack_range(s.anim_layout.attack) },
+                { "attack_fire_frame", s.anim_layout.attack_fire_frame },
+                { "pain", std::move(pain_arr) },
+                { "death", std::move(death_arr) }
+            };
+        }
+        arr.push_back(std::move(obj));
     }
-    root["npcs"] = std::move(arr);
-
+    root["snapshots"] = std::move(arr);
     return root.dump();
 }
 
@@ -649,19 +795,27 @@ bool RpgStateStore::DeserializeLevelJson(std::string_view json_text) {
         return false;
     }
 
-    current_map_ = root.value("map", std::string{});
     level_snapshots_.clear();
+    current_map_ = root.value("map", std::string{});
 
-    if (root.contains("npcs") && root["npcs"].is_array()) {
-        level_snapshots_.reserve(root["npcs"].size());
-        for (const auto& item : root["npcs"]) {
+    auto unpack_range = [](const nlohmann::json& j, const char* key, DequakeAnimRange& dst) {
+        if (j.contains(key) && j[key].is_object()) {
+            dst.first = j[key].value("f", 0);
+            dst.last = j[key].value("l", 0);
+            dst.step_ms = j[key].value("ms", 100);
+        }
+    };
+
+    if (root.contains("snapshots") && root["snapshots"].is_array()) {
+        for (const auto& item : root["snapshots"]) {
             if (!item.is_object()) continue;
             RpgLevelNpcSnapshot s;
             s.edict_num = item.value("edict_num", 0);
+            if (s.edict_num <= 0) continue;
             s.npc_id = item.value("npc_id", std::string{});
             s.dialogue_id = item.value("dialogue_id", std::string{});
             s.dialogue_node = item.value("dialogue_node", std::string{});
-            s.disposition = item.value("disposition", static_cast<int>(DEQUAKE_DISP_DEFAULT));
+            s.disposition = item.value("disposition", DEQUAKE_DISP_DEFAULT);
             s.immortal = item.value("immortal", false);
             s.provoked = item.value("provoked", false);
             s.last_health = item.value("last_health", 0);
@@ -669,21 +823,50 @@ bool RpgStateStore::DeserializeLevelJson(std::string_view json_text) {
             s.custom_model = item.value("custom_model", std::string{});
             s.model2 = item.value("model2", std::string{});
             s.skinnum = item.value("skinnum", 0);
+            s.has_anim_layout = item.value("has_anim_layout", false);
             s.anim_enabled = item.value("anim_enabled", false);
             s.anim_state = item.value("anim_state", 0);
             s.anim_frame = item.value("anim_frame", 0);
             s.anim_end_frame = item.value("anim_end_frame", 0);
             s.anim_was_dead = item.value("anim_was_dead", false);
-            if (item.contains("anim_layout") && item["anim_layout"].is_object()) {
-                s.anim_layout = LayoutFromJson(item["anim_layout"]);
-                s.has_anim_layout = true;
+            s.ai_flags = item.value("ai_flags", 0);
+            s.armor = item.value("armor", 0);
+            s.ammo = item.value("ammo", 80);
+            s.downed = item.value("downed", false);
+
+            if (s.has_anim_layout && item.contains("anim_layout") && item["anim_layout"].is_object()) {
+                const auto& al = item["anim_layout"];
+                s.anim_layout.is_custom = al.value("is_custom", 0);
+                unpack_range(al, "stand", s.anim_layout.stand);
+                unpack_range(al, "walk", s.anim_layout.walk);
+                s.anim_layout.has_real_walk = al.value("has_real_walk", 0);
+                unpack_range(al, "run", s.anim_layout.run);
+                unpack_range(al, "attack", s.anim_layout.attack);
+                s.anim_layout.attack_fire_frame = al.value("attack_fire_frame", -1);
+                s.anim_layout.pain_count = 0;
+                if (al.contains("pain") && al["pain"].is_array()) {
+                    for (const auto& pj : al["pain"]) {
+                        if (s.anim_layout.pain_count >= 3 || !pj.is_object()) break;
+                        auto& r = s.anim_layout.pain[s.anim_layout.pain_count++];
+                        r.first = pj.value("f", 0);
+                        r.last = pj.value("l", 0);
+                        r.step_ms = pj.value("ms", 100);
+                    }
+                }
+                s.anim_layout.death_count = 0;
+                if (al.contains("death") && al["death"].is_array()) {
+                    for (const auto& dj : al["death"]) {
+                        if (s.anim_layout.death_count >= 3 || !dj.is_object()) break;
+                        auto& r = s.anim_layout.death[s.anim_layout.death_count++];
+                        r.first = dj.value("f", 0);
+                        r.last = dj.value("l", 0);
+                        r.step_ms = dj.value("ms", 100);
+                    }
+                }
             }
-            if (s.edict_num > 0) {
-                level_snapshots_.push_back(std::move(s));
-            }
+            level_snapshots_.push_back(std::move(s));
         }
     }
-
     return true;
 }
 
@@ -712,15 +895,12 @@ bool RpgStateStore::ExtractAndStripKeyFromJsonObject(
     if (obj.is_discarded() || !obj.is_object()) {
         return false;
     }
-
     const std::string k(key);
-    const auto it = obj.find(k);
-    if (it == obj.end()) {
+    if (!obj.contains(k)) {
         return false;
     }
-
-    out_payload_json = it->dump();
-    obj.erase(it);
+    out_payload_json = obj[k].dump();
+    obj.erase(k);
     out_clean_json = obj.dump();
     return true;
 }
@@ -728,18 +908,9 @@ bool RpgStateStore::ExtractAndStripKeyFromJsonObject(
 bool RpgStateStore::SaveSidecarFile(
     const std::filesystem::path& base_save_path,
     std::string_view payload_json) {
-    if (base_save_path.empty()) {
-        return false;
-    }
-    const auto sidecar = BuildSidecarPath(base_save_path);
-    std::error_code ec;
-    if (sidecar.has_parent_path()) {
-        std::filesystem::create_directories(sidecar.parent_path(), ec);
-    }
-    std::ofstream out(sidecar, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
+    const auto p = MakeSidecarPath(base_save_path);
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
     out.write(payload_json.data(), static_cast<std::streamsize>(payload_json.size()));
     return out.good();
 }
@@ -748,234 +919,193 @@ bool RpgStateStore::LoadSidecarFile(
     const std::filesystem::path& base_save_path,
     std::string& out_payload_json) {
     out_payload_json.clear();
-    if (base_save_path.empty()) {
-        return false;
-    }
-    const auto sidecar = BuildSidecarPath(base_save_path);
-    std::ifstream in(sidecar, std::ios::binary);
-    if (!in.is_open()) {
-        return false;
-    }
+    const auto p = MakeSidecarPath(base_save_path);
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) return false;
     std::ostringstream ss;
     ss << in.rdbuf();
     out_payload_json = ss.str();
     return !out_payload_json.empty();
 }
 
-std::string RpgStateStore::BuildQuake2JournalLayout(int page, int bg_kind) const {
+std::string RpgStateStore::BuildQuake2JournalLayout(
+    int page,
+    int bg_kind,
+    const RpgMissionInfo* mission) const {
     const int p = ((page % kJournalPageCount) + kJournalPageCount) % kJournalPageCount;
 
-    std::string layout;
-    layout.reserve(896U);
+    std::string out;
+    out.reserve(kMaxSafeLayoutBytes);
 
-    auto append_checked = [&](const std::string& chunk) {
-        if (layout.size() + chunk.size() < kMaxSafeLayoutBytes) {
-            layout += chunk;
-        }
-    };
-
-    auto center_xv = [](std::size_t chars) noexcept -> int {
-        return 160 - static_cast<int>(chars) * 4;
-    };
-
-    // 1. Полноэкранная подложка (перекрывает 4:3, 16:9 и 21:9)
     if (bg_kind == 2) {
-        append_checked("xv -160 yv 0 picn dequake/journal_bg ");
+        out += "xv 0 yv 0 picn dequake/journal_bg ";
     } else if (bg_kind == 1) {
-        // Три перекрывающиеся полосы 640x112 закрывают всю высоту 0..240 без зазоров
-        append_checked("xv -160 yv 0 picn dequake/dlg_panel ");
-        append_checked("xv -160 yv 108 picn dequake/dlg_panel ");
-        append_checked("xv -160 yv 128 picn dequake/dlg_panel ");
+        out += "xv 0 yv 12 picn dequake/dlg_panel xv 0 yv 110 picn dequake/dlg_panel ";
     } else {
-        append_checked("xv 32 yv 8 picn inventory ");
+        out += "xv 32 yv 8 picn inventory ";
     }
 
-    // 2. Шапка вкладок
-    if (p == 0) {
-        append_checked("xv 20 yv 12 string2 \"[1] QUEST LOG\" ");
-        append_checked("xv 144 yv 12 string \"[2] INVENTORY & STATS\" ");
-    } else {
-        append_checked("xv 20 yv 12 string \"[1] QUEST LOG\" ");
-        append_checked("xv 144 yv 12 string2 \"[2] INVENTORY & STATS\" ");
-    }
-
-    int active_cnt = 0;
-    int done_cnt = 0;
-    for (const auto& [_, q] : quests_) {
-        if (q.status == RpgQuestStatus::Active) ++active_cnt;
-        else if (q.status == RpgQuestStatus::Completed) ++done_cnt;
-    }
-
-    std::string sub_hdr = "LOCATION: " +
-                          (current_map_.empty() ? std::string("unknown") : SanitizeLayoutText(current_map_, 12U)) +
-                          "   ACTIVE: " + std::to_string(active_cnt) +
-                          "   DONE: " + std::to_string(done_cnt);
-    append_checked("xv 20 yv 24 string \"" + SanitizeLayoutText(sub_hdr, 38U) + "\" ");
-
-    // 3. Основная рабочая область (yv 42 .. yv 212)
-    if (p == 0) {
-        std::vector<const RpgQuestEntry*> sorted_quests;
-        sorted_quests.reserve(quests_.size());
-        for (const auto& [_, q] : quests_) {
-            if (q.status != RpgQuestStatus::Inactive) {
-                sorted_quests.push_back(&q);
-            }
+    auto append_line = [&](int x, int y, const std::string& text, bool green) {
+        const std::string cmd =
+            "xv " + std::to_string(x) + " yv " + std::to_string(y) +
+            (green ? " string2 \"" : " string \"") +
+            util::SanitizeLayoutText(text, 36U) + "\" ";
+        if (out.size() + cmd.size() + 64U < kMaxSafeLayoutBytes) {
+            out += cmd;
         }
-        std::sort(sorted_quests.begin(), sorted_quests.end(),
-                  [](const RpgQuestEntry* a, const RpgQuestEntry* b) {
-                      const int oa = QuestStatusSortOrder(a->status);
-                      const int ob = QuestStatusSortOrder(b->status);
-                      if (oa != ob) return oa < ob;
-                      return a->id < b->id;
-                  });
+    };
 
-        int y = 44;
-        if (sorted_quests.empty()) {
-            const std::string empty1 = "No active quests recorded yet.";
-            const std::string empty2 = "Talk to NPCs on the map to receive tasks.";
-            append_checked("xv " + std::to_string(center_xv(empty1.size())) +
-                           " yv 96 string2 \"" + empty1 + "\" ");
-            append_checked("xv " + std::to_string(center_xv(empty2.size())) +
-                           " yv 112 string \"" + empty2 + "\" ");
+    if (p == 0) {
+        append_line(16, 18, "[1:MISSION]  2:Quests/Squad  3:Hero", true);
+    } else if (p == 1) {
+        append_line(16, 18, " 1:Mission  [2:QUESTS/SQUAD] 3:Hero", true);
+    } else {
+        append_line(16, 18, " 1:Mission   2:Quests/Squad [3:HERO]", true);
+    }
+
+    int y = 36;
+    if (p == 0) {
+        const std::string title = (mission && !mission->map_title.empty())
+        ? mission->map_title
+        : (current_map_.empty() ? std::string("Field Computer") : current_map_);
+        append_line(16, y, "AREA: " + title, true);
+        y += 14;
+
+        if (mission) {
+            const std::string stats =
+                "Monsters: " + std::to_string(mission->killed_monsters) + "/" +
+                std::to_string(mission->total_monsters) +
+                "   Secrets: " + std::to_string(mission->found_secrets) + "/" +
+                std::to_string(mission->total_secrets);
+            append_line(16, y, stats, false);
+            y += 16;
+        }
+
+        append_line(16, y, "PRIMARY OBJECTIVE:", true);
+        y += 11;
+        const std::string m1 = (mission && !mission->help_message_1.empty())
+                                   ? mission->help_message_1
+                                   : std::string("No active primary dispatch.");
+        for (const auto& ln : util::WrapPlainText(m1, 35U, 4U)) {
+            append_line(18, y, ln, false);
+            y += 10;
+        }
+
+        y += 6;
+        append_line(16, y, "SECONDARY / DISPATCH:", true);
+        y += 11;
+        const std::string m2 = (mission && !mission->help_message_2.empty())
+                                   ? mission->help_message_2
+                                   : std::string("No secondary messages.");
+        for (const auto& ln : util::WrapPlainText(m2, 35U, 4U)) {
+            append_line(18, y, ln, false);
+            y += 10;
+        }
+    } else if (p == 1) {
+        append_line(16, y, "SQUAD (" + std::to_string(squad_members_.size()) + "):", true);
+        y += 11;
+        if (squad_members_.empty()) {
+            append_line(18, y, "(No active companions)", false);
+            y += 11;
         } else {
-            for (const RpgQuestEntry* q : sorted_quests) {
-                if (y > 198) {
-                    break;
-                }
-                const char* cmd = (q->status == RpgQuestStatus::Active) ? "string2" : "string";
-                std::string title_line = std::string(QuestStatusTag(q->status)) + " " +
-                                         SanitizeLayoutText(q->title.empty() ? q->id : q->title, 28U);
-                if (q->stage > 0) {
-                    title_line += " #" + std::to_string(q->stage);
-                }
-                append_checked("xv 20 yv " + std::to_string(y) + " " + cmd + " \"" +
-                               SanitizeLayoutText(title_line, 38U) + "\" ");
+            for (const auto& m : squad_members_) {
+                if (y > 105) break;
+                const std::string st = m.downed
+                                           ? "DOWNED"
+                                           : ("HP:" + std::to_string(m.health) + " AR:" + std::to_string(m.armor));
+                const char* ord = (m.order == RpgSquadOrder::Hold) ? "HOLD" : "FLW";
+                append_line(18, y, m.display_name + " [" + ord + "] " + st, !m.downed);
                 y += 10;
-
-                if (!q->summary.empty() && y <= 204) {
-                    const std::string clean_sum = SanitizeLayoutText(q->summary, 70U);
-                    constexpr std::size_t kLineW = 35U;
-                    if (clean_sum.size() <= kLineW) {
-                        append_checked("xv 28 yv " + std::to_string(y) +
-                                       " string \"" + clean_sum + "\" ");
-                        y += 10;
-                    } else {
-                        std::size_t split = clean_sum.rfind(' ', kLineW);
-                        if (split == std::string::npos || split < 12U) {
-                            split = kLineW;
-                        }
-                        const std::string l1 = clean_sum.substr(0, split);
-                        std::string l2 = clean_sum.substr(split);
-                        while (!l2.empty() && l2.front() == ' ') {
-                            l2.erase(l2.begin());
-                        }
-                        if (l2.size() > kLineW) {
-                            l2.resize(kLineW - 3U);
-                            l2 += "...";
-                        }
-                        append_checked("xv 28 yv " + std::to_string(y) + " string \"" + l1 + "\" ");
-                        y += 9;
-                        if (!l2.empty() && y <= 206) {
-                            append_checked("xv 28 yv " + std::to_string(y) + " string \"" + l2 + "\" ");
-                            y += 10;
-                        }
-                    }
-                }
-                y += 5;
             }
+        }
+
+        y += 6;
+        append_line(16, y, "QUEST LOG:", true);
+        y += 11;
+        bool any_quest = false;
+        for (const auto& [_, q] : quests_) {
+            if (q.status == RpgQuestStatus::Inactive) continue;
+            if (y > 188) break;
+            any_quest = true;
+            const std::string tag = (q.status == RpgQuestStatus::Completed)
+                                        ? "[DONE] "
+                                        : ((q.status == RpgQuestStatus::Failed) ? "[FAIL] " : "[ACT] ");
+            append_line(18, y, tag + (q.title.empty() ? q.id : q.title), q.status == RpgQuestStatus::Active);
+            y += 10;
+            if (!q.summary.empty() && y <= 188) {
+                append_line(22, y, q.summary, false);
+                y += 10;
+            }
+        }
+        if (!any_quest) {
+            append_line(18, y, "(No RPG quests recorded)", false);
         }
     } else {
-        // Страница 2: Инвентарь (левая колонка) и Статы / Репутация (правая колонка)
-        std::vector<std::pair<std::string, std::int32_t>> items(inventory_.begin(), inventory_.end());
-        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const std::string g_str = (hero_.gender == RpgHeroGender::Female) ? "Female" : "Male";
+        append_line(16, y, "HERO: " + hero_.name + " (" + g_str + ")", true);
+        y += 11;
+        append_line(16, y, "SKIN: " + hero_.model_skin, false);
+        y += 15;
 
-        append_checked("xv 20 yv 44 string2 \"RPG ITEMS:\" ");
-        int y_left = 58;
-        if (items.empty()) {
-            append_checked("xv 24 yv 58 string \"(empty)\" ");
+        append_line(16, y, "RPG INVENTORY:", true);
+        y += 11;
+        if (inventory_.empty()) {
+            append_line(18, y, "(Empty)", false);
+            y += 11;
         } else {
-            for (const auto& [item_id, cnt] : items) {
-                if (y_left > 204) break;
-                const std::string line = SanitizeLayoutText(item_id, 14U) + " x" + std::to_string(cnt);
-                append_checked("xv 24 yv " + std::to_string(y_left) + " string \"" + line + "\" ");
-                y_left += 11;
+            for (const auto& [id, cnt] : inventory_) {
+                if (y > 140) break;
+                append_line(18, y, id + " x" + std::to_string(cnt), false);
+                y += 10;
             }
         }
 
-        std::vector<std::pair<std::string, std::int32_t>> sorted_vars(vars_.begin(), vars_.end());
-        std::sort(sorted_vars.begin(), sorted_vars.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        append_checked("xv 176 yv 44 string2 \"STATS / REP:\" ");
-        int y_right = 58;
-        if (sorted_vars.empty()) {
-            append_checked("xv 180 yv 58 string \"(none)\" ");
-        } else {
-            for (const auto& [k, v] : sorted_vars) {
-                if (y_right > 204) break;
-                const std::string line = SanitizeLayoutText(k, 12U) + ": " + std::to_string(v);
-                append_checked("xv 180 yv " + std::to_string(y_right) + " string \"" + line + "\" ");
-                y_right += 11;
-            }
+        y += 6;
+        append_line(16, y, "WORLD VARIABLES:", true);
+        y += 11;
+        bool any_var = false;
+        for (const auto& [k, v] : vars_) {
+            if (v == 0 || y > 188) continue;
+            any_var = true;
+            append_line(18, y, k + " = " + std::to_string(v), false);
+            y += 10;
+        }
+        if (!any_var) {
+            append_line(18, y, "(Default)", false);
         }
     }
 
-    // 4. Нижняя подсказка по центру
-    const std::string footer = "1-2 | Wheel / A-D: Page | F1 / Tab: Close";
-    append_checked("xv " + std::to_string(center_xv(footer.size())) +
-                   " yv 224 string \"" + footer + "\" ");
-
-    return layout;
+    append_line(16, 204, "1-3 / A-D: Page   F1 / Tab: Close", true);
+    return out;
 }
 
 std::string RpgStateStore::FormatStatusReport() const {
     std::ostringstream ss;
-    ss << "[Dequake RPG] Map: " << (current_map_.empty() ? "<none>" : current_map_)
-       << " | Flags: " << flags_.size()
-       << " | Vars: " << vars_.size()
-       << " | Items: " << inventory_.size()
-       << " | Quests: " << quests_.size()
-       << " | Named NPCs: " << named_npcs_.size()
-       << " | Level NPCs: " << level_snapshots_.size() << "\n";
-
-    if (!flags_.empty()) {
-        ss << "  Flags:";
-        for (const auto& [k, v] : flags_) {
-            ss << " " << k << "=" << (v ? "1" : "0");
-        }
-        ss << "\n";
+    ss << "[Dequake RPG] Hero: " << hero_.name
+       << " (" << (hero_.gender == RpgHeroGender::Female ? "female" : "male")
+       << ", " << hero_.model_skin << ", created=" << (hero_.created ? "1" : "0") << ")\n";
+    ss << "  Squad (" << squad_members_.size() << "):";
+    for (const auto& m : squad_members_) {
+        ss << " " << m.npc_id << "[hp=" << m.health << ",ar=" << m.armor
+           << ",am=" << m.ammo << (m.downed ? ",DOWNED" : "") << "]";
     }
-    if (!vars_.empty()) {
-        ss << "  Vars:";
-        for (const auto& [k, v] : vars_) {
-            ss << " " << k << "=" << v;
-        }
-        ss << "\n";
+    ss << "\n  Flags (" << flags_.size() << "):";
+    for (const auto& [k, v] : flags_) {
+        if (v) ss << " " << k;
     }
-    if (!inventory_.empty()) {
-        ss << "  Items:";
-        for (const auto& [k, v] : inventory_) {
-            ss << " " << k << "x" << v;
-        }
-        ss << "\n";
+    ss << "\n  Vars (" << vars_.size() << "):";
+    for (const auto& [k, v] : vars_) {
+        ss << " " << k << "=" << v;
     }
-    if (!quests_.empty()) {
-        ss << "  Quests:\n";
-        for (const auto& [id, q] : quests_) {
-            ss << "    [" << QuestStatusName(q.status) << " #" << q.stage << "] "
-               << id << " - " << q.title << "\n";
-        }
+    ss << "\n  Items (" << inventory_.size() << "):";
+    for (const auto& [k, v] : inventory_) {
+        ss << " " << k << "x" << v;
     }
-    if (!named_npcs_.empty()) {
-        ss << "  Named NPCs:";
-        for (const auto& [id, n] : named_npcs_) {
-            ss << " " << id << "(" << (n.dead ? "DEAD" : "alive");
-            if (n.has_disposition) ss << ",disp=" << n.disposition;
-            if (n.provoked) ss << ",provoked";
-            ss << ")";
-        }
-        ss << "\n";
+    ss << "\n  Quests (" << quests_.size() << "):";
+    for (const auto& [id, q] : quests_) {
+        ss << " " << id << "(" << QuestStatusName(q.status) << "#" << q.stage << ")";
     }
+    ss << "\n";
     return ss.str();
 }
 

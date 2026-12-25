@@ -43,9 +43,16 @@ struct BrokenLogicLink {
     bool has_source_pos = false;
 };
 
+struct BanterZoneSphere {
+    int entity_index = -1;
+    glm::vec3 center{ 0.0f };
+    float radius = 0.0f;
+};
+
 struct EntityLogicGraph {
     std::vector<LogicLink> links;
     std::vector<BrokenLogicLink> broken_links;
+    std::vector<BanterZoneSphere> banter_zones;
 
     // Индексы в массиве links для быстрого доступа по entity_index
     std::unordered_map<int, std::vector<std::size_t>> outgoing_by_entity;

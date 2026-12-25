@@ -21,6 +21,8 @@ add_executable(dequake_studio
     ModelViewportWidget.cpp
     panels/EntityInspectorDock.hpp
     panels/EntityInspectorDock.cpp
+    panels/CompanionInspectorPanel.hpp
+    panels/CompanionInspectorPanel.cpp
     panels/TexturePatchDock.hpp
     panels/TexturePatchDock.cpp
     panels/GlobalRemapDialog.hpp
@@ -39,6 +41,8 @@ add_executable(dequake_studio
     panels/ActorBakePanel.cpp
     panels/DialoguePlaytestDialog.hpp
     panels/DialoguePlaytestDialog.cpp
+    panels/DialogueGraphView.hpp
+    panels/DialogueGraphView.cpp
     panels/DialogueEditorWidget.hpp
     panels/DialogueEditorWidget.cpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc

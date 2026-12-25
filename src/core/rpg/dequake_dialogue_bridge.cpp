@@ -1,36 +1,26 @@
 #include "rpg/dequake_dialogue_bridge.h"
 #include "rpg/DialogueEngine.hpp"
 #include "rpg/RpgStateStore.hpp"
+#include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace {
+
+using dequake::util::CopyTruncated;
+using dequake::util::PathFromUtf8;
+using dequake::util::SafeView;
 
 std::array<dequake::rpg::DialogueSession, DEQ_MAX_DIALOGUE_CLIENTS> s_sessions;
 
 bool ValidClient(int client_idx) noexcept {
     return client_idx >= 0 && client_idx < DEQ_MAX_DIALOGUE_CLIENTS;
-}
-
-std::string_view SafeView(const char* s) noexcept {
-    return s ? std::string_view(s) : std::string_view{};
-}
-
-void CopyTruncated(char* dst, std::size_t dst_size, std::string_view src) noexcept {
-    if (!dst || dst_size == 0) {
-        return;
-    }
-    const std::size_t n = std::min(src.size(), dst_size - 1U);
-    if (n > 0) {
-        std::memcpy(dst, src.data(), n);
-    }
-    dst[n] = '\0';
 }
 
 void FillCEffects(
@@ -61,6 +51,7 @@ void FillCEffects(
         out.skinnum = ne.skinnum;
         out.has_next_node = ne.has_next_node ? 1 : 0;
         CopyTruncated(out.next_node, sizeof(out.next_node), ne.next_node);
+        out.squad_change = ne.squad_change;
     }
 
     for (const auto& it : src.q2_items) {
@@ -103,7 +94,7 @@ int dequake_dlg_open(
             dirs.reserve(static_cast<std::size_t>(search_dir_count));
             for (int i = 0; i < search_dir_count; ++i) {
                 if (search_dirs[i] && search_dirs[i][0] != '\0') {
-                    dirs.emplace_back(std::filesystem::u8path(search_dirs[i]));
+                    dirs.push_back(PathFromUtf8(search_dirs[i]));
                 }
             }
         }
@@ -129,29 +120,22 @@ int dequake_dlg_open(
 }
 
 int dequake_dlg_is_open(int client_idx) {
-    if (!ValidClient(client_idx)) {
-        return 0;
-    }
-    return s_sessions[static_cast<std::size_t>(client_idx)].active ? 1 : 0;
+    return ValidClient(client_idx) && s_sessions[static_cast<std::size_t>(client_idx)].active ? 1 : 0;
 }
 
 int32_t dequake_dlg_get_npc_edict(int client_idx) {
-    if (!ValidClient(client_idx)) {
-        return 0;
-    }
+    if (!ValidClient(client_idx)) return 0;
     const auto& s = s_sessions[static_cast<std::size_t>(client_idx)];
     return s.active ? s.npc_edict_num : 0;
 }
 
 int dequake_dlg_move_selection(int client_idx, int delta) {
-    if (!ValidClient(client_idx)) {
-        return 0;
-    }
+    if (!ValidClient(client_idx)) return 0;
     try {
         return dequake::rpg::DialogueEngine::MoveSelection(
-            s_sessions[static_cast<std::size_t>(client_idx)],
-            delta,
-            dequake::rpg::RpgStateStore::Global()) ? 1 : 0;
+                   s_sessions[static_cast<std::size_t>(client_idx)],
+                   delta,
+                   dequake::rpg::RpgStateStore::Global()) ? 1 : 0;
     } catch (...) {
         return 0;
     }
@@ -164,9 +148,7 @@ int dequake_dlg_select_choice(
     if (out_effects) {
         std::memset(out_effects, 0, sizeof(*out_effects));
     }
-    if (!ValidClient(client_idx)) {
-        return 0;
-    }
+    if (!ValidClient(client_idx)) return 0;
     try {
         dequake::rpg::DialogueExecutionEffects cpp_effects;
         const bool ok = dequake::rpg::DialogueEngine::Choose(
@@ -184,9 +166,7 @@ int dequake_dlg_select_choice(
 }
 
 void dequake_dlg_close(int client_idx) {
-    if (!ValidClient(client_idx)) {
-        return;
-    }
+    if (!ValidClient(client_idx)) return;
     dequake::rpg::DialogueEngine::CloseSession(s_sessions[static_cast<std::size_t>(client_idx)]);
 }
 
@@ -194,24 +174,16 @@ size_t dequake_dlg_build_layout(
     int client_idx,
     char* out_buf,
     size_t out_buf_size) {
-    if (!out_buf || out_buf_size == 0) {
-        return 0;
-    }
+    if (!out_buf || out_buf_size == 0) return 0;
     out_buf[0] = '\0';
-    if (!ValidClient(client_idx)) {
-        return 0;
-    }
+    if (!ValidClient(client_idx)) return 0;
     try {
         const std::string layout = dequake::rpg::DialogueEngine::BuildQuake2Layout(
             s_sessions[static_cast<std::size_t>(client_idx)],
             dequake::rpg::RpgStateStore::Global());
-        if (layout.empty()) {
-            return 0;
-        }
-        const std::size_t n = std::min(layout.size(), out_buf_size - 1U);
-        std::memcpy(out_buf, layout.data(), n);
-        out_buf[n] = '\0';
-        return n;
+        if (layout.empty()) return 0;
+        CopyTruncated(out_buf, out_buf_size, layout);
+        return std::min(layout.size(), out_buf_size - 1U);
     } catch (...) {
         return 0;
     }

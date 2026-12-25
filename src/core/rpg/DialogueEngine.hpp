@@ -29,8 +29,7 @@ struct DialogueSession {
 class DialogueEngine {
 public:
     static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
-    static constexpr std::size_t kDialogueLineWidth = 38U;
-    static constexpr std::size_t kDialogueMaxLines = 4U;
+    static constexpr std::size_t kDialogueMaxLines = 6U;
 
     static std::string_view ActionTypeName(DialogueActionType type) noexcept;
 
@@ -58,7 +57,7 @@ public:
     // Проверяет граф диалога (наличие start_node, битые ссылки next, недостижимые узлы)
     static std::vector<std::string> ValidateAsset(const DialogueAsset& asset);
 
-    // Возвращает отображаемое имя (speaker) с учётом текущего узла диалога (для HUD-подсказки)
+    // Возвращает отображаемое имя спикера для текущего узла NPC (с развёрткой шаблонов)
     static std::string ResolveSpeakerName(
         std::string_view dialogue_id,
         std::string_view start_node_override,
@@ -102,15 +101,15 @@ public:
 
     static void CloseSession(DialogueSession& session) noexcept;
 
-    // Генерирует валидную строку Quake II SVC_LAYOUT (полноширинная нижняя RPG-панель + портрет сверху слева)
+    // Генерирует валидную строку Quake II SVC_LAYOUT (работает в Remaster, Q2RTX, Yamagi и Q2PRO)
     static std::string BuildQuake2Layout(
         const DialogueSession& session,
         const RpgStateStore& store);
 
-    // Утилита переноса текста по правилам нижней RPG-панели Quake II
+    // Утилита переноса текста по правилам окна Quake II (используется и для превью в Студии)
     static std::vector<std::string> WrapTextForQuake2(
         std::string_view text,
-        bool has_portrait = false);
+        bool has_portrait);
 
 private:
     static void ExecuteActions(

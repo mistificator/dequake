@@ -27,6 +27,10 @@ add_library(dequake_patch_runtime STATIC
     rpg/HudProfileManager.cpp
     rpg/DebugSocketServer.hpp
     rpg/DebugSocketServer.cpp
+    rpg/HeroCreatorUi.hpp
+    rpg/HeroCreatorUi.cpp
+    rpg/CompanionAi.hpp
+    rpg/CompanionAi.cpp
     rpg/dequake_rpg_bridge.h
     rpg/dequake_rpg_bridge.cpp
     rpg/dequake_dialogue_bridge.h

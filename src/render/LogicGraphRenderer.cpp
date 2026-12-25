@@ -33,6 +33,38 @@ void AppendDiamond(LineVec& out, const glm::vec3& center, float radius, const gl
 }
 
 template <typename LineVec>
+void AppendZoneSphere(LineVec& out, const glm::vec3& center, float radius, const glm::vec4& col) {
+    if (radius <= 1.0f) {
+        return;
+    }
+    constexpr int kSegs = 28;
+    constexpr float kTwoPi = 6.28318530718f;
+    const glm::vec4 sub_col(col.r, col.g, col.b, col.a * 0.55f);
+
+    for (int i = 0; i < kSegs; ++i) {
+        const float a0 = (kTwoPi * static_cast<float>(i)) / static_cast<float>(kSegs);
+        const float a1 = (kTwoPi * static_cast<float>(i + 1)) / static_cast<float>(kSegs);
+        const float c0 = std::cos(a0) * radius;
+        const float s0 = std::sin(a0) * radius;
+        const float c1 = std::cos(a1) * radius;
+        const float s1 = std::sin(a1) * radius;
+
+        // Горизонтальное кольцо (XY) — основное
+        out.push_back({ center + glm::vec3(c0, s0, 0.0f), col });
+        out.push_back({ center + glm::vec3(c1, s1, 0.0f), col });
+
+        // Вертикальные меридианы (XZ и YZ) — полупрозрачные
+        out.push_back({ center + glm::vec3(c0, 0.0f, s0), sub_col });
+        out.push_back({ center + glm::vec3(c1, 0.0f, s1), sub_col });
+
+        out.push_back({ center + glm::vec3(0.0f, c0, s0), sub_col });
+        out.push_back({ center + glm::vec3(0.0f, c1, s1), sub_col });
+    }
+
+    AppendDiamond(out, center, std::clamp(radius * 0.08f, 6.0f, 14.0f), col);
+}
+
+template <typename LineVec>
 void AppendArrowHead(
     LineVec& out,
     const glm::vec3& tip,
@@ -45,8 +77,8 @@ void AppendArrowHead(
     }
     const glm::vec3 fwd = dir / dir_len;
     const glm::vec3 up_ref = (std::abs(fwd.z) > 0.92f)
-        ? glm::vec3(1.0f, 0.0f, 0.0f)
-        : glm::vec3(0.0f, 0.0f, 1.0f);
+                                 ? glm::vec3(1.0f, 0.0f, 0.0f)
+                                 : glm::vec3(0.0f, 0.0f, 1.0f);
     const glm::vec3 side = glm::normalize(glm::cross(fwd, up_ref));
     const glm::vec3 ortho_up = glm::normalize(glm::cross(side, fwd));
 
@@ -73,7 +105,6 @@ void AppendCurvedLink(
     const glm::vec3 delta = p2 - p0;
     const float dist = glm::length(delta);
 
-    // Замкнутая ссылка сущности саму на себя
     if (dist < 2.0f) {
         constexpr int kLoopSegs = 12;
         constexpr float kRadius = 14.0f;
@@ -89,11 +120,10 @@ void AppendCurvedLink(
 
     const glm::vec3 dir = delta / dist;
     const glm::vec3 up_ref = (std::abs(dir.z) > 0.92f)
-        ? glm::vec3(1.0f, 0.0f, 0.0f)
-        : glm::vec3(0.0f, 0.0f, 1.0f);
+                                 ? glm::vec3(1.0f, 0.0f, 0.0f)
+                                 : glm::vec3(0.0f, 0.0f, 1.0f);
     const glm::vec3 side = glm::normalize(glm::cross(dir, up_ref));
 
-    // Разводим встречные и разнотипные дуги, чтобы они не сливались в одну линию
     const float arc_height = std::clamp(dist * 0.14f, 10.0f, 80.0f);
     const float kind_spread = (static_cast<float>(static_cast<int>(link.kind)) - 2.0f) * 3.5f;
     const float dir_sign = (link.source_entity_index <= link.target_entity_index) ? 1.0f : -1.0f;
@@ -124,7 +154,6 @@ void AppendCurvedLink(
     if (link.kind == bsp::LogicLinkKind::Team) {
         AppendDiamond(out, eval_quad(0.5f), std::clamp(arrow_size * 0.55f, 4.0f, 9.0f), col);
     } else {
-        // Стрелка в середине и ближе к цели, чтобы направление читалось на любой длине связи
         AppendArrowHead(out, eval_quad(0.54f), eval_tangent(0.54f), arrow_size, col);
         if (dist > 96.0f) {
             AppendArrowHead(out, eval_quad(0.88f), eval_tangent(0.88f), arrow_size * 0.9f, col);
@@ -134,7 +163,6 @@ void AppendCurvedLink(
 
 template <typename LineVec>
 void AppendBrokenMarker(LineVec& out, const glm::vec3& pos, const glm::vec4& col) {
-    // Предупреждающий столб + ромб + разорванный "штырь" вверх
     const glm::vec3 base = pos + glm::vec3(0.0f, 0.0f, 12.0f);
     const glm::vec3 mid  = pos + glm::vec3(0.0f, 0.0f, 34.0f);
     const glm::vec3 top  = pos + glm::vec3(0.0f, 0.0f, 46.0f);
@@ -146,7 +174,6 @@ void AppendBrokenMarker(LineVec& out, const glm::vec3& pos, const glm::vec4& col
 
     AppendDiamond(out, top + glm::vec3(0.0f, 0.0f, 6.0f), 6.0f, col);
 
-    // Крест на вершине ("оборванная" ссылка)
     constexpr float r = 8.0f;
     out.push_back({ top + glm::vec3(-r, -r, 6.0f), col });
     out.push_back({ top + glm::vec3( r,  r, 6.0f), col });
@@ -221,12 +248,12 @@ void LogicGraphRenderer::Clear() {
 glm::vec4 LogicGraphRenderer::ColorForLinkKind(bsp::LogicLinkKind kind, bool emphasized) noexcept {
     glm::vec3 rgb(0.20f, 0.92f, 0.98f);
     switch (kind) {
-        case bsp::LogicLinkKind::Target:       rgb = { 0.20f, 0.92f, 0.98f }; break; // Циан
-        case bsp::LogicLinkKind::DeathTarget:  rgb = { 1.00f, 0.26f, 0.22f }; break; // Красный
-        case bsp::LogicLinkKind::PathTarget:   rgb = { 0.28f, 0.96f, 0.42f }; break; // Зелёный
-        case bsp::LogicLinkKind::CombatTarget: rgb = { 1.00f, 0.78f, 0.18f }; break; // Янтарный
-        case bsp::LogicLinkKind::KillTarget:   rgb = { 0.96f, 0.28f, 0.88f }; break; // Пурпурный
-        case bsp::LogicLinkKind::Team:         rgb = { 0.42f, 0.66f, 1.00f }; break; // Голубой
+    case bsp::LogicLinkKind::Target:       rgb = { 0.20f, 0.92f, 0.98f }; break;
+    case bsp::LogicLinkKind::DeathTarget:  rgb = { 1.00f, 0.26f, 0.22f }; break;
+    case bsp::LogicLinkKind::PathTarget:   rgb = { 0.28f, 0.96f, 0.42f }; break;
+    case bsp::LogicLinkKind::CombatTarget: rgb = { 1.00f, 0.78f, 0.18f }; break;
+    case bsp::LogicLinkKind::KillTarget:   rgb = { 0.96f, 0.28f, 0.88f }; break;
+    case bsp::LogicLinkKind::Team:         rgb = { 0.42f, 0.66f, 1.00f }; break;
     }
 
     if (emphasized) {
@@ -239,7 +266,10 @@ void LogicGraphRenderer::RebuildGpuBuffers(
     const LogicGraphSettings& settings,
     int selected_entity_index) {
     std::vector<LineVertex> main_lines;
-    main_lines.reserve(graph_.links.size() * 32 + graph_.broken_links.size() * 32);
+    main_lines.reserve(
+        graph_.links.size() * 32 +
+        graph_.broken_links.size() * 32 +
+        graph_.banter_zones.size() * 192);
 
     const bool all_mode = (settings.mode == LogicGraphMode::AllLinks);
 
@@ -252,8 +282,8 @@ void LogicGraphRenderer::RebuildGpuBuffers(
         }
 
         const bool touches_selected = (selected_entity_index >= 0) &&
-            (link.source_entity_index == selected_entity_index ||
-             link.target_entity_index == selected_entity_index);
+                                      (link.source_entity_index == selected_entity_index ||
+                                       link.target_entity_index == selected_entity_index);
 
         if (!all_mode && !touches_selected) {
             continue;
@@ -277,6 +307,18 @@ void LogicGraphRenderer::RebuildGpuBuffers(
             }
             AppendBrokenMarker(main_lines, b.source_pos, broken_col);
         }
+    }
+
+    // Сферические зоны фраз напарников (Banter Zones)
+    for (const auto& z : graph_.banter_zones) {
+        const bool is_selected = (selected_entity_index >= 0 && z.entity_index == selected_entity_index);
+        if (!all_mode && !is_selected) {
+            continue;
+        }
+        const glm::vec4 col = is_selected
+                                  ? glm::vec4(0.30f, 1.00f, 0.72f, 0.96f)
+                                  : glm::vec4(0.18f, 0.84f, 0.68f, 0.62f);
+        AppendZoneSphere(main_lines, z.center, z.radius, col);
     }
 
     main_vertex_count_ = main_lines.size();
@@ -336,7 +378,6 @@ void LogicGraphRenderer::Render(
     glUniformMatrix4fv(line_shader_->uniformLocation("uViewProj"), 1, GL_FALSE, glm::value_ptr(view_proj));
     glBindVertexArray(vao_);
 
-    // Проход 1: приглушённые связи за стенами (X-Ray)
     if (settings.xray_through_walls && xray_vertex_count_ > 0) {
         glDepthFunc(GL_GREATER);
         glDepthMask(GL_FALSE);
@@ -345,7 +386,6 @@ void LogicGraphRenderer::Render(
                      static_cast<GLsizei>(xray_vertex_count_));
     }
 
-    // Проход 2: чёткие видимые связи
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
     glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(main_vertex_count_));

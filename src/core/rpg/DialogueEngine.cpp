@@ -1,10 +1,10 @@
 #include "rpg/DialogueEngine.hpp"
+#include "patches/PatchKeys.h"
 #include "patches/dequake_patch_bridge.h"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <fstream>
 #include <queue>
 #include <sstream>
@@ -16,21 +16,9 @@ namespace dequake::rpg {
 
 namespace {
 
-int ParseDispositionValue(std::string_view raw) noexcept {
-    const std::string lower = util::ToLowerTrimmed(raw);
-    if (lower == "hostile" || lower == "1")  return DEQUAKE_DISP_HOSTILE;
-    if (lower == "passive" || lower == "2")  return DEQUAKE_DISP_PASSIVE;
-    if (lower == "neutral" || lower == "3")  return DEQUAKE_DISP_NEUTRAL;
-    if (lower == "friendly" || lower == "4") return DEQUAKE_DISP_FRIENDLY;
-    return DEQUAKE_DISP_DEFAULT;
-}
-
-RpgQuestStatus ParseQuestStatusValue(std::string_view raw) noexcept {
-    const std::string lower = util::ToLowerTrimmed(raw);
-    if (lower == "active" || lower == "1")    return RpgQuestStatus::Active;
-    if (lower == "completed" || lower == "2") return RpgQuestStatus::Completed;
-    if (lower == "failed" || lower == "3")    return RpgQuestStatus::Failed;
-    return RpgQuestStatus::Inactive;
+bool IsExitTarget(std::string_view next_id) noexcept {
+    const std::string lower = util::ToLowerTrimmed(next_id);
+    return lower.empty() || lower == "exit" || lower == "close" || lower == "end";
 }
 
 DialogueActionType ParseActionType(std::string_view raw) noexcept {
@@ -48,206 +36,132 @@ DialogueActionType ParseActionType(std::string_view raw) noexcept {
     if (lower == "give_q2_item")    return DialogueActionType::GiveQ2Item;
     if (lower == "play_sound")      return DialogueActionType::PlaySound;
     if (lower == "print")           return DialogueActionType::Print;
+    if (lower == "join_squad")      return DialogueActionType::JoinSquad;
+    if (lower == "leave_squad")     return DialogueActionType::LeaveSquad;
     return DialogueActionType::None;
 }
 
-nlohmann::json ActionToJson(const DialogueAction& act) {
-    nlohmann::json obj;
-    obj["type"] = std::string(DialogueEngine::ActionTypeName(act.type));
+int ParseDispositionValue(std::string_view raw) noexcept {
+    const std::string lower = util::ToLowerTrimmed(raw);
+    if (lower == "hostile")  return DEQUAKE_DISP_HOSTILE;
+    if (lower == "passive")  return DEQUAKE_DISP_PASSIVE;
+    if (lower == "neutral")  return DEQUAKE_DISP_NEUTRAL;
+    if (lower == "friendly") return DEQUAKE_DISP_FRIENDLY;
+    return DEQUAKE_DISP_DEFAULT;
+}
 
-    switch (act.type) {
-    case DialogueActionType::SetFlag:
-        obj["key"] = act.key;
-        obj["value"] = act.bool_value;
+RpgQuestStatus ParseQuestStatusValue(std::string_view raw) noexcept {
+    const std::string lower = util::ToLowerTrimmed(raw);
+    if (lower == "active" || lower == "1")    return RpgQuestStatus::Active;
+    if (lower == "completed" || lower == "2") return RpgQuestStatus::Completed;
+    if (lower == "failed" || lower == "3")    return RpgQuestStatus::Failed;
+    return RpgQuestStatus::Inactive;
+}
+
+DialogueAction ParseActionJson(const nlohmann::json& j) {
+    DialogueAction a;
+    if (!j.is_object()) return a;
+
+    a.type = ParseActionType(j.value("type", std::string{}));
+    a.key = j.value("key", j.value("id", j.value("item", j.value("quest", std::string{}))));
+    a.target = j.value("target", j.value("npc", std::string{}));
+    a.text = j.value("text", j.value("sound", j.value("node", j.value("disposition", std::string{}))));
+    a.status = j.value("status", std::string("active"));
+    a.title = j.value("title", std::string{});
+    a.summary = j.value("summary", std::string{});
+
+    if (j.contains("value")) {
+        const auto& v = j["value"];
+        if (v.is_boolean()) {
+            a.bool_value = v.get<bool>();
+            a.int_value = a.bool_value ? 1 : 0;
+        } else if (v.is_number_integer()) {
+            a.int_value = v.get<std::int32_t>();
+            a.bool_value = (a.int_value != 0);
+        } else if (v.is_string() && a.text.empty()) {
+            a.text = v.get<std::string>();
+        }
+    }
+    if (j.contains("count") && j["count"].is_number_integer()) {
+        a.int_value = j["count"].get<std::int32_t>();
+    }
+    if (j.contains("stage") && j["stage"].is_number_integer()) {
+        a.int_value = j["stage"].get<std::int32_t>();
+    }
+    if (j.contains("skin") && j["skin"].is_number_integer()) {
+        a.int_value = j["skin"].get<std::int32_t>();
+    }
+    if (j.contains("delta") && j["delta"].is_number_integer()) {
+        a.int_value = j["delta"].get<std::int32_t>();
+    }
+
+    return a;
+}
+
+nlohmann::json SerializeActionJson(const DialogueAction& a) {
+    nlohmann::json j = nlohmann::json::object();
+    j["type"] = std::string(DialogueEngine::ActionTypeName(a.type));
+
+    using T = DialogueActionType;
+    switch (a.type) {
+    case T::SetFlag:
+        j["key"] = a.key;
+        j["value"] = a.bool_value;
         break;
-
-    case DialogueActionType::SetVar:
-    case DialogueActionType::AddVar:
-        obj["key"] = act.key;
-        obj["value"] = act.int_value;
+    case T::SetVar:
+        j["key"] = a.key;
+        j["value"] = a.int_value;
         break;
-
-    case DialogueActionType::GiveItem:
-    case DialogueActionType::TakeItem:
-    case DialogueActionType::GiveQ2Item:
-        obj["item"] = act.key;
-        obj["count"] = std::max<std::int32_t>(1, act.int_value);
+    case T::AddVar:
+        j["key"] = a.key;
+        j["delta"] = a.int_value;
         break;
-
-    case DialogueActionType::SetQuest:
-        obj["quest"] = act.key;
-        obj["stage"] = act.int_value;
-        obj["status"] = act.status.empty() ? std::string("active") : act.status;
-        if (!act.title.empty())   obj["title"] = act.title;
-        if (!act.summary.empty()) obj["summary"] = act.summary;
+    case T::GiveItem:
+    case T::TakeItem:
+        j["item"] = a.key;
+        j["count"] = std::max<std::int32_t>(1, a.int_value);
         break;
-
-    case DialogueActionType::SetDisposition:
-        obj["target"] = act.target.empty() ? std::string("self") : act.target;
-        obj["value"] = act.text.empty() ? std::string("friendly") : act.text;
+    case T::SetQuest:
+        j["quest"] = a.key;
+        j["stage"] = a.int_value;
+        j["status"] = a.status.empty() ? std::string("active") : a.status;
+        if (!a.title.empty())   j["title"] = a.title;
+        if (!a.summary.empty()) j["summary"] = a.summary;
         break;
-
-    case DialogueActionType::SetSkin:
-        obj["target"] = act.target.empty() ? std::string("self") : act.target;
-        obj["value"] = std::max<std::int32_t>(0, act.int_value);
+    case T::SetDisposition:
+        if (!a.target.empty()) j["target"] = a.target;
+        j["disposition"] = a.text;
         break;
-
-    case DialogueActionType::SetNode:
-        obj["target"] = act.target.empty() ? std::string("self") : act.target;
-        obj["value"] = act.text;
+    case T::SetSkin:
+        if (!a.target.empty()) j["target"] = a.target;
+        j["skin"] = a.int_value;
         break;
-
-    case DialogueActionType::FireTarget:
-        obj["target"] = act.target;
+    case T::SetNode:
+        if (!a.target.empty()) j["target"] = a.target;
+        j["node"] = a.text;
         break;
-
-    case DialogueActionType::PlaySound:
-        obj["sound"] = act.text;
+    case T::FireTarget:
+        j["target"] = a.target;
         break;
-
-    case DialogueActionType::Print:
-        obj["text"] = act.text;
+    case T::GiveQ2Item:
+        j["item"] = a.key;
+        j["count"] = std::max<std::int32_t>(1, a.int_value);
         break;
-
-    case DialogueActionType::None:
+    case T::PlaySound:
+        j["sound"] = a.text;
+        break;
+    case T::Print:
+        j["text"] = a.text;
+        break;
+    case T::JoinSquad:
+    case T::LeaveSquad:
+        if (!a.target.empty()) j["target"] = a.target;
+        break;
+    case T::None:
     default:
         break;
     }
-
-    return obj;
-}
-
-nlohmann::json ActionsToJsonArray(const std::vector<DialogueAction>& actions) {
-    nlohmann::json arr = nlohmann::json::array();
-    for (const auto& act : actions) {
-        if (act.type != DialogueActionType::None) {
-            arr.push_back(ActionToJson(act));
-        }
-    }
-    return arr;
-}
-
-std::vector<DialogueAction> ParseActionsArray(const nlohmann::json& arr) {
-    std::vector<DialogueAction> out;
-    if (!arr.is_array()) {
-        return out;
-    }
-
-    for (const auto& item : arr) {
-        if (!item.is_object()) {
-            continue;
-        }
-        DialogueAction act;
-        act.type = ParseActionType(item.value("type", std::string{}));
-        if (act.type == DialogueActionType::None) {
-            continue;
-        }
-
-        act.key = item.value("key", std::string{});
-        if (act.key.empty()) {
-            if (item.contains("item") && item["item"].is_string()) {
-                act.key = item["item"].get<std::string>();
-            } else if (item.contains("quest") && item["quest"].is_string()) {
-                act.key = item["quest"].get<std::string>();
-            }
-        }
-
-        act.target = item.value("target", std::string{});
-        act.text = item.value("text", std::string{});
-        if (act.text.empty() && item.contains("sound") && item["sound"].is_string()) {
-            act.text = item["sound"].get<std::string>();
-        }
-        if (act.text.empty() && item.contains("value") && item["value"].is_string()) {
-            act.text = item["value"].get<std::string>();
-        }
-        if (act.text.empty() && item.contains("node") && item["node"].is_string()) {
-            act.text = item["node"].get<std::string>();
-        }
-
-        act.title = item.value("title", std::string{});
-        act.summary = item.value("summary", std::string{});
-        act.status = item.value("status", std::string("active"));
-
-        if (item.contains("value")) {
-            const auto& v = item["value"];
-            if (v.is_boolean()) {
-                act.bool_value = v.get<bool>();
-                act.int_value = act.bool_value ? 1 : 0;
-            } else if (v.is_number_integer()) {
-                act.int_value = v.get<std::int32_t>();
-                act.bool_value = (act.int_value != 0);
-            }
-        }
-        if (item.contains("count") && item["count"].is_number_integer()) {
-            act.int_value = item["count"].get<std::int32_t>();
-        } else if (act.type == DialogueActionType::GiveItem ||
-                   act.type == DialogueActionType::TakeItem ||
-                   act.type == DialogueActionType::GiveQ2Item) {
-            if (act.int_value == 0) {
-                act.int_value = 1;
-            }
-        }
-        if (item.contains("stage") && item["stage"].is_number_integer()) {
-            act.int_value = item["stage"].get<std::int32_t>();
-        }
-
-        out.push_back(std::move(act));
-    }
-
-    return out;
-}
-
-DialogueNode ParseNodeObject(std::string id, const nlohmann::json& obj) {
-    DialogueNode node;
-    node.id = std::move(id);
-    node.speaker = obj.value("speaker", std::string{});
-    node.portrait = obj.value("portrait", std::string{});
-    node.sound = obj.value("sound", std::string{});
-    node.text = obj.value("text", std::string{});
-    if (obj.contains("on_enter")) {
-        node.on_enter = ParseActionsArray(obj["on_enter"]);
-    }
-    if (obj.contains("choices") && obj["choices"].is_array()) {
-        for (const auto& ch_obj : obj["choices"]) {
-            if (!ch_obj.is_object()) {
-                continue;
-            }
-            DialogueChoice ch;
-            ch.text = ch_obj.value("text", std::string("..."));
-            ch.condition = ch_obj.value("condition", std::string{});
-            ch.next = ch_obj.value("next", std::string{});
-            if (ch_obj.contains("actions")) {
-                ch.actions = ParseActionsArray(ch_obj["actions"]);
-            }
-            node.choices.push_back(std::move(ch));
-        }
-    }
-    return node;
-}
-
-bool IsExitNodeId(std::string_view next_id) noexcept {
-    const std::string lower = util::ToLowerTrimmed(next_id);
-    return lower.empty() || lower == "exit" || lower == "close" || lower == "end";
-}
-
-bool HasWidePanelAsset(const std::vector<std::filesystem::path>& search_dirs) {
-    for (const auto& dir : search_dirs) {
-        if (dir.empty()) {
-            continue;
-        }
-        const std::filesystem::path base = dir / "pics" / "dequake";
-        if (util::IsExistingRegularFile(base / "dlg_panel.png") ||
-            util::IsExistingRegularFile(base / "dlg_panel.tga") ||
-            util::IsExistingRegularFile(base / "dlg_panel.pcx")) {
-            return true;
-        }
-    }
-    return false;
-}
-
-int CenterXvForChars(std::size_t char_count) noexcept {
-    // Центр виртуальной сетки Quake II = 160, ширина одного символа HUD = 8 виртуальных px
-    return 160 - static_cast<int>(char_count) * 4;
+    return j;
 }
 
 } // namespace
@@ -261,20 +175,18 @@ const DialogueNode* DialogueSession::CurrentNode() const noexcept {
 }
 
 std::vector<std::size_t> DialogueSession::VisibleChoiceIndices(const RpgStateStore& store) const {
-    std::vector<std::size_t> visible;
+    std::vector<std::size_t> out;
     const DialogueNode* node = CurrentNode();
-    if (!node) {
-        return visible;
-    }
+    if (!node) return out;
 
-    visible.reserve(node->choices.size());
+    out.reserve(node->choices.size());
     for (std::size_t i = 0; i < node->choices.size(); ++i) {
         const auto& ch = node->choices[i];
         if (ch.condition.empty() || store.EvaluateCondition(ch.condition)) {
-            visible.push_back(i);
+            out.push_back(i);
         }
     }
-    return visible;
+    return out;
 }
 
 std::string_view DialogueEngine::ActionTypeName(DialogueActionType type) noexcept {
@@ -292,6 +204,8 @@ std::string_view DialogueEngine::ActionTypeName(DialogueActionType type) noexcep
     case DialogueActionType::GiveQ2Item:     return "give_q2_item";
     case DialogueActionType::PlaySound:      return "play_sound";
     case DialogueActionType::Print:          return "print";
+    case DialogueActionType::JoinSquad:      return "join_squad";
+    case DialogueActionType::LeaveSquad:     return "leave_squad";
     case DialogueActionType::None:
     default:                                 return "none";
     }
@@ -300,38 +214,24 @@ std::string_view DialogueEngine::ActionTypeName(DialogueActionType type) noexcep
 std::filesystem::path DialogueEngine::FindDialogueFile(
     std::string_view dialogue_id,
     const std::vector<std::filesystem::path>& search_dirs) {
-    const std::string norm = util::NormalizeVirtualPath(dialogue_id);
-    if (norm.empty()) {
+    const std::string slug = util::ToLowerTrimmed(dialogue_id);
+    if (slug.empty()) {
         return {};
     }
 
-    std::string stem = norm;
-    if (stem.ends_with(".dlg.json")) {
-        stem.resize(stem.size() - 9U);
-    } else if (stem.ends_with(".json")) {
-        stem.resize(stem.size() - 5U);
-    }
-    if (stem.starts_with("dialogues/")) {
-        stem = stem.substr(10U);
-    }
-
     for (const auto& dir : search_dirs) {
-        if (dir.empty()) {
-            continue;
-        }
-        const std::filesystem::path candidates[] = {
-            dir / "dialogues" / (stem + ".dlg.json"),
-            dir / "dialogues" / (stem + ".json"),
-            dir / (stem + ".dlg.json"),
-            dir / norm
+        if (dir.empty()) continue;
+        const std::filesystem::path cands[] = {
+            dir / DEQ_DIALOGUES_DIR / (slug + DEQ_DIALOGUE_FILE_SUFFIX),
+            dir / DEQ_DIALOGUES_DIR / (slug + ".json"),
+            dir / (slug + DEQ_DIALOGUE_FILE_SUFFIX)
         };
-        for (const auto& cand : candidates) {
-            if (util::IsExistingRegularFile(cand)) {
-                return cand;
+        for (const auto& p : cands) {
+            if (util::IsExistingRegularFile(p)) {
+                return p;
             }
         }
     }
-
     return {};
 }
 
@@ -345,30 +245,82 @@ std::optional<DialogueAsset> DialogueEngine::ParseFromJsonText(
 
     DialogueAsset asset;
     asset.id = util::ToLowerTrimmed(root.value("id", std::string(fallback_id)));
-    asset.default_speaker = root.value("speaker", std::string("NPC"));
-    asset.default_portrait = util::NormalizeVirtualPath(root.value("portrait", std::string{}));
+    asset.default_speaker = root.value("speaker", root.value("default_speaker", asset.id));
+    asset.default_portrait = util::NormalizeVirtualPath(
+        root.value("portrait", root.value("default_portrait", std::string{})));
     asset.start_node = util::ToLowerTrimmed(root.value("start_node", std::string("start")));
     if (asset.start_node.empty()) {
         asset.start_node = "start";
     }
 
-    if (root.contains("nodes")) {
-        const auto& nodes_json = root["nodes"];
-        if (nodes_json.is_object()) {
-            for (const auto& [nid, nval] : nodes_json.items()) {
-                if (!nval.is_object()) continue;
-                const std::string key = util::ToLowerTrimmed(nid);
-                if (!key.empty()) {
-                    asset.nodes.emplace(key, ParseNodeObject(key, nval));
+    auto parse_node_obj = [&](const std::string& raw_id, const nlohmann::json& nj) {
+        if (!nj.is_object()) return;
+        const std::string nid = util::ToLowerTrimmed(raw_id);
+        if (nid.empty()) return;
+
+        DialogueNode node;
+        node.id = nid;
+        node.speaker = nj.value("speaker", std::string{});
+        node.portrait = util::NormalizeVirtualPath(nj.value("portrait", std::string{}));
+        node.sound = util::NormalizeVirtualPath(nj.value("sound", std::string{}));
+        node.text = nj.value("text", std::string{});
+
+        if (nj.contains("on_enter") && nj["on_enter"].is_array()) {
+            for (const auto& aj : nj["on_enter"]) {
+                auto act = ParseActionJson(aj);
+                if (act.type != DialogueActionType::None) {
+                    node.on_enter.push_back(std::move(act));
                 }
             }
-        } else if (nodes_json.is_array()) {
-            for (const auto& nval : nodes_json) {
-                if (!nval.is_object()) continue;
-                const std::string key = util::ToLowerTrimmed(nval.value("id", std::string{}));
-                if (!key.empty()) {
-                    asset.nodes.emplace(key, ParseNodeObject(key, nval));
+        }
+
+        if (nj.contains("choices") && nj["choices"].is_array()) {
+            for (const auto& cj : nj["choices"]) {
+                if (!cj.is_object()) continue;
+                DialogueChoice ch;
+                ch.text = cj.value("text", std::string{});
+                ch.condition = cj.value("condition", cj.value("if", std::string{}));
+                ch.next = util::ToLowerTrimmed(cj.value("next", std::string("exit")));
+                if (ch.next.empty()) ch.next = "exit";
+                if (cj.contains("actions") && cj["actions"].is_array()) {
+                    for (const auto& aj : cj["actions"]) {
+                        auto act = ParseActionJson(aj);
+                        if (act.type != DialogueActionType::None) {
+                            ch.actions.push_back(std::move(act));
+                        }
+                    }
                 }
+                node.choices.push_back(std::move(ch));
+            }
+        }
+
+        asset.nodes.emplace(nid, std::move(node));
+    };
+
+    if (root.contains("nodes")) {
+        const auto& nodes_j = root["nodes"];
+        if (nodes_j.is_object()) {
+            for (const auto& [nid, nj] : nodes_j.items()) {
+                parse_node_obj(nid, nj);
+            }
+        } else if (nodes_j.is_array()) {
+            for (const auto& nj : nodes_j) {
+                if (nj.is_object()) {
+                    parse_node_obj(nj.value("id", std::string{}), nj);
+                }
+            }
+        }
+    }
+
+    if (root.contains("_editor_layout") && root["_editor_layout"].is_object()) {
+        for (const auto& [nid, pos] : root["_editor_layout"].items()) {
+            const std::string key = util::ToLowerTrimmed(nid);
+            auto it = asset.nodes.find(key);
+            if (it == asset.nodes.end()) continue;
+            if (pos.is_array() && pos.size() >= 2U && pos[0].is_number() && pos[1].is_number()) {
+                it->second.editor_x = pos[0].get<float>();
+                it->second.editor_y = pos[1].get<float>();
+                it->second.has_editor_pos = true;
             }
         }
     }
@@ -382,7 +334,7 @@ std::optional<DialogueAsset> DialogueEngine::ParseFromJsonText(
 std::optional<DialogueAsset> DialogueEngine::LoadFromFile(
     const std::filesystem::path& file_path,
     std::string_view fallback_id) {
-    std::ifstream in(file_path);
+    std::ifstream in(file_path, std::ios::binary);
     if (!in.is_open()) {
         return std::nullopt;
     }
@@ -391,18 +343,15 @@ std::optional<DialogueAsset> DialogueEngine::LoadFromFile(
     return ParseFromJsonText(ss.str(), fallback_id);
 }
 
-std::string DialogueEngine::SerializeToJson(
-    const DialogueAsset& asset,
-    int indent) {
-    nlohmann::json root;
+std::string DialogueEngine::SerializeToJson(const DialogueAsset& asset, int indent) {
+    nlohmann::json root = nlohmann::json::object();
     root["id"] = asset.id;
     root["speaker"] = asset.default_speaker;
     if (!asset.default_portrait.empty()) {
         root["portrait"] = asset.default_portrait;
     }
-    root["start_node"] = asset.start_node.empty() ? std::string("start") : asset.start_node;
+    root["start_node"] = asset.start_node;
 
-    nlohmann::json nodes_obj = nlohmann::json::object();
     std::vector<std::string> sorted_ids;
     sorted_ids.reserve(asset.nodes.size());
     for (const auto& [nid, _] : asset.nodes) {
@@ -410,51 +359,63 @@ std::string DialogueEngine::SerializeToJson(
     }
     std::sort(sorted_ids.begin(), sorted_ids.end());
 
-    for (const auto& nid : sorted_ids) {
-        const auto& node = asset.nodes.at(nid);
-        nlohmann::json nobj;
-        if (!node.speaker.empty())  nobj["speaker"] = node.speaker;
-        if (!node.portrait.empty()) nobj["portrait"] = node.portrait;
-        if (!node.sound.empty())    nobj["sound"] = node.sound;
-        nobj["text"] = node.text;
+    nlohmann::json nodes_obj = nlohmann::json::object();
+    nlohmann::json layout_obj = nlohmann::json::object();
 
-        if (!node.on_enter.empty()) {
-            auto arr = ActionsToJsonArray(node.on_enter);
-            if (!arr.empty()) {
-                nobj["on_enter"] = std::move(arr);
+    for (const auto& nid : sorted_ids) {
+        const auto& n = asset.nodes.at(nid);
+        nlohmann::json nj = nlohmann::json::object();
+        if (!n.speaker.empty())  nj["speaker"] = n.speaker;
+        if (!n.portrait.empty()) nj["portrait"] = n.portrait;
+        if (!n.sound.empty())    nj["sound"] = n.sound;
+        nj["text"] = n.text;
+
+        if (!n.on_enter.empty()) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& a : n.on_enter) {
+                if (a.type != DialogueActionType::None) {
+                    arr.push_back(SerializeActionJson(a));
+                }
             }
+            if (!arr.empty()) nj["on_enter"] = std::move(arr);
         }
 
         nlohmann::json ch_arr = nlohmann::json::array();
-        for (const auto& ch : node.choices) {
-            nlohmann::json cobj;
-            cobj["text"] = ch.text;
-            if (!ch.condition.empty()) {
-                cobj["condition"] = ch.condition;
-            }
-            cobj["next"] = ch.next.empty() ? std::string("exit") : ch.next;
+        for (const auto& ch : n.choices) {
+            nlohmann::json cj = nlohmann::json::object();
+            cj["text"] = ch.text;
+            if (!ch.condition.empty()) cj["condition"] = ch.condition;
+            cj["next"] = ch.next.empty() ? std::string("exit") : ch.next;
             if (!ch.actions.empty()) {
-                auto arr = ActionsToJsonArray(ch.actions);
-                if (!arr.empty()) {
-                    cobj["actions"] = std::move(arr);
+                nlohmann::json a_arr = nlohmann::json::array();
+                for (const auto& a : ch.actions) {
+                    if (a.type != DialogueActionType::None) {
+                        a_arr.push_back(SerializeActionJson(a));
+                    }
                 }
+                if (!a_arr.empty()) cj["actions"] = std::move(a_arr);
             }
-            ch_arr.push_back(std::move(cobj));
+            ch_arr.push_back(std::move(cj));
         }
-        nobj["choices"] = std::move(ch_arr);
-        nodes_obj[nid] = std::move(nobj);
+        nj["choices"] = std::move(ch_arr);
+        nodes_obj[nid] = std::move(nj);
+
+        if (n.has_editor_pos) {
+            layout_obj[nid] = nlohmann::json::array({ n.editor_x, n.editor_y });
+        }
     }
 
     root["nodes"] = std::move(nodes_obj);
-    return (indent >= 0) ? (root.dump(indent) + "\n") : root.dump();
+    if (!layout_obj.empty()) {
+        root["_editor_layout"] = std::move(layout_obj);
+    }
+
+    return root.dump(indent);
 }
 
 bool DialogueEngine::SaveToFile(
     const std::filesystem::path& file_path,
     const DialogueAsset& asset) {
-    if (file_path.empty()) {
-        return false;
-    }
     std::error_code ec;
     if (file_path.has_parent_path()) {
         std::filesystem::create_directories(file_path.parent_path(), ec);
@@ -463,7 +424,7 @@ bool DialogueEngine::SaveToFile(
     if (!out.is_open()) {
         return false;
     }
-    const std::string text = SerializeToJson(asset, 2);
+    const std::string text = SerializeToJson(asset, 2) + "\n";
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     return out.good();
 }
@@ -471,75 +432,52 @@ bool DialogueEngine::SaveToFile(
 std::vector<std::string> DialogueEngine::ValidateAsset(const DialogueAsset& asset) {
     std::vector<std::string> issues;
     if (asset.nodes.empty()) {
-        issues.push_back("Dialogue has no nodes.");
+        issues.push_back("Missing nodes: dialogue has no nodes.");
         return issues;
     }
-
-    const std::string start = util::ToLowerTrimmed(asset.start_node);
-    if (start.empty() || !asset.nodes.contains(start)) {
+    if (!asset.nodes.contains(asset.start_node)) {
         issues.push_back("Missing start_node '" + asset.start_node + "'.");
     }
 
     std::unordered_set<std::string> reachable;
     std::queue<std::string> q;
-    if (asset.nodes.contains(start)) {
-        reachable.insert(start);
-        q.push(start);
-    }
-
-    auto collect_set_node_targets = [&](const std::vector<DialogueAction>& actions, const std::string& where) {
-        for (const auto& act : actions) {
-            if (act.type == DialogueActionType::SetNode) {
-                const std::string dst = util::ToLowerTrimmed(act.text);
-                if (dst.empty()) {
-                    issues.push_back(where + ": set_node has empty target node.");
-                } else if ((act.target.empty() || util::EqualsIgnoreCase(act.target, "self")) &&
-                           !asset.nodes.contains(dst)) {
-                    issues.push_back(where + ": set_node references missing node '" + dst + "'.");
-                } else if (asset.nodes.contains(dst) && reachable.insert(dst).second) {
-                    q.push(dst);
-                }
-            }
-        }
-    };
-
-    for (const auto& [nid, node] : asset.nodes) {
-        if (node.text.empty()) {
-            issues.push_back("Node '" + nid + "' has empty dialogue text.");
-        }
-        collect_set_node_targets(node.on_enter, "Node '" + nid + "' on_enter");
-
-        for (std::size_t i = 0; i < node.choices.size(); ++i) {
-            const auto& ch = node.choices[i];
-            const std::string ch_ref = "Node '" + nid + "' choice #" + std::to_string(i + 1U);
-            if (!IsExitNodeId(ch.next)) {
-                const std::string next_key = util::ToLowerTrimmed(ch.next);
-                if (!asset.nodes.contains(next_key)) {
-                    issues.push_back(ch_ref + " points to missing node '" + ch.next + "'.");
-                }
-            }
-            collect_set_node_targets(ch.actions, ch_ref);
-        }
+    if (asset.nodes.contains(asset.start_node)) {
+        reachable.insert(asset.start_node);
+        q.push(asset.start_node);
     }
 
     while (!q.empty()) {
-        const std::string cur = std::move(q.front());
+        const std::string cur_id = q.front();
         q.pop();
-        const auto it = asset.nodes.find(cur);
-        if (it == asset.nodes.end()) continue;
-        for (const auto& ch : it->second.choices) {
-            if (!IsExitNodeId(ch.next)) {
-                const std::string next_key = util::ToLowerTrimmed(ch.next);
-                if (asset.nodes.contains(next_key) && reachable.insert(next_key).second) {
-                    q.push(next_key);
+        const auto& node = asset.nodes.at(cur_id);
+        for (const auto& ch : node.choices) {
+            if (!IsExitTarget(ch.next)) {
+                const std::string target = util::ToLowerTrimmed(ch.next);
+                if (asset.nodes.contains(target) && reachable.insert(target).second) {
+                    q.push(target);
+                }
+            }
+            for (const auto& a : ch.actions) {
+                if (a.type == DialogueActionType::SetNode) {
+                    const std::string target = util::ToLowerTrimmed(a.text);
+                    if (asset.nodes.contains(target) && reachable.insert(target).second) {
+                        q.push(target);
+                    }
                 }
             }
         }
     }
 
-    for (const auto& [nid, _] : asset.nodes) {
+    for (const auto& [nid, node] : asset.nodes) {
+        for (std::size_t i = 0; i < node.choices.size(); ++i) {
+            const auto& ch = node.choices[i];
+            if (!IsExitTarget(ch.next) && !asset.nodes.contains(util::ToLowerTrimmed(ch.next))) {
+                issues.push_back("Node '" + nid + "' choice #" + std::to_string(i + 1U) +
+                                 " points to missing node '" + ch.next + "'.");
+            }
+        }
         if (!reachable.contains(nid)) {
-            issues.push_back("Node '" + nid + "' is unreachable from start_node (OK if set via set_node).");
+            issues.push_back("Unreachable node '" + nid + "' (not linked from start_node).");
         }
     }
 
@@ -572,140 +510,12 @@ std::string DialogueEngine::ResolveSpeakerName(
         node_id = loaded->start_node;
     }
 
+    std::string raw_speaker = loaded->default_speaker;
     if (const auto it = loaded->nodes.find(node_id);
         it != loaded->nodes.end() && !it->second.speaker.empty()) {
-        return it->second.speaker;
+        raw_speaker = it->second.speaker;
     }
-    return loaded->default_speaker;
-}
-
-void DialogueEngine::ExecuteActions(
-    const std::vector<DialogueAction>& actions,
-    const DialogueSession& session,
-    RpgStateStore& store,
-    DialogueExecutionEffects& out_effects) {
-    auto resolve_target_npc_id = [&](const std::string& raw_target) -> std::string {
-        const std::string lower = util::ToLowerTrimmed(raw_target);
-        if (lower.empty() || lower == "self") {
-            return session.npc_id;
-        }
-        return lower;
-    };
-
-    auto ensure_npc_effect = [&](const std::string& raw_target) -> DialogueNpcEffect& {
-        const std::string lower = util::ToLowerTrimmed(raw_target);
-        const std::string key = (lower == "self") ? std::string{} : lower;
-        for (auto& eff : out_effects.npc_effects) {
-            if (eff.target_npc_id == key) {
-                return eff;
-            }
-        }
-        DialogueNpcEffect created;
-        created.target_npc_id = key;
-        out_effects.npc_effects.push_back(std::move(created));
-        return out_effects.npc_effects.back();
-    };
-
-    for (const auto& act : actions) {
-        switch (act.type) {
-        case DialogueActionType::SetFlag:
-            store.SetFlag(act.key, act.bool_value);
-            break;
-
-        case DialogueActionType::SetVar:
-            store.SetVar(act.key, act.int_value);
-            break;
-
-        case DialogueActionType::AddVar:
-            store.AddVar(act.key, act.int_value);
-            break;
-
-        case DialogueActionType::GiveItem:
-            store.AddItem(act.key, std::max<std::int32_t>(1, act.int_value));
-            break;
-
-        case DialogueActionType::TakeItem:
-            store.AddItem(act.key, -std::max<std::int32_t>(1, act.int_value));
-            break;
-
-        case DialogueActionType::SetQuest:
-            store.SetQuest(
-                act.key,
-                act.int_value,
-                ParseQuestStatusValue(act.status),
-                act.title,
-                act.summary);
-            break;
-
-        case DialogueActionType::SetDisposition: {
-            const int disp = ParseDispositionValue(act.text);
-            const std::string persisted_id = resolve_target_npc_id(act.target);
-            if (!persisted_id.empty()) {
-                store.SetNpcDisposition(persisted_id, disp);
-                if (disp != DEQUAKE_DISP_HOSTILE) {
-                    store.SetNpcProvoked(persisted_id, false);
-                }
-            }
-            auto& eff = ensure_npc_effect(act.target);
-            eff.has_disposition = true;
-            eff.disposition = disp;
-            break;
-        }
-
-        case DialogueActionType::SetSkin: {
-            const std::int32_t skin = std::max<std::int32_t>(0, act.int_value);
-            const std::string persisted_id = resolve_target_npc_id(act.target);
-            if (!persisted_id.empty()) {
-                store.SetNpcSkinnum(persisted_id, skin);
-            }
-            auto& eff = ensure_npc_effect(act.target);
-            eff.has_skinnum = true;
-            eff.skinnum = skin;
-            break;
-        }
-
-        case DialogueActionType::SetNode: {
-            const std::string next_node = util::ToLowerTrimmed(act.text);
-            const std::string persisted_id = resolve_target_npc_id(act.target);
-            if (!persisted_id.empty()) {
-                store.SetNpcDialogueNode(persisted_id, next_node);
-            }
-            auto& eff = ensure_npc_effect(act.target);
-            eff.has_next_node = true;
-            eff.next_node = next_node;
-            break;
-        }
-
-        case DialogueActionType::FireTarget:
-            if (!act.target.empty()) {
-                out_effects.fire_targets.push_back(act.target);
-            }
-            break;
-
-        case DialogueActionType::GiveQ2Item:
-            if (!act.key.empty()) {
-                out_effects.q2_items.push_back(
-                    DialogueQ2ItemGrant{ act.key, std::max<std::int32_t>(1, act.int_value) });
-            }
-            break;
-
-        case DialogueActionType::PlaySound:
-            if (!act.text.empty()) {
-                out_effects.play_sound = act.text;
-            }
-            break;
-
-        case DialogueActionType::Print:
-            if (!act.text.empty()) {
-                out_effects.print_message = act.text;
-            }
-            break;
-
-        case DialogueActionType::None:
-        default:
-            break;
-        }
-    }
+    return store.ExpandTextTemplates(raw_speaker);
 }
 
 bool DialogueEngine::OpenSession(
@@ -717,9 +527,6 @@ bool DialogueEngine::OpenSession(
     const std::vector<std::filesystem::path>& search_dirs,
     RpgStateStore& store,
     DialogueExecutionEffects& out_effects) {
-    CloseSession(session);
-    out_effects = DialogueExecutionEffects{};
-
     const auto file_path = FindDialogueFile(dialogue_id, search_dirs);
     if (file_path.empty()) {
         return false;
@@ -730,35 +537,8 @@ bool DialogueEngine::OpenSession(
         return false;
     }
 
-    std::string start_id = util::ToLowerTrimmed(start_node_override);
-    if (start_id.empty() && !npc_id.empty()) {
-        if (const auto* st = store.FindNpc(npc_id); st && !st->dialogue_node.empty()) {
-            start_id = util::ToLowerTrimmed(st->dialogue_node);
-        }
-    }
-    if (start_id.empty() || !loaded->nodes.contains(start_id)) {
-        start_id = loaded->start_node;
-    }
-    if (!loaded->nodes.contains(start_id)) {
-        start_id = loaded->nodes.begin()->first;
-    }
-
-    session.active = true;
-    session.has_wide_panel = HasWidePanelAsset(search_dirs);
-    session.npc_edict_num = npc_edict_num;
-    session.npc_id = util::ToLowerTrimmed(npc_id);
-    session.asset = std::move(*loaded);
-    session.current_node_id = std::move(start_id);
-    session.selected_choice = 0;
-
-    if (const DialogueNode* node = session.CurrentNode()) {
-        ExecuteActions(node->on_enter, session, store, out_effects);
-        if (out_effects.play_sound.empty() && !node->sound.empty()) {
-            out_effects.play_sound = node->sound;
-        }
-    }
-
-    return true;
+    return OpenSessionFromAsset(
+        session, std::move(*loaded), start_node_override, npc_edict_num, npc_id, store, out_effects);
 }
 
 bool DialogueEngine::OpenSessionFromAsset(
@@ -811,21 +591,14 @@ bool DialogueEngine::MoveSelection(
     DialogueSession& session,
     int delta,
     const RpgStateStore& store) {
-    if (!session.active) {
-        return false;
-    }
+    if (!session.active) return false;
     const auto visible = session.VisibleChoiceIndices(store);
-    const int count = visible.empty() ? 1 : static_cast<int>(visible.size());
+    const int count = static_cast<int>(visible.size());
     if (count <= 1) {
         session.selected_choice = 0;
         return false;
     }
-
-    int next = (session.selected_choice + delta) % count;
-    if (next < 0) {
-        next += count;
-    }
-    session.selected_choice = next;
+    session.selected_choice = ((session.selected_choice + delta) % count + count) % count;
     return true;
 }
 
@@ -835,9 +608,7 @@ bool DialogueEngine::Choose(
     RpgStateStore& store,
     DialogueExecutionEffects& out_effects) {
     out_effects = DialogueExecutionEffects{};
-    if (!session.active) {
-        return false;
-    }
+    if (!session.active) return false;
 
     const DialogueNode* node = session.CurrentNode();
     if (!node) {
@@ -858,23 +629,23 @@ bool DialogueEngine::Choose(
         return false;
     }
 
-    const DialogueChoice choice = node->choices[visible[static_cast<std::size_t>(pick)]];
-    ExecuteActions(choice.actions, session, store, out_effects);
+    const DialogueChoice& ch = node->choices[visible[static_cast<std::size_t>(pick)]];
+    ExecuteActions(ch.actions, session, store, out_effects);
 
-    if (IsExitNodeId(choice.next)) {
+    if (IsExitTarget(ch.next)) {
         CloseSession(session);
         out_effects.closed = true;
         return true;
     }
 
-    const std::string next_key = util::ToLowerTrimmed(choice.next);
-    if (!session.asset.nodes.contains(next_key)) {
+    const std::string next_id = util::ToLowerTrimmed(ch.next);
+    if (!session.asset.nodes.contains(next_id)) {
         CloseSession(session);
         out_effects.closed = true;
         return true;
     }
 
-    session.current_node_id = next_key;
+    session.current_node_id = next_id;
     session.selected_choice = 0;
 
     if (const DialogueNode* next_node = session.CurrentNode()) {
@@ -889,30 +660,138 @@ bool DialogueEngine::Choose(
 
 void DialogueEngine::CloseSession(DialogueSession& session) noexcept {
     session.active = false;
-    session.has_wide_panel = true;
     session.npc_edict_num = 0;
     session.npc_id.clear();
-    session.asset = DialogueAsset{};
     session.current_node_id.clear();
     session.selected_choice = 0;
 }
 
-std::string DialogueEngine::SanitizeLayoutText(std::string_view raw, std::size_t max_chars) {
-    std::string out;
-    out.reserve(std::min(raw.size(), max_chars));
-    for (unsigned char c : raw) {
-        if (out.size() >= max_chars) {
+void DialogueEngine::ExecuteActions(
+    const std::vector<DialogueAction>& actions,
+    const DialogueSession& session,
+    RpgStateStore& store,
+    DialogueExecutionEffects& out_effects) {
+    auto ensure_npc_effect = [&](std::string_view raw_target) -> DialogueNpcEffect& {
+        std::string target = util::ToLowerTrimmed(raw_target);
+        if (target == "self") {
+            target.clear();
+        }
+        for (auto& existing : out_effects.npc_effects) {
+            if (existing.target_npc_id == target) {
+                return existing;
+            }
+        }
+        DialogueNpcEffect ne;
+        ne.target_npc_id = std::move(target);
+        out_effects.npc_effects.push_back(std::move(ne));
+        return out_effects.npc_effects.back();
+    };
+
+    for (const auto& act : actions) {
+        using T = DialogueActionType;
+        switch (act.type) {
+        case T::SetFlag:
+            store.SetFlag(act.key, act.bool_value);
+            break;
+        case T::SetVar:
+            store.SetVar(act.key, act.int_value);
+            break;
+        case T::AddVar:
+            store.AddVar(act.key, act.int_value);
+            break;
+        case T::GiveItem:
+            store.AddItem(act.key, std::max<std::int32_t>(1, act.int_value));
+            break;
+        case T::TakeItem:
+            store.AddItem(act.key, -std::max<std::int32_t>(1, act.int_value));
+            break;
+        case T::SetQuest:
+            store.SetQuest(
+                act.key,
+                act.int_value,
+                ParseQuestStatusValue(act.status),
+                store.ExpandTextTemplates(act.title),
+                store.ExpandTextTemplates(act.summary));
+            break;
+        case T::SetDisposition: {
+            const int disp = ParseDispositionValue(act.text);
+            auto& ne = ensure_npc_effect(act.target);
+            ne.has_disposition = true;
+            ne.disposition = disp;
+            const std::string resolved_id = ne.target_npc_id.empty() ? session.npc_id : ne.target_npc_id;
+            if (!resolved_id.empty()) {
+                store.SetNpcDisposition(resolved_id, disp);
+            }
             break;
         }
-        if (c == '"') {
-            out.push_back('\'');
-        } else if (c == '\r' || c == '\n' || c == '\t') {
-            out.push_back(' ');
-        } else if (c >= 32) {
-            out.push_back(static_cast<char>(c));
+        case T::SetSkin: {
+            auto& ne = ensure_npc_effect(act.target);
+            ne.has_skinnum = true;
+            ne.skinnum = act.int_value;
+            const std::string resolved_id = ne.target_npc_id.empty() ? session.npc_id : ne.target_npc_id;
+            if (!resolved_id.empty()) {
+                store.SetNpcSkinnum(resolved_id, act.int_value);
+            }
+            break;
+        }
+        case T::SetNode: {
+            auto& ne = ensure_npc_effect(act.target);
+            ne.has_next_node = true;
+            ne.next_node = util::ToLowerTrimmed(act.text);
+            const std::string resolved_id = ne.target_npc_id.empty() ? session.npc_id : ne.target_npc_id;
+            if (!resolved_id.empty()) {
+                store.SetNpcDialogueNode(resolved_id, ne.next_node);
+            }
+            break;
+        }
+        case T::JoinSquad: {
+            auto& ne = ensure_npc_effect(act.target);
+            ne.squad_change = 1;
+            ne.has_disposition = true;
+            ne.disposition = DEQUAKE_DISP_FRIENDLY;
+            const std::string resolved_id = ne.target_npc_id.empty() ? session.npc_id : ne.target_npc_id;
+            if (!resolved_id.empty()) {
+                store.SetNpcDisposition(resolved_id, DEQUAKE_DISP_FRIENDLY);
+            }
+            break;
+        }
+        case T::LeaveSquad: {
+            auto& ne = ensure_npc_effect(act.target);
+            ne.squad_change = -1;
+            break;
+        }
+        case T::FireTarget:
+            if (!act.target.empty()) {
+                out_effects.fire_targets.push_back(act.target);
+            }
+            break;
+        case T::GiveQ2Item:
+            if (!act.key.empty()) {
+                out_effects.q2_items.push_back(DialogueQ2ItemGrant{
+                    act.key,
+                    std::max<std::int32_t>(1, act.int_value)
+                });
+            }
+            break;
+        case T::PlaySound:
+            if (!act.text.empty()) {
+                out_effects.play_sound = act.text;
+            }
+            break;
+        case T::Print:
+            if (!act.text.empty()) {
+                out_effects.print_message = store.ExpandTextTemplates(act.text);
+            }
+            break;
+        case T::None:
+        default:
+            break;
         }
     }
-    return out;
+}
+
+std::string DialogueEngine::SanitizeLayoutText(std::string_view raw, std::size_t max_chars) {
+    return util::SanitizeLayoutText(raw, max_chars);
 }
 
 std::vector<std::string> DialogueEngine::WrapText(
@@ -921,197 +800,90 @@ std::vector<std::string> DialogueEngine::WrapText(
     std::size_t first_lines_count,
     std::size_t normal_width,
     std::size_t max_lines) {
-    std::vector<std::string> lines;
-    if (text.empty() || max_lines == 0) {
-        return lines;
-    }
-
-    auto width_for_line = [&](std::size_t line_idx) noexcept {
-        return (line_idx < first_lines_count) ? first_lines_width : normal_width;
-    };
-
-    std::size_t pos = 0;
-    while (pos < text.size() && lines.size() < max_lines) {
-        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\r')) {
-            ++pos;
-        }
-        if (pos >= text.size()) {
-            break;
-        }
-        if (text[pos] == '\n') {
-            lines.emplace_back();
-            ++pos;
-            continue;
-        }
-
-        const std::size_t max_w = width_for_line(lines.size());
-        std::string line;
-
-        while (pos < text.size() && text[pos] != '\n') {
-            if (text[pos] == '\r') {
-                ++pos;
-                continue;
-            }
-            std::size_t word_start = pos;
-            while (pos < text.size() && text[pos] != ' ' && text[pos] != '\n' && text[pos] != '\r') {
-                ++pos;
-            }
-            const std::string word = SanitizeLayoutText(text.substr(word_start, pos - word_start), max_w);
-            if (!word.empty()) {
-                if (line.empty()) {
-                    line = word;
-                } else if (line.size() + 1U + word.size() <= max_w) {
-                    line.push_back(' ');
-                    line += word;
-                } else {
-                    pos = word_start;
-                    break;
-                }
-            }
-            while (pos < text.size() && text[pos] == ' ') {
-                ++pos;
-            }
-        }
-
-        if (pos < text.size() && text[pos] == '\n') {
-            ++pos;
-        }
-        lines.push_back(std::move(line));
-    }
-
-    if (pos < text.size() && !lines.empty()) {
-        std::string& last = lines.back();
-        const std::size_t max_w = width_for_line(lines.size() - 1U);
-        if (last.size() + 3U > max_w && max_w >= 3U) {
-            last.resize(max_w - 3U);
-        }
-        last += "...";
-    }
-
-    return lines;
+    return util::WrapLayoutText(text, first_lines_width, first_lines_count, normal_width, max_lines);
 }
 
 std::vector<std::string> DialogueEngine::WrapTextForQuake2(
     std::string_view text,
-    bool /*has_portrait*/) {
-    // Портрет вынесен над текстовой рамкой, поэтому текст всегда занимает полную ширину
-    return WrapText(text, kDialogueLineWidth, kDialogueMaxLines, kDialogueLineWidth, kDialogueMaxLines);
+    bool has_portrait) {
+    if (has_portrait) {
+        return WrapText(text, 28U, 5U, 36U, kDialogueMaxLines);
+    }
+    return WrapText(text, 36U, kDialogueMaxLines, 36U, kDialogueMaxLines);
 }
 
 std::string DialogueEngine::BuildQuake2Layout(
     const DialogueSession& session,
     const RpgStateStore& store) {
-    if (!session.active) {
-        return {};
-    }
     const DialogueNode* node = session.CurrentNode();
     if (!node) {
         return {};
     }
 
-    const std::string& speaker = node->speaker.empty() ? session.asset.default_speaker : node->speaker;
+    const std::string raw_speaker = node->speaker.empty() ? session.asset.default_speaker : node->speaker;
+    const std::string speaker = store.ExpandTextTemplates(raw_speaker);
     const std::string& portrait = node->portrait.empty() ? session.asset.default_portrait : node->portrait;
+    const std::string expanded_text = store.ExpandTextTemplates(node->text);
 
-    std::string layout;
-    layout.reserve(768U);
+    std::string out;
+    out.reserve(kMaxSafeLayoutBytes);
 
-    auto append_checked = [&](const std::string& chunk) {
-        if (layout.size() + chunk.size() < kMaxSafeLayoutBytes) {
-            layout += chunk;
+    if (session.has_wide_panel) {
+        out += "xv 0 yv 120 picn dequake/dlg_panel ";
+    } else {
+        out += "xv 32 yv 120 picn inventory ";
+    }
+
+    const bool has_pic = !portrait.empty();
+    if (has_pic) {
+        out += "xv 10 yv 128 picn " + SanitizeLayoutText(portrait, 64U) + " ";
+    }
+
+    const int text_x = has_pic ? 82 : 16;
+    auto append_cmd = [&](const std::string& cmd) {
+        if (out.size() + cmd.size() + 32U < kMaxSafeLayoutBytes) {
+            out += cmd;
         }
     };
 
-    // 1. Полноширинная нижняя RPG-панель (высота 112px: yb -112 .. yb 0)
-    if (session.has_wide_panel) {
-        // 640x112 по центру (xv -160 .. +480) перекрывает 4:3, 16:9 и 21:9 от края до края
-        append_checked("xv -160 yb -112 picn dequake/dlg_panel ");
-    } else {
-        // Резервная подложка из стандартного backtile (64x64), если dlg_panel ещё не создан
-        for (int row_y : { -112, -64 }) {
-            for (int x = -64; x <= 320; x += 64) {
-                append_checked("xv " + std::to_string(x) + " yb " + std::to_string(row_y) + " picn backtile ");
-            }
-        }
-    }
+    append_cmd("xv " + std::to_string(text_x) + " yv 126 string2 \"" +
+               SanitizeLayoutText(speaker, 28U) + "\" ");
 
-    // 2. Портрет над верхней кромкой текстовой рамки с лёгким нахлёстом, ~10% от левого края (xl 40)
-    if (!portrait.empty()) {
-        append_checked("xl 40 yb -162 picn \"" + SanitizeLayoutText(portrait, 48U) + "\" ");
-    }
-
-    // 3. Имя говорящего (по центру экрана)
-    const std::string spk = SanitizeLayoutText(speaker, 36U);
-    if (!spk.empty()) {
-        append_checked("xv " + std::to_string(CenterXvForChars(spk.size())) +
-                       " yb -104 string2 \"" + spk + "\" ");
-    }
-
-    // 4. Текст реплики NPC (до 4 строк, каждая отцентрована)
-    const auto lines = WrapTextForQuake2(node->text, !portrait.empty());
-    int y = -92;
-    for (const auto& line : lines) {
-        if (!line.empty()) {
-            append_checked("xv " + std::to_string(CenterXvForChars(line.size())) +
-                           " yb " + std::to_string(y) + " string \"" + line + "\" ");
-        }
+    const auto wrapped = WrapTextForQuake2(expanded_text, has_pic);
+    int y = 138;
+    for (std::size_t i = 0; i < wrapped.size(); ++i) {
+        const int lx = (has_pic && i < 5U) ? text_x : 16;
+        append_cmd("xv " + std::to_string(lx) + " yv " + std::to_string(y) +
+                   " string \"" + wrapped[i] + "\" ");
         y += 9;
     }
 
-    // 5. Варианты ответа: центрированный блок с ровным левым выравниванием номеров 1..5
     const auto visible = session.VisibleChoiceIndices(store);
-    int choice_y = std::max(y + 4, -56);
-
+    int cy = std::max(y + 4, 182);
     if (visible.empty()) {
-        const std::string cont = ">1. [Continue]";
-        append_checked("xv " + std::to_string(CenterXvForChars(cont.size())) +
-                       " yb " + std::to_string(choice_y) + " string2 \"" + cont + "\" ");
+        append_cmd("xv 16 yv " + std::to_string(cy) + " string2 \">1. [Continue]\" ");
     } else {
         const int total = static_cast<int>(visible.size());
         const int sel = std::clamp(session.selected_choice, 0, total - 1);
-        const int max_shown = (choice_y <= -55) ? 5 : 4;
-        int start = 0;
-        if (total > max_shown) {
-            start = std::clamp(sel - (max_shown / 2), 0, total - max_shown);
+        const int max_show = 5;
+        int first_show = 0;
+        if (total > max_show && sel >= max_show) {
+            first_show = sel - max_show + 1;
         }
-        const int end = std::min(total, start + max_shown);
-
-        struct FormattedChoice {
-            std::string full_text;
-            bool selected = false;
-        };
-        std::vector<FormattedChoice> rows;
-        rows.reserve(static_cast<std::size_t>(end - start));
-
-        std::size_t max_len = 0;
-        for (int i = start; i < end; ++i) {
+        const int end_show = std::min(total, first_show + max_show);
+        for (int i = first_show; i < end_show; ++i) {
             const auto& ch = node->choices[visible[static_cast<std::size_t>(i)]];
+            const std::string ch_text = store.ExpandTextTemplates(ch.text);
             const bool is_sel = (i == sel);
             const std::string prefix = (is_sel ? ">" : " ") + std::to_string(i + 1) + ". ";
-            const std::string text = SanitizeLayoutText(ch.text, 38U - prefix.size());
-            std::string full = prefix + text;
-            max_len = std::max(max_len, full.size());
-            rows.push_back(FormattedChoice{ std::move(full), is_sel });
-        }
-
-        const int block_x = CenterXvForChars(max_len);
-        for (const auto& row : rows) {
-            if (choice_y > -18) {
-                break;
-            }
-            const char* cmd = row.selected ? "string2" : "string";
-            append_checked("xv " + std::to_string(block_x) +
-                           " yb " + std::to_string(choice_y) +
-                           " " + cmd + " \"" + row.full_text + "\" ");
-            choice_y += 9;
+            append_cmd("xv 16 yv " + std::to_string(cy) +
+                       (is_sel ? " string2 \"" : " string \"") +
+                       SanitizeLayoutText(prefix + ch_text, 36U) + "\" ");
+            cy += 9;
         }
     }
 
-    // 6. Нижняя строка подсказки по центру
-    const std::string hint = "1-5 | Wheel/WS | Enter/Space | Tab";
-    append_checked("xv " + std::to_string(CenterXvForChars(hint.size())) +
-                   " yb -10 string \"" + hint + "\" ");
-
-    return layout;
+    return out;
 }
 
 } // namespace dequake::rpg

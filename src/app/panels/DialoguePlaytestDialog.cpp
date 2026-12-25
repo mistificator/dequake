@@ -12,11 +12,11 @@ namespace {
 
 const char* DispositionLabel(int d) noexcept {
     switch (d) {
-        case DEQUAKE_DISP_HOSTILE:  return "hostile";
-        case DEQUAKE_DISP_PASSIVE:  return "passive";
-        case DEQUAKE_DISP_NEUTRAL:  return "neutral";
-        case DEQUAKE_DISP_FRIENDLY: return "friendly";
-        default:                    return "default";
+    case DEQUAKE_DISP_HOSTILE:  return "hostile";
+    case DEQUAKE_DISP_PASSIVE:  return "passive";
+    case DEQUAKE_DISP_NEUTRAL:  return "neutral";
+    case DEQUAKE_DISP_FRIENDLY: return "friendly";
+    default:                    return "default";
     }
 }
 
@@ -49,6 +49,10 @@ void DialoguePlaytestDialog::BuildUi() {
     node_badge_label_ = new QLabel("Node: -", this);
     node_badge_label_->setStyleSheet("font-weight: bold; color: #93c5fd;");
     top_bar->addWidget(node_badge_label_, 1);
+
+    auto* gender_btn = new QPushButton("Hero: Male", this);
+    gender_btn->setToolTip("Toggle simulated hero gender to test {g:male|female} templates and hero_gender conditions.");
+    top_bar->addWidget(gender_btn);
 
     show_locked_check_ = new QCheckBox("Show locked choices", this);
     show_locked_check_->setChecked(true);
@@ -138,6 +142,21 @@ void DialoguePlaytestDialog::BuildUi() {
     split->setStretchFactor(0, 3);
     split->setStretchFactor(1, 2);
 
+    connect(gender_btn, &QPushButton::clicked, this, [this, gender_btn]() {
+        const bool next_female = (state_.Hero().gender == rpg::RpgHeroGender::Male);
+        state_.SetHeroProfile(
+            next_female ? rpg::RpgHeroGender::Female : rpg::RpgHeroGender::Male,
+            next_female ? "Kira" : "Bitterman",
+            next_female ? "female/athena" : "male/grunt",
+            true);
+        gender_btn->setText(next_female ? "Hero: Female" : "Hero: Male");
+        effects_log_->appendPlainText(
+            QString("[manual] hero = %1 (%2)")
+                .arg(QString::fromStdString(state_.Hero().name), next_female ? "female" : "male"));
+        RefreshView();
+        RefreshStateInspector();
+    });
+
     connect(show_locked_check_, &QCheckBox::toggled, this, [this](bool) { RefreshView(); });
     connect(restart_btn, &QPushButton::clicked, this, [this]() { StartSession(false); });
     connect(reset_btn, &QPushButton::clicked, this, [this]() { StartSession(true); });
@@ -198,8 +217,8 @@ void DialoguePlaytestDialog::LogEffects(const rpg::DialogueExecutionEffects& eff
     }
     for (const auto& ne : eff.npc_effects) {
         const QString who = ne.target_npc_id.empty()
-            ? QString("self")
-            : QString::fromStdString(ne.target_npc_id);
+        ? QString("self")
+        : QString::fromStdString(ne.target_npc_id);
         if (ne.has_disposition) {
             effects_log_->appendPlainText(
                 QString("[set_disposition] %1 -> %2").arg(who, DispositionLabel(ne.disposition)));
@@ -211,6 +230,16 @@ void DialoguePlaytestDialog::LogEffects(const rpg::DialogueExecutionEffects& eff
         if (ne.has_next_node) {
             effects_log_->appendPlainText(
                 QString("[set_node] %1 -> '%2'").arg(who, QString::fromStdString(ne.next_node)));
+        }
+        if (ne.squad_change > 0) {
+            rpg::RpgSquadMember m;
+            m.npc_id = ne.target_npc_id.empty() ? session_.npc_id : ne.target_npc_id;
+            m.display_name = session_.asset.default_speaker;
+            state_.AddOrUpdateSquadMember(m);
+            effects_log_->appendPlainText(QString("[join_squad] %1 joined squad").arg(who));
+        } else if (ne.squad_change < 0) {
+            state_.RemoveSquadMember(ne.target_npc_id.empty() ? session_.npc_id : ne.target_npc_id);
+            effects_log_->appendPlainText(QString("[leave_squad] %1 left squad").arg(who));
         }
     }
     if (eff.closed) {
@@ -235,7 +264,9 @@ void DialoguePlaytestDialog::RefreshView() {
         return;
     }
 
-    const std::string& speaker = node->speaker.empty() ? session_.asset.default_speaker : node->speaker;
+    const std::string raw_speaker = node->speaker.empty() ? session_.asset.default_speaker : node->speaker;
+    const std::string speaker = state_.ExpandTextTemplates(raw_speaker);
+    const std::string expanded_text = state_.ExpandTextTemplates(node->text);
     const std::string& portrait = node->portrait.empty() ? session_.asset.default_portrait : node->portrait;
 
     node_badge_label_->setText(
@@ -243,7 +274,7 @@ void DialoguePlaytestDialog::RefreshView() {
             .arg(QString::fromStdString(node->id))
             .arg(portrait.empty() ? QString{} : QString("  |  Portrait: %1").arg(QString::fromStdString(portrait))));
     speaker_label_->setText(QString::fromStdString(speaker));
-    dialogue_text_label_->setText(QString::fromStdString(node->text));
+    dialogue_text_label_->setText(QString::fromStdString(expanded_text));
 
     int visible_idx = 0;
     const bool show_locked = show_locked_check_->isChecked();
@@ -251,10 +282,11 @@ void DialoguePlaytestDialog::RefreshView() {
     for (std::size_t i = 0; i < node->choices.size(); ++i) {
         const auto& ch = node->choices[i];
         const bool unlocked = ch.condition.empty() || state_.EvaluateCondition(ch.condition);
+        const std::string ch_text = state_.ExpandTextTemplates(ch.text);
 
         if (unlocked) {
             const int pick_idx = visible_idx++;
-            QString label = QString("%1. %2").arg(pick_idx + 1).arg(QString::fromStdString(ch.text));
+            QString label = QString("%1. %2").arg(pick_idx + 1).arg(QString::fromStdString(ch_text));
             if (!ch.next.empty()) {
                 label += QString("   [%1]").arg(QString::fromStdString(ch.next));
             }
@@ -266,8 +298,8 @@ void DialoguePlaytestDialog::RefreshView() {
             choices_layout_->addWidget(btn);
         } else if (show_locked) {
             QString label = QString("[LOCKED] %1   (requires: %2)")
-                                .arg(QString::fromStdString(ch.text))
-                                .arg(QString::fromStdString(ch.condition));
+            .arg(QString::fromStdString(ch_text))
+                .arg(QString::fromStdString(ch.condition));
             auto* btn = new QPushButton(label, choices_container_);
             btn->setEnabled(false);
             btn->setStyleSheet("QPushButton { text-align: left; padding: 5px 10px; color: #94a3b8; }");

@@ -67,6 +67,18 @@ inline std::string PathToUtf8(const std::filesystem::path& p) {
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
+inline std::filesystem::path PathFromUtf8(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
+inline std::filesystem::path PathFromUtf8(const char* utf8) {
+    return (utf8 && utf8[0] != '\0') ? PathFromUtf8(std::string_view(utf8)) : std::filesystem::path{};
+}
+
 inline bool IsExistingRegularFile(const std::filesystem::path& p) noexcept {
     std::error_code ec;
     return std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec);

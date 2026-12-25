@@ -1,43 +1,22 @@
 #include "bsp/EntityLogicGraph.hpp"
+#include "patches/PatchKeys.h"
+#include "util/ParseUtil.hpp"
+#include "util/StringUtil.hpp"
 
-#include <algorithm>
 #include <array>
-#include <cctype>
 #include <unordered_map>
 
 namespace dequake::bsp {
 
-namespace {
-
-std::string ToLowerAscii(std::string_view sv) {
-    std::string out(sv.size(), '\0');
-    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-std::string_view TrimAscii(std::string_view sv) noexcept {
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
-
-} // namespace
-
 std::string_view LogicLinkKindName(LogicLinkKind kind) noexcept {
     switch (kind) {
-        case LogicLinkKind::Target:       return "target";
-        case LogicLinkKind::DeathTarget:  return "deathtarget";
-        case LogicLinkKind::PathTarget:   return "pathtarget";
-        case LogicLinkKind::CombatTarget: return "combattarget";
-        case LogicLinkKind::KillTarget:   return "killtarget";
-        case LogicLinkKind::Team:         return "team";
-        default:                          return "link";
+    case LogicLinkKind::Target:       return DEQ_KEY_TARGET;
+    case LogicLinkKind::DeathTarget:  return DEQ_KEY_DEATHTARGET;
+    case LogicLinkKind::PathTarget:   return DEQ_KEY_PATHTARGET;
+    case LogicLinkKind::CombatTarget: return DEQ_KEY_COMBATTARGET;
+    case LogicLinkKind::KillTarget:   return DEQ_KEY_KILLTARGET;
+    case LogicLinkKind::Team:         return DEQ_KEY_TEAM;
+    default:                          return "link";
     }
 }
 
@@ -66,7 +45,7 @@ EntityLogicGraph EntityLogicGraph::Build(
     std::span<const Entity> entities) {
     EntityLogicGraph graph;
 
-    // 1. Индексируем позиции и targetname / team (в Quake II сравнение регистронезависимое)
+    // 1. Индексируем позиции, targetname, team и сферические зоны фраз (Banter Zones)
     std::unordered_map<int, glm::vec3> anchor_by_entity;
     anchor_by_entity.reserve(entities.size());
 
@@ -74,23 +53,30 @@ EntityLogicGraph EntityLogicGraph::Build(
     std::unordered_map<std::string, std::vector<int>> entities_by_team;
 
     for (const auto& ent : entities) {
-        if (ent.classname.empty() || ent.classname == "worldspawn") {
+        if (ent.classname.empty() || util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_WORLDSPAWN)) {
             continue;
         }
 
-        if (const auto anchor = ComputeEntityAnchor(map, ent)) {
+        const auto anchor = ComputeEntityAnchor(map, ent);
+        if (anchor) {
             anchor_by_entity.emplace(ent.index, *anchor);
         }
 
-        if (const auto tn = ent.FindProperty("targetname")) {
-            const std::string key = ToLowerAscii(TrimAscii(*tn));
+        if (const auto rad_prop = ent.FindProperty(DEQ_KEY_ZONE_RADIUS); rad_prop && anchor) {
+            if (const auto rad = util::ParseFloat(*rad_prop); rad && *rad > 4.0f) {
+                graph.banter_zones.push_back(BanterZoneSphere{ ent.index, *anchor, *rad });
+            }
+        }
+
+        if (const auto tn = ent.FindProperty(DEQ_KEY_TARGETNAME)) {
+            const std::string key = util::ToLowerTrimmed(*tn);
             if (!key.empty()) {
                 entities_by_targetname[key].push_back(ent.index);
             }
         }
 
-        if (const auto team = ent.FindProperty("team")) {
-            const std::string key = ToLowerAscii(TrimAscii(*team));
+        if (const auto team = ent.FindProperty(DEQ_KEY_TEAM)) {
+            const std::string key = util::ToLowerTrimmed(*team);
             if (!key.empty()) {
                 entities_by_team[key].push_back(ent.index);
             }
@@ -120,15 +106,15 @@ EntityLogicGraph EntityLogicGraph::Build(
 
     // 2. Направленные ссылки target / deathtarget / pathtarget / combattarget / killtarget
     static constexpr std::array<std::pair<std::string_view, LogicLinkKind>, 5> kLinkKeys = {{
-        { "target",       LogicLinkKind::Target },
-        { "deathtarget",  LogicLinkKind::DeathTarget },
-        { "pathtarget",   LogicLinkKind::PathTarget },
-        { "combattarget", LogicLinkKind::CombatTarget },
-        { "killtarget",   LogicLinkKind::KillTarget }
+        { DEQ_KEY_TARGET,       LogicLinkKind::Target },
+        { DEQ_KEY_DEATHTARGET,  LogicLinkKind::DeathTarget },
+        { DEQ_KEY_PATHTARGET,   LogicLinkKind::PathTarget },
+        { DEQ_KEY_COMBATTARGET, LogicLinkKind::CombatTarget },
+        { DEQ_KEY_KILLTARGET,   LogicLinkKind::KillTarget }
     }};
 
     for (const auto& ent : entities) {
-        if (ent.classname.empty() || ent.classname == "worldspawn") {
+        if (ent.classname.empty() || util::EqualsIgnoreCase(ent.classname, DEQ_CLASS_WORLDSPAWN)) {
             continue;
         }
 
@@ -137,11 +123,11 @@ EntityLogicGraph EntityLogicGraph::Build(
             if (!val) {
                 continue;
             }
-            const std::string_view trimmed = TrimAscii(*val);
+            const std::string_view trimmed = util::TrimAscii(*val);
             if (trimmed.empty()) {
                 continue;
             }
-            const std::string lookup = ToLowerAscii(trimmed);
+            const std::string lookup = util::ToLowerAscii(trimmed);
             const auto it = entities_by_targetname.find(lookup);
             if (it == entities_by_targetname.end() || it->second.empty()) {
                 BrokenLogicLink broken;
@@ -164,7 +150,7 @@ EntityLogicGraph EntityLogicGraph::Build(
         }
     }
 
-    // 3. Групповые связи team (цепочка между сущностями одной команды)
+    // 3. Групповые связи team
     for (const auto& [team_name, members] : entities_by_team) {
         if (members.size() < 2) {
             continue;

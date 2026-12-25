@@ -51,6 +51,20 @@ struct EntityRuntimeDirective {
 
     std::int32_t skinnum = 0;
     bool has_skinnum = false;
+
+    std::int32_t ai_flags = 0;
+    bool has_ai_flags = false;
+};
+
+struct BanterZoneDirective {
+    std::string zone_id;
+    glm::vec3 origin{ 0.0f };
+    float radius = 160.0f;
+    std::string npc_id;
+    std::string text;
+    std::string sound;
+    std::string set_node;
+    std::string condition;
 };
 
 struct EntityPatchReport {
@@ -70,14 +84,18 @@ struct EntityPatchReport {
     std::size_t skipped_by_rpg_count = 0;
 
     std::vector<EntityRuntimeDirective> directives;
+    std::vector<BanterZoneDirective> banter_zones;
     std::vector<std::string> warnings;
     std::string error_message;
 };
 
 // Единая точка входа для игровой DLL: применяет remap_rules.json + <map>.override.json,
-// фильтрует условные сущности через RpgStateStore и подгружает actor.dqmodel.json
+// фильтрует условные сущности через RpgStateStore, извлекает зоны фраз и actor.dqmodel.json
 class EntityPatchRuntime {
 public:
+    static std::int32_t ParseAiFlags(std::string_view raw) noexcept;
+    static std::string FormatAiFlags(std::int32_t flags);
+
     static std::filesystem::path FindRemapRulesFile(
         const std::vector<std::filesystem::path>& search_dirs);
 
