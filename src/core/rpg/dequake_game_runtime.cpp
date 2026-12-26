@@ -35,6 +35,7 @@ namespace {
 
 using dequake::util::CopyTruncated;
 using dequake::util::EqualsIgnoreCase;
+using dequake::util::IsExistingRegularFile;
 using dequake::util::ParseInt;
 using dequake::util::PathFromUtf8;
 using dequake::util::SafeView;
@@ -82,14 +83,10 @@ struct PlayerUiState {
     bool journal_open = false;
     int journal_page = 0;
     bool holstered = false;
-    bool hero_creator_pending = false;
-    int hero_creator_delay_frames = 0;
 
     int last_prompt_npc = 0;
     uint32_t last_prompt_frame = 0;
-    int last_weapon_id = 0;
     int nav_cooldown_frames = 0;
-    int last_jump_held = 0;
 };
 
 struct PendingTeleport {
@@ -135,6 +132,14 @@ void PrintCenter(int player_idx, const char* msg) {
     }
 }
 
+bool IsPlaceholderHeroName(std::string_view raw) noexcept {
+    const std::string_view t = TrimAscii(raw);
+    return t.empty() ||
+           t.starts_with("##") ||
+           EqualsIgnoreCase(t, "player") ||
+           EqualsIgnoreCase(t, "badinfo");
+}
+
 int32_t DownedPoseFrame(const NpcRuntimeSlot& slot) noexcept {
     if (slot.anim.enabled && slot.anim.layout.death_count > 0) {
         return slot.anim.layout.death[0].last;
@@ -167,18 +172,31 @@ std::vector<std::filesystem::path> CollectSearchDirPaths() {
     return dirs;
 }
 
-int DetectPanelBgKind() {
-    if (s_bg_kind_cache >= 0) return s_bg_kind_cache;
-    if (s_ops.imageindex) {
-        if (s_ops.imageindex("dequake/journal_bg") > 0) {
-            s_bg_kind_cache = 2;
-            return 2;
-        }
-        if (s_ops.imageindex("dequake/dlg_panel") > 0) {
-            s_bg_kind_cache = 1;
-            return 1;
+bool HasPicAssetOnDisk(const std::vector<std::filesystem::path>& dirs, std::string_view pic_rel_no_ext) {
+    for (const auto& d : dirs) {
+        if (d.empty()) continue;
+        for (const char* ext : { ".png", ".pcx", ".tga" }) {
+            const auto cand = d / "pics" / (std::string(pic_rel_no_ext) + ext);
+            if (IsExistingRegularFile(cand)) {
+                return true;
+            }
         }
     }
+    return false;
+}
+
+int DetectPanelBgKind() {
+    if (s_bg_kind_cache >= 0) return s_bg_kind_cache;
+    const auto dirs = CollectSearchDirPaths();
+    if (HasPicAssetOnDisk(dirs, "dequake/journal_bg")) {
+        s_bg_kind_cache = 2;
+        return 2;
+    }
+    if (HasPicAssetOnDisk(dirs, "dequake/dlg_panel")) {
+        s_bg_kind_cache = 1;
+        return 1;
+    }
+    // Фоллбэк на встроенную тёмную рамку Quake II (picn inventory)
     s_bg_kind_cache = 0;
     return 0;
 }
@@ -515,14 +533,40 @@ void SendHeroCreatorLayout(int player_idx) {
     if (!s_ops.send_layout) return;
     const std::string layout = s_hero_ui.BuildQuake2Layout(DetectPanelBgKind());
     if (!layout.empty()) {
+        if (s_ops.apply_player_overlay) {
+            const int holst = UiForPlayer(player_idx) && UiForPlayer(player_idx)->holstered ? 1 : 0;
+            s_ops.apply_player_overlay(player_idx, 1, holst);
+        }
         s_ops.send_layout(player_idx, layout.c_str());
     }
+}
+
+void OpenHeroCreatorForPlayer(int player_idx) {
+    PlayerUiState* ui = UiForPlayer(player_idx);
+    if (!ui) return;
+
+    if (dequake_dlg_is_open(player_idx - 1)) {
+        dequake_dlg_close(player_idx - 1);
+    }
+    ui->journal_open = false;
+
+    char nick[48]{};
+    if (s_ops.get_player_name) s_ops.get_player_name(player_idx, nick, sizeof(nick));
+    s_hero_ui.Open(nick, dequake::rpg::RpgStateStore::Global().Hero());
+
+    if (s_ops.apply_player_overlay) s_ops.apply_player_overlay(player_idx, 1, ui->holstered ? 1 : 0);
+    UpdateWorldFreeze(true);
+    SendHeroCreatorLayout(player_idx);
 }
 
 void SendDialogueLayout(int player_idx) {
     if (!s_ops.send_layout) return;
     char buf[1024]{};
     if (dequake_dlg_build_layout(player_idx - 1, buf, sizeof(buf)) > 0) {
+        if (s_ops.apply_player_overlay) {
+            const int holst = UiForPlayer(player_idx) && UiForPlayer(player_idx)->holstered ? 1 : 0;
+            s_ops.apply_player_overlay(player_idx, 1, holst);
+        }
         s_ops.send_layout(player_idx, buf);
     }
 }
@@ -544,6 +588,10 @@ void SendJournalLayout(int player_idx, int page) {
 
     char buf[1024]{};
     if (dequake_rpg_build_journal_layout(page, DetectPanelBgKind(), mptr, buf, sizeof(buf)) > 0) {
+        if (s_ops.apply_player_overlay) {
+            const int holst = UiForPlayer(player_idx) && UiForPlayer(player_idx)->holstered ? 1 : 0;
+            s_ops.apply_player_overlay(player_idx, 1, holst);
+        }
         s_ops.send_layout(player_idx, buf);
     }
 }
@@ -553,10 +601,7 @@ void CloseAllModalsForPlayer(int player_idx) {
     if (!ui) return;
 
     if (s_hero_ui.IsOpen()) {
-        s_hero_ui.AcceptDefaults(dequake::rpg::RpgStateStore::Global());
-        if (s_ops.set_player_skin) {
-            s_ops.set_player_skin(player_idx, dequake::rpg::RpgStateStore::Global().Hero().model_skin.c_str());
-        }
+        s_hero_ui.Close();
     }
     if (dequake_dlg_is_open(player_idx - 1)) {
         dequake_dlg_close(player_idx - 1);
@@ -1022,6 +1067,18 @@ bool HandleSquadConsoleArgs(int player_idx, int arg_offset) {
     return true;
 }
 
+void ConfirmHeroCreatorOption(int player_idx, int option_idx) {
+    if (s_hero_ui.ConfirmOption(option_idx, dequake::rpg::RpgStateStore::Global())) {
+        if (s_ops.set_player_skin) {
+            s_ops.set_player_skin(player_idx, dequake::rpg::RpgStateStore::Global().Hero().model_skin.c_str());
+        }
+        CloseAllModalsForPlayer(player_idx);
+        PrintClient(player_idx, "[Dequake] Hero profile saved.");
+    } else {
+        SendHeroCreatorLayout(player_idx);
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -1320,15 +1377,32 @@ void dequake_rt_on_read_level_post(int loaded) {
 void dequake_rt_on_client_begin(int player_idx) {
     if (!ValidPlayerIdx(player_idx)) return;
     auto& store = dequake::rpg::RpgStateStore::Global();
-    PlayerUiState* ui = UiForPlayer(player_idx);
 
-    if (store.IsHeroCreated()) {
-        if (s_ops.set_player_skin) {
-            s_ops.set_player_skin(player_idx, store.Hero().model_skin.c_str());
+    if (!store.IsHeroCreated() && player_idx == 1) {
+        char nick[48]{};
+        char skin[96]{};
+        if (s_ops.get_player_name) s_ops.get_player_name(player_idx, nick, sizeof(nick));
+        if (s_ops.get_player_skin) s_ops.get_player_skin(player_idx, skin, sizeof(skin));
+
+        const std::string low_skin = ToLowerTrimmed(SafeView(skin));
+        const auto gender = low_skin.starts_with("female/")
+                                ? dequake::rpg::RpgHeroGender::Female
+                                : dequake::rpg::RpgHeroGender::Male;
+        const std::string_view raw_nick = TrimAscii(SafeView(nick));
+        const std::string_view fallback_name = (gender == dequake::rpg::RpgHeroGender::Female)
+                                                   ? std::string_view("Kira")
+                                                   : std::string_view("Bitterman");
+        const std::string_view final_name = IsPlaceholderHeroName(raw_nick) ? fallback_name : raw_nick;
+        const std::string_view final_skin = low_skin.empty()
+                                                ? std::string_view("male/grunt")
+                                                : std::string_view(low_skin);
+
+        store.SetHeroProfile(gender, final_name, final_skin, true);
+    } else if (store.IsHeroCreated() && player_idx == 1 && s_ops.set_player_skin) {
+        if (IsPlaceholderHeroName(store.Hero().name)) {
+            store.SetHeroName(store.Hero().gender == dequake::rpg::RpgHeroGender::Female ? "Kira" : "Bitterman");
         }
-    } else if (player_idx == 1 && ui) {
-        ui->hero_creator_pending = true;
-        ui->hero_creator_delay_frames = 4;
+        s_ops.set_player_skin(player_idx, store.Hero().model_skin.c_str());
     }
 
     if (player_idx == 1) {
@@ -1337,6 +1411,7 @@ void dequake_rt_on_client_begin(int player_idx) {
 }
 
 int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_norm, int jump_held) {
+    (void)jump_held;
     PlayerUiState* ui = UiForPlayer(player_idx);
     if (!ui) return 0;
 
@@ -1345,7 +1420,6 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
     const bool modal = hero_open || dlg_open || ui->journal_open;
 
     if (!modal) {
-        ui->last_jump_held = jump_held;
         return ui->holstered ? 2 : 0;
     }
 
@@ -1354,9 +1428,6 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
     }
 
     const int cooldown_ticks = std::max(4, 180 / std::max(10, s_ops.tick_ms));
-    const bool jump_pressed = (jump_held != 0 && ui->last_jump_held == 0);
-    ui->last_jump_held = jump_held;
-
     if (ui->nav_cooldown_frames <= 0) {
         if (hero_open) {
             if (forward_norm > 0.35f) {
@@ -1365,17 +1436,6 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
             } else if (forward_norm < -0.35f) {
                 if (s_hero_ui.MoveSelection(1)) SendHeroCreatorLayout(player_idx);
                 ui->nav_cooldown_frames = cooldown_ticks;
-            } else if (jump_pressed) {
-                if (s_hero_ui.ConfirmOption(-1, dequake::rpg::RpgStateStore::Global())) {
-                    if (s_ops.set_player_skin) {
-                        s_ops.set_player_skin(player_idx, dequake::rpg::RpgStateStore::Global().Hero().model_skin.c_str());
-                    }
-                    CloseAllModalsForPlayer(player_idx);
-                    PrintClient(player_idx, "[Dequake] Hero profile saved.");
-                } else {
-                    SendHeroCreatorLayout(player_idx);
-                }
-                ui->nav_cooldown_frames = cooldown_ticks;
             }
         } else if (dlg_open) {
             if (forward_norm > 0.35f) {
@@ -1383,13 +1443,6 @@ int dequake_rt_on_client_think(int player_idx, float forward_norm, float side_no
                 ui->nav_cooldown_frames = cooldown_ticks;
             } else if (forward_norm < -0.35f) {
                 if (dequake_dlg_move_selection(player_idx - 1, 1)) SendDialogueLayout(player_idx);
-                ui->nav_cooldown_frames = cooldown_ticks;
-            } else if (jump_pressed) {
-                DequakeDialogueEffects eff{};
-                const int npc = dequake_dlg_get_npc_edict(player_idx - 1);
-                if (dequake_dlg_select_choice(player_idx - 1, -1, &eff)) {
-                    ApplyDialogueEffects(player_idx, npc, eff);
-                }
                 ui->nav_cooldown_frames = cooldown_ticks;
             }
         } else if (ui->journal_open) {
@@ -1447,21 +1500,26 @@ int dequake_rt_on_client_command(int player_idx) {
         }
         if (cmd == "invuse") {
             if (hero_open) {
-                if (s_hero_ui.ConfirmOption(-1, dequake::rpg::RpgStateStore::Global())) {
-                    if (s_ops.set_player_skin) {
-                        s_ops.set_player_skin(player_idx, dequake::rpg::RpgStateStore::Global().Hero().model_skin.c_str());
-                    }
-                    CloseAllModalsForPlayer(player_idx);
-                    PrintClient(player_idx, "[Dequake] Hero profile saved.");
-                } else {
-                    SendHeroCreatorLayout(player_idx);
-                }
+                ConfirmHeroCreatorOption(player_idx, -1);
             } else if (dlg_open) {
                 DequakeDialogueEffects eff{};
                 const int npc = dequake_dlg_get_npc_edict(player_idx - 1);
                 if (dequake_dlg_select_choice(player_idx - 1, -1, &eff)) {
                     ApplyDialogueEffects(player_idx, npc, eff);
                 }
+            } else if (ui->journal_open && ui->journal_page == 2) {
+                OpenHeroCreatorForPlayer(player_idx);
+            }
+            return 1;
+        }
+
+        if (cmd == "talk" || cmd == "dq_talk") {
+            if (hero_open) {
+                ConfirmHeroCreatorOption(player_idx, -1);
+            } else if (ui->journal_open && ui->journal_page == 2) {
+                OpenHeroCreatorForPlayer(player_idx);
+            } else {
+                CloseAllModalsForPlayer(player_idx);
             }
             return 1;
         }
@@ -1472,7 +1530,8 @@ int dequake_rt_on_client_command(int player_idx) {
         } else if (cmd == "use" || cmd == "use_only" || cmd == "use_index_only") {
             const std::string arg = s_ops.args ? ToLowerTrimmed(SafeView(s_ops.args())) : std::string{};
             if (cmd == "use_index_only" && s_ops.map_weapon_index_to_slot) {
-                slot_pick = s_ops.map_weapon_index_to_slot(ParseInt(arg).value_or(-1));
+                const char* raw_idx = (s_ops.argc && s_ops.argc() >= 2) ? s_ops.argv(1) : arg.c_str();
+                slot_pick = s_ops.map_weapon_index_to_slot(ParseInt(SafeView(raw_idx)).value_or(-1));
             } else if (arg.find("blaster") != std::string::npos && arg.find("hyper") == std::string::npos) slot_pick = 0;
             else if (arg.find("super shotgun") != std::string::npos) slot_pick = 2;
             else if (arg.find("shotgun") != std::string::npos) slot_pick = 1;
@@ -1486,29 +1545,25 @@ int dequake_rt_on_client_command(int player_idx) {
 
         if (slot_pick >= 0) {
             if (hero_open) {
-                if (s_hero_ui.ConfirmOption(slot_pick, dequake::rpg::RpgStateStore::Global())) {
-                    if (s_ops.set_player_skin) {
-                        s_ops.set_player_skin(player_idx, dequake::rpg::RpgStateStore::Global().Hero().model_skin.c_str());
-                    }
-                    CloseAllModalsForPlayer(player_idx);
-                    PrintClient(player_idx, "[Dequake] Hero profile saved.");
-                } else {
-                    SendHeroCreatorLayout(player_idx);
-                }
+                ConfirmHeroCreatorOption(player_idx, slot_pick);
             } else if (dlg_open) {
                 DequakeDialogueEffects eff{};
                 const int npc = dequake_dlg_get_npc_edict(player_idx - 1);
                 if (dequake_dlg_select_choice(player_idx - 1, slot_pick, &eff)) {
                     ApplyDialogueEffects(player_idx, npc, eff);
                 }
-            } else if (ui->journal_open && slot_pick < dequake_rpg_journal_page_count()) {
-                ui->journal_page = slot_pick;
-                SendJournalLayout(player_idx, ui->journal_page);
+            } else if (ui->journal_open) {
+                if (slot_pick < dequake_rpg_journal_page_count()) {
+                    ui->journal_page = slot_pick;
+                    SendJournalLayout(player_idx, ui->journal_page);
+                } else if (slot_pick == 3 && ui->journal_page == 2) {
+                    OpenHeroCreatorForPlayer(player_idx);
+                }
             }
             return 1;
         }
 
-        if (cmd == "talk" || cmd == "dq_talk" || cmd == "inven") {
+        if (cmd == "inven") {
             CloseAllModalsForPlayer(player_idx);
             return 1;
         }
@@ -1575,12 +1630,7 @@ int dequake_rt_on_client_command(int player_idx) {
     }
 
     if (cmd == "dq_hero") {
-        char nick[48]{};
-        if (s_ops.get_player_name) s_ops.get_player_name(player_idx, nick, sizeof(nick));
-        s_hero_ui.Open(nick, dequake::rpg::RpgStateStore::Global().Hero());
-        if (s_ops.apply_player_overlay) s_ops.apply_player_overlay(player_idx, 1, ui->holstered ? 1 : 0);
-        UpdateWorldFreeze(true);
-        SendHeroCreatorLayout(player_idx);
+        OpenHeroCreatorForPlayer(player_idx);
         return 1;
     }
 
@@ -1620,6 +1670,10 @@ int dequake_rt_on_server_command(void) {
 void dequake_rt_on_run_frame_pre(int main_loop) {
     if (!s_attached || !main_loop) return;
 
+    if (AnyPlayerModalOpen() && s_ops.suppress_player_vanilla_layouts) {
+        s_ops.suppress_player_vanilla_layouts(1);
+    }
+
     const int num_edicts = s_ops.get_num_edicts ? s_ops.get_num_edicts() : 0;
     const int limit = std::min(num_edicts, static_cast<int>(s_npc_slots.size()));
 
@@ -1655,26 +1709,15 @@ void dequake_rt_on_run_frame_post(int main_loop) {
         }
     }
 
-    if (s_player_ui[0].hero_creator_pending && !AnyPlayerModalOpen()) {
-        if (--s_player_ui[0].hero_creator_delay_frames <= 0) {
-            s_player_ui[0].hero_creator_pending = false;
-            if (!dequake::rpg::RpgStateStore::Global().IsHeroCreated()) {
-                char nick[48]{};
-                if (s_ops.get_player_name) s_ops.get_player_name(1, nick, sizeof(nick));
-                s_hero_ui.Open(nick, dequake::rpg::RpgStateStore::Global().Hero());
-                if (s_ops.apply_player_overlay) s_ops.apply_player_overlay(1, 1, s_player_ui[0].holstered ? 1 : 0);
-                UpdateWorldFreeze(true);
-                SendHeroCreatorLayout(1);
-            }
-        }
-    }
-
     if (s_hud_mgr.NeedsStroyentStat() && s_ops.set_player_stroyent_stat) {
         const int val = dequake::rpg::RpgStateStore::Global().GetVar(s_hud_mgr.StroyentKey());
         s_ops.set_player_stroyent_stat(1, val);
     }
 
     if (s_world_frozen) {
+        if (s_ops.apply_player_overlay) {
+            s_ops.apply_player_overlay(1, 1, s_player_ui[0].holstered ? 1 : 0);
+        }
         const int maxcl = s_ops.get_maxclients ? s_ops.get_maxclients() : 1;
         const int num_edicts = s_ops.get_num_edicts ? s_ops.get_num_edicts() : 0;
         if (s_ops.delay_edict_think) {

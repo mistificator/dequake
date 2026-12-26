@@ -1,4 +1,4 @@
 .qtcreator/
 build/
-config/resources.json
+config/resources*.json
 

@@ -3,15 +3,22 @@
 #include "patches/dequake_actor_anim_config.h"
 #include "patches/dequake_game_helpers.h"
 #include "patches/dequake_patch_bridge.h"
+#include "patches/dequake_runtime_config.h"
 #include "rpg/dequake_game_runtime.h"
 #include "rpg/dequake_rpg_bridge.h"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <iterator>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #define DEQUAKE_GAME_EXPORT __declspec(dllexport)
@@ -23,6 +30,8 @@ extern "C" game_export_t* DequakeUpstream_GetGameAPI(game_import_t* import);
 extern void SP_misc_actor(edict_t* self);
 
 namespace {
+
+using dequake::util::CopyTruncated;
 
 using InitFn           = void (*)(void);
 using ShutdownFn       = void (*)(void);
@@ -37,6 +46,22 @@ using ClientCommandFn  = void (*)(edict_t*);
 using ServerCommandFn  = void (*)(void);
 using RunFrameFn       = void (*)(bool);
 using ConfigstringFn   = void (*)(int, const char*);
+
+using EdictMoveType = decltype(edict_t::movetype);
+using EdictTouchFn  = decltype(edict_t::touch);
+
+struct FrozenEdictState {
+    bool frozen = false;
+    EdictMoveType movetype = MOVETYPE_NONE;
+    vec3_t velocity{};
+    vec3_t avelocity{};
+    EdictTouchFn touch = nullptr;
+};
+
+template <typename EnumT>
+constexpr bool HasFlag(EnumT value, EnumT flag) noexcept {
+    return static_cast<std::uint64_t>(value & flag) != 0;
+}
 
 game_import_t s_import{};
 bool s_has_import = false;
@@ -61,8 +86,10 @@ cvar_t* s_hud_cvar = nullptr;
 cvar_t* s_debug_port_cvar = nullptr;
 char s_dll_dir[DEQ_DLL_DIR_BUF_SIZE]{};
 
-std::string s_saved_game_json_buf;
-std::string s_saved_level_json_buf;
+std::vector<FrozenEdictState> s_frozen;
+bool s_prot_active = false;
+bool s_prot_had_god = false;
+bool s_prot_had_notarget = false;
 
 edict_t* EdictByIdx(int idx) noexcept {
     if (!g_edicts || idx < 0 || idx >= static_cast<int>(globals.num_edicts)) {
@@ -78,22 +105,40 @@ int EdictIndex(const edict_t* ent) noexcept {
     return static_cast<int>(diff);
 }
 
-void CopyTrunc(char* dst, size_t dst_size, const char* src) noexcept {
-    if (!dst || dst_size == 0) return;
-    if (!src) { dst[0] = '\0'; return; }
-    const size_t n = std::min(std::strlen(src), dst_size - 1U);
-    if (n > 0) std::memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
 bool StartsWithI(const char* str, const char* pref) noexcept {
     if (!str || !pref) return false;
     return Q_strncasecmp(str, pref, std::strlen(pref)) == 0;
 }
 
-void UpdateUserinfoKey(char* userinfo, size_t cap, const char* key, const char* value) {
-    if (!userinfo || cap == 0 || !key || !value) return;
+void ReadUserinfoKey(const char* userinfo, const char* key, char* out_buf, size_t out_size) {
+    if (!out_buf || out_size == 0) return;
+    out_buf[0] = '\0';
+    if (!userinfo || userinfo[0] == '\0' || !key) return;
+
     std::string src(userinfo);
+    size_t pos = 0;
+    while (pos < src.size()) {
+        if (src[pos] == '\\') ++pos;
+        const size_t k_end = src.find('\\', pos);
+        if (k_end == std::string::npos) break;
+        const std::string k = src.substr(pos, k_end - pos);
+        pos = k_end + 1U;
+        const size_t v_end = src.find('\\', pos);
+        const std::string v = (v_end == std::string::npos) ? src.substr(pos) : src.substr(pos, v_end - pos);
+        pos = (v_end == std::string::npos) ? src.size() : v_end;
+
+        if (Q_strcasecmp(k.c_str(), key) == 0) {
+            CopyTruncated(out_buf, out_size, v);
+            return;
+        }
+    }
+}
+
+bool BuildUpdatedUserinfo(const char* src_info, const char* key, const char* value, char* out_buf, size_t cap) {
+    if (!src_info || src_info[0] == '\0' || !key || !value || !out_buf || cap == 0) return false;
+    if (std::strchr(value, '\\') || std::strchr(value, ';') || std::strchr(value, '"')) return false;
+
+    std::string src(src_info);
     std::string out;
     out.reserve(src.size() + 64U);
 
@@ -125,7 +170,17 @@ void UpdateUserinfoKey(char* userinfo, size_t cap, const char* key, const char* 
         out.push_back('\\');
         out.append(value);
     }
-    CopyTrunc(userinfo, cap, out.c_str());
+    if (out.size() + 1U > cap) return false;
+    std::memcpy(out_buf, out.data(), out.size() + 1U);
+    return true;
+}
+
+bool IsValidUserinfo(const char* s) noexcept {
+    if (!s || s[0] != '\\') return false;
+    if (std::strchr(s, '"') || std::strchr(s, ';')) return false;
+    char name_buf[64]{};
+    ReadUserinfoKey(s, "name", name_buf, sizeof(name_buf));
+    return name_buf[0] != '\0';
 }
 
 // --- Перехват CS_STATUSBAR ---
@@ -140,12 +195,12 @@ void Dequake_Configstring(int num, const char* str) {
 // --- Реализация DequakeEngineOps ---
 
 void OpPrint(const char* msg) {
-    if (s_has_import && s_import.Com_Print && msg) s_import.Com_Print(msg);
+    if (s_has_import && s_import.Com_Print && msg && msg[0] != '\0') s_import.Com_Print(msg);
 }
 
 void OpClientPrint(int idx, const char* msg) {
     edict_t* ent = EdictByIdx(idx);
-    if (ent && ent->inuse && ent->client && s_import.Client_Print && msg) {
+    if (ent && ent->inuse && ent->client && s_import.Client_Print && msg && msg[0] != '\0') {
         s_import.Client_Print(ent, PRINT_HIGH, msg);
         s_import.Client_Print(ent, PRINT_HIGH, "\n");
     }
@@ -161,9 +216,11 @@ void OpCenterPrint(int idx, const char* msg) {
 void OpSendLayout(int idx, const char* layout) {
     edict_t* ent = EdictByIdx(idx);
     if (!ent || !ent->inuse || !ent->client || !layout) return;
-    ent->client->showscores = true;
+    // Держим showscores=false, чтобы движок не перезаписал наш SVC_LAYOUT таблицей счёта
+    ent->client->showscores = false;
     ent->client->showinventory = false;
     ent->client->showhelp = false;
+    ent->client->ps.stats[STAT_LAYOUTS] |= LAYOUTS_LAYOUT;
     s_import.WriteByte(svc_layout);
     s_import.WriteString(layout);
     s_import.unicast(ent, true, 0U);
@@ -195,7 +252,7 @@ int OpGetDebugPortCvar(void) { return s_debug_port_cvar ? static_cast<int>(s_deb
 const char* OpGetMapname(void) { return level.mapname; }
 int OpGetMaxclients(void) { return static_cast<int>(game.maxclients); }
 int OpGetNumEdicts(void) { return static_cast<int>(globals.num_edicts); }
-int OpGetMaxEdicts(void) { return static_cast<int>(game.maxentities); }
+int OpGetMaxEdicts(void) { return static_cast<int>(globals.max_edicts); }
 
 int OpModelindex(const char* name) { return (s_import.modelindex && name) ? s_import.modelindex(name) : 0; }
 int OpSoundindex(const char* name) { return (s_import.soundindex && name) ? s_import.soundindex(name) : 0; }
@@ -237,11 +294,11 @@ int OpGetEdictInfo(int idx, DequakeEdictInfo* out) {
 
     out->inuse = 1;
     out->is_client = (ent->client != nullptr) ? 1 : 0;
-    out->is_monster = (ent->svflags & SVF_MONSTER) ? 1 : 0;
-    out->is_deadmonster = (ent->svflags & SVF_DEADMONSTER) ? 1 : 0;
-    out->is_good_guy = (ent->monsterinfo.aiflags & AI_GOOD_GUY) ? 1 : 0;
-    out->is_do_not_count = (ent->monsterinfo.aiflags & AI_DO_NOT_COUNT) ? 1 : 0;
-    out->is_hold_frame = (ent->monsterinfo.aiflags & AI_HOLD_FRAME) ? 1 : 0;
+    out->is_monster = HasFlag(ent->svflags, SVF_MONSTER) ? 1 : 0;
+    out->is_deadmonster = HasFlag(ent->svflags, SVF_DEADMONSTER) ? 1 : 0;
+    out->is_good_guy = HasFlag(ent->monsterinfo.aiflags, AI_GOOD_GUY) ? 1 : 0;
+    out->is_do_not_count = HasFlag(ent->monsterinfo.aiflags, AI_DO_NOT_COUNT) ? 1 : 0;
+    out->is_hold_frame = HasFlag(ent->monsterinfo.aiflags, AI_HOLD_FRAME) ? 1 : 0;
     out->dead = (ent->deadflag || ent->health <= 0) ? 1 : 0;
     out->on_ground = (ent->groundentity != nullptr) ? 1 : 0;
     out->health = ent->health;
@@ -408,13 +465,18 @@ void OpFireTarget(const char* targetname, int activator_idx) {
 void OpGiveQ2Item(int player_idx, const char* item_name, int32_t count) {
     edict_t* ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client || !item_name) return;
+    if (Q_strcasecmp(item_name, "health") == 0) {
+        const int32_t max_hp = (ent->max_health > 0) ? ent->max_health : 100;
+        ent->health = std::min(ent->health + std::max<int32_t>(1, count), max_hp);
+        return;
+    }
     gitem_t* it = FindItemByClassname(item_name);
     if (!it) it = FindItem(item_name);
     if (!it) return;
     ent->client->pers.inventory[it->id] += std::max<int32_t>(1, count);
 }
 
-// --- Новые операции для напарников (Спринт C) ---
+// --- Операции для напарников (Спринт C) ---
 
 int OpWalkmoveEdict(int idx, float yaw, float dist) {
     edict_t* ent = EdictByIdx(idx);
@@ -519,7 +581,7 @@ int OpFindNearbyPickup(int npc_idx, int player_idx, int desired_mask, float radi
 
     for (uint32_t i = game.maxclients + 1; i < globals.num_edicts; ++i) {
         edict_t* item = &g_edicts[i];
-        if (!item->inuse || !item->classname || (item->svflags & SVF_NOCLIENT) || item->solid == SOLID_NOT) {
+        if (!item->inuse || !item->classname || HasFlag(item->svflags, SVF_NOCLIENT) || item->solid == SOLID_NOT) {
             continue;
         }
 
@@ -578,9 +640,9 @@ int OpHasHostilesNearby(int npc_idx, float radius) {
     if (!npc || !npc->inuse) return 0;
     for (uint32_t i = game.maxclients + 1; i < globals.num_edicts; ++i) {
         edict_t* m = &g_edicts[i];
-        if (!m->inuse || !(m->svflags & SVF_MONSTER) || (m->svflags & SVF_DEADMONSTER)) continue;
+        if (!m->inuse || !HasFlag(m->svflags, SVF_MONSTER) || HasFlag(m->svflags, SVF_DEADMONSTER)) continue;
         if (m->deadflag || m->health <= 0) continue;
-        if (m->monsterinfo.aiflags & AI_GOOD_GUY) continue;
+        if (HasFlag(m->monsterinfo.aiflags, AI_GOOD_GUY)) continue;
         if ((m->s.origin - npc->s.origin).length() <= radius) {
             return 1;
         }
@@ -614,6 +676,7 @@ int OpMapWeaponIndexToSlot(int item_id) {
 void OpSuppressVanillaLayouts(int player_idx) {
     edict_t* ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client) return;
+    ent->client->showscores = false;
     ent->client->showinventory = false;
     ent->client->showhelp = false;
 }
@@ -622,10 +685,17 @@ void OpApplyPlayerOverlay(int player_idx, int modal_ui_open, int holstered) {
     edict_t* ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client) return;
     if (modal_ui_open) {
+        ent->client->showscores = false;
+        ent->client->showinventory = false;
+        ent->client->showhelp = false;
         ent->client->ps.stats[STAT_LAYOUTS] |= (LAYOUTS_LAYOUT | LAYOUTS_HIDE_CROSSHAIR | LAYOUTS_HIDE_HUD);
         ent->client->ps.gunindex = 0;
+        ent->client->ps.gunframe = 0;
         ent->client->newweapon = nullptr;
-        for (size_t s = 32; s < ent->client->ps.stats.size(); ++s) {
+        ent->client->ps.pmove.pm_type = PM_FREEZE;
+        ent->velocity = {};
+        const std::size_t stat_count = std::size(ent->client->ps.stats);
+        for (std::size_t s = 32U; s < stat_count; ++s) {
             ent->client->ps.stats[s] = 0;
         }
     } else if (holstered) {
@@ -637,6 +707,7 @@ void OpApplyPlayerOverlay(int player_idx, int modal_ui_open, int holstered) {
 void OpRestorePlayerOverlay(int player_idx, int keep_holstered) {
     edict_t* ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client) return;
+    ent->client->ps.pmove.pm_type = PM_NORMAL;
     ent->client->ps.stats[STAT_LAYOUTS] &= ~(LAYOUTS_LAYOUT | LAYOUTS_HIDE_HUD);
     if (!keep_holstered) {
         ent->client->ps.stats[STAT_LAYOUTS] &= ~LAYOUTS_HIDE_CROSSHAIR;
@@ -648,11 +719,21 @@ void OpRestorePlayerOverlay(int player_idx, int keep_holstered) {
 
 void OpSetPlayerDialogueProtection(int player_idx, int enable, int advance_air) {
     edict_t* ent = EdictByIdx(player_idx);
-    if (!ent || !ent->inuse) return;
-    if (enable) ent->flags |= FL_GODMODE;
-    else        ent->flags &= ~FL_GODMODE;
-    if (advance_air) {
-        ent->air_finished += FRAME_TIME_S;
+    if (!ent || !ent->inuse || !ent->client) return;
+    if (enable) {
+        if (!s_prot_active) {
+            s_prot_had_god = HasFlag(ent->flags, FL_GODMODE);
+            s_prot_had_notarget = HasFlag(ent->flags, FL_NOTARGET);
+            s_prot_active = true;
+        }
+        ent->flags |= (FL_GODMODE | FL_NOTARGET);
+        if (advance_air && ent->air_finished > 0_ms) {
+            ent->air_finished += FRAME_TIME_S;
+        }
+    } else if (s_prot_active) {
+        if (!s_prot_had_god)      ent->flags &= ~FL_GODMODE;
+        if (!s_prot_had_notarget) ent->flags &= ~FL_NOTARGET;
+        s_prot_active = false;
     }
 }
 
@@ -678,7 +759,16 @@ void OpSetPlayerStroyentStat(int player_idx, int value) {
 void OpGetPlayerName(int player_idx, char* out_buf, size_t out_size) {
     edict_t* ent = EdictByIdx(player_idx);
     if (ent && ent->inuse && ent->client) {
-        CopyTrunc(out_buf, out_size, ent->client->pers.netname);
+        CopyTruncated(out_buf, out_size, ent->client->pers.netname);
+    } else if (out_buf && out_size > 0) {
+        out_buf[0] = '\0';
+    }
+}
+
+void OpGetPlayerSkin(int player_idx, char* out_buf, size_t out_size) {
+    edict_t* ent = EdictByIdx(player_idx);
+    if (ent && ent->inuse && ent->client) {
+        ReadUserinfoKey(ent->client->pers.userinfo, "skin", out_buf, out_size);
     } else if (out_buf && out_size > 0) {
         out_buf[0] = '\0';
     }
@@ -687,17 +777,38 @@ void OpGetPlayerName(int player_idx, char* out_buf, size_t out_size) {
 void OpSetPlayerSkin(int player_idx, const char* model_skin) {
     edict_t* ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client || !model_skin || model_skin[0] == '\0') return;
-    UpdateUserinfoKey(ent->client->pers.userinfo, sizeof(ent->client->pers.userinfo), "skin", model_skin);
-    ClientUserinfoChanged(ent, ent->client->pers.userinfo);
+    if (std::strchr(model_skin, '\\') || std::strchr(model_skin, ';') || std::strchr(model_skin, '"')) return;
+
+    const char* gender = StartsWithI(model_skin, "female/") ? "female" : "male";
+
+    // Обновляем только skin и gender в pers.userinfo (для голоса/звуков IsFemale),
+    // не вызывая ClientUserinfoChanged, который в Remaster зажимает пустой fov в 1.0°
+    if (ent->client->pers.userinfo[0] != '\0') {
+        char tmp1[MAX_INFO_STRING]{};
+        char tmp2[MAX_INFO_STRING]{};
+        if (BuildUpdatedUserinfo(ent->client->pers.userinfo, "skin", model_skin, tmp1, sizeof(tmp1)) &&
+            BuildUpdatedUserinfo(tmp1, "gender", gender, tmp2, sizeof(tmp2)) &&
+            IsValidUserinfo(tmp2)) {
+            CopyTruncated(ent->client->pers.userinfo, sizeof(ent->client->pers.userinfo), tmp2);
+        }
+    }
+
+    // Обновляем визуальную модель и скин игрока напрямую в CS_PLAYERSKINS
+    if (s_orig_configstring) {
+        const char* netname = (ent->client->pers.netname[0] != '\0') ? ent->client->pers.netname : "Player";
+        char cs_val[256]{};
+        std::snprintf(cs_val, sizeof(cs_val), "%s\\%s", netname, model_skin);
+        s_orig_configstring(static_cast<int>(CS_PLAYERSKINS) + (player_idx - 1), cs_val);
+    }
 }
 
 void OpGetMissionInfo(int player_idx, DequakeMissionInfo* out_info, int* out_has_unread_help) {
     if (out_has_unread_help) *out_has_unread_help = 0;
     if (!out_info) return;
     std::memset(out_info, 0, sizeof(*out_info));
-    CopyTrunc(out_info->map_title, sizeof(out_info->map_title), level.level_name[0] ? level.level_name : level.mapname);
-    CopyTrunc(out_info->help_message_1, sizeof(out_info->help_message_1), game.helpmessage1);
-    CopyTrunc(out_info->help_message_2, sizeof(out_info->help_message_2), game.helpmessage2);
+    CopyTruncated(out_info->map_title, sizeof(out_info->map_title), level.level_name[0] ? level.level_name : level.mapname);
+    CopyTruncated(out_info->help_message_1, sizeof(out_info->help_message_1), game.helpmessage1);
+    CopyTruncated(out_info->help_message_2, sizeof(out_info->help_message_2), game.helpmessage2);
     out_info->killed_monsters = level.killed_monsters;
     out_info->total_monsters = level.total_monsters;
     out_info->found_secrets = level.found_secrets;
@@ -718,28 +829,79 @@ void OpMarkHelpRead(int player_idx) {
 
 void OpSetEdictFrozen(int idx, int freeze) {
     edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse) return;
+    if (!ent) return;
     if (freeze) {
-        ent->flags |= FL_NO_KNOCKBACK;
-    } else {
-        ent->flags &= ~FL_NO_KNOCKBACK;
+        if (static_cast<std::size_t>(idx) >= s_frozen.size()) {
+            s_frozen.resize(static_cast<std::size_t>(globals.max_edicts));
+        }
+        auto& st = s_frozen[static_cast<std::size_t>(idx)];
+        if (!st.frozen) {
+            st.frozen = true;
+            st.movetype = ent->movetype;
+            st.velocity = ent->velocity;
+            st.avelocity = ent->avelocity;
+            st.touch = ent->touch;
+        }
+        ent->movetype = MOVETYPE_NONE;
+        ent->velocity = {};
+        ent->avelocity = {};
+        ent->touch = nullptr;
+    } else if (static_cast<std::size_t>(idx) < s_frozen.size() &&
+               s_frozen[static_cast<std::size_t>(idx)].frozen) {
+        auto& st = s_frozen[static_cast<std::size_t>(idx)];
+        if (ent->inuse) {
+            ent->movetype = st.movetype;
+            ent->velocity = st.velocity;
+            ent->avelocity = st.avelocity;
+            ent->touch = st.touch;
+        }
+        st.frozen = false;
     }
 }
 
 void OpDelayEdictThink(int idx) {
     edict_t* ent = EdictByIdx(idx);
-    if (ent && ent->inuse && ent->nextthink > 0_ms) {
+    if (!ent || !ent->inuse) return;
+    ent->movetype = MOVETYPE_NONE;
+    ent->velocity = {};
+    ent->avelocity = {};
+    ent->touch = nullptr;
+    if (ent->nextthink > 0_ms) {
         ent->nextthink += FRAME_TIME_S;
     }
+}
+
+char* WrapJsonSaveOutput(char* orig_json, size_t* out_size, bool is_level) {
+    if (!orig_json || !s_has_import || !s_import.TagMalloc) {
+        return orig_json;
+    }
+    size_t merged_size = 0;
+    char* merged = is_level
+                       ? dequake_rpg_inject_level_json(orig_json, &merged_size)
+                       : dequake_rpg_inject_campaign_json(orig_json, &merged_size);
+    if (!merged || merged_size == 0) {
+        dequake_rpg_free_string(merged);
+        return orig_json;
+    }
+    char* tagged = static_cast<char*>(s_import.TagMalloc(merged_size + 1U, TAG_GAME));
+    if (!tagged) {
+        dequake_rpg_free_string(merged);
+        return orig_json;
+    }
+    std::memcpy(tagged, merged, merged_size + 1U);
+    dequake_rpg_free_string(merged);
+    if (s_import.TagFree) s_import.TagFree(orig_json);
+    if (out_size) *out_size = merged_size;
+    return tagged;
 }
 
 void AttachRereleaseOps() {
     DequakeEngineOps ops{};
     ops.tick_ms = DEQ_RERELEASE_TICK_MS;
-    ops.anim_divisor = 4;
-    ops.cs_playerskins = CS_PLAYERSKINS;
-    ops.cs_general = CS_GENERAL;
-    ops.cs_statusbar = CS_STATUSBAR;
+    ops.anim_divisor = DEQ_RERELEASE_ANIM_DIVISOR;
+    ops.cs_playerskins = static_cast<int>(CS_PLAYERSKINS);
+    ops.cs_general = static_cast<int>(CS_GENERAL);
+    ops.cs_statusbar = static_cast<int>(CS_STATUSBAR);
     ops.dll_dir = s_dll_dir;
 
     ops.print = &OpPrint;
@@ -804,6 +966,7 @@ void AttachRereleaseOps() {
     ops.set_player_pose = &OpSetPlayerPose;
     ops.set_player_stroyent_stat = &OpSetPlayerStroyentStat;
     ops.get_player_name = &OpGetPlayerName;
+    ops.get_player_skin = &OpGetPlayerSkin;
     ops.set_player_skin = &OpSetPlayerSkin;
     ops.get_mission_info = &OpGetMissionInfo;
     ops.mark_help_read = &OpMarkHelpRead;
@@ -817,43 +980,41 @@ void AttachRereleaseOps() {
 // --- Перехваченные хуки game_export_t ---
 
 void Dequake_Init(void) {
-    if (s_orig_init) s_orig_init();
+    s_frozen.clear();
+    s_prot_active = false;
     dequake_rt_on_init();
+    if (s_orig_init) s_orig_init();
 }
 
 void Dequake_Shutdown(void) {
+    s_frozen.clear();
+    s_prot_active = false;
     dequake_rt_on_shutdown();
     if (s_orig_shutdown) s_orig_shutdown();
 }
 
 void Dequake_SpawnEntities(const char* mapname, const char* entstring, const char* spawnpoint) {
     if (!s_orig_spawn_entities) return;
+    s_frozen.clear();
+    s_prot_active = false;
     DequakePatchResult res{};
     const int applied = dequake_rt_prepare_spawn(mapname, entstring, &res);
     const char* final_ents = (applied && res.patched_entities) ? res.patched_entities : entstring;
-    s_orig_spawn_entities(mapname, final_ents, spawnpoint);
-    dequake_rt_finish_spawn(&res, applied);
+    try {
+        s_orig_spawn_entities(mapname, final_ents, spawnpoint);
+        dequake_rt_finish_spawn(&res, applied);
+    } catch (const std::exception& ex) {
+        dequake_free_patch_result(&res);
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake] Exception in SpawnEntities: %s\n", ex.what());
+        OpPrint(buf);
+    }
 }
 
 char* Dequake_WriteGameJson(bool autosave, size_t* out_size) {
     dequake_rt_on_write_game_pre();
     if (!s_orig_write_game_json) return nullptr;
-    size_t base_sz = 0;
-    char* base_json = s_orig_write_game_json(autosave, &base_sz);
-    if (!base_json) {
-        if (out_size) *out_size = base_sz;
-        return nullptr;
-    }
-    size_t merged_sz = 0;
-    char* merged = dequake_rpg_inject_campaign_json(base_json, &merged_sz);
-    if (merged) {
-        s_saved_game_json_buf.assign(merged, merged_sz);
-        dequake_rpg_free_string(merged);
-        if (out_size) *out_size = s_saved_game_json_buf.size();
-        return s_saved_game_json_buf.data();
-    }
-    if (out_size) *out_size = base_sz;
-    return base_json;
+    return WrapJsonSaveOutput(s_orig_write_game_json(autosave, out_size), out_size, false);
 }
 
 void Dequake_ReadGameJson(const char* json) {
@@ -865,29 +1026,17 @@ void Dequake_ReadGameJson(const char* json) {
 }
 
 char* Dequake_WriteLevelJson(bool transition, size_t* out_size) {
-    dequake_rt_on_write_level_pre();
     if (!s_orig_write_level_json) return nullptr;
-    size_t base_sz = 0;
-    char* base_json = s_orig_write_level_json(transition, &base_sz);
+    dequake_rt_on_write_level_pre();
+    char* orig = s_orig_write_level_json(transition, out_size);
     dequake_rt_on_write_level_post();
-    if (!base_json) {
-        if (out_size) *out_size = base_sz;
-        return nullptr;
-    }
-    size_t merged_sz = 0;
-    char* merged = dequake_rpg_inject_level_json(base_json, &merged_sz);
-    if (merged) {
-        s_saved_level_json_buf.assign(merged, merged_sz);
-        dequake_rpg_free_string(merged);
-        if (out_size) *out_size = s_saved_level_json_buf.size();
-        return s_saved_level_json_buf.data();
-    }
-    if (out_size) *out_size = base_sz;
-    return base_json;
+    return WrapJsonSaveOutput(orig, out_size, true);
 }
 
 void Dequake_ReadLevelJson(const char* json) {
     if (!s_orig_read_level_json) return;
+    s_frozen.clear();
+    s_prot_active = false;
     int loaded = 0;
     char* clean = dequake_rpg_extract_level_json(json, &loaded);
     s_orig_read_level_json(clean ? clean : json);
@@ -907,7 +1056,7 @@ void Dequake_ClientThink(edict_t* ent, usercmd_t* ucmd) {
     if (idx > 0 && ucmd) {
         const float fwd = static_cast<float>(ucmd->forwardmove) / 200.0f;
         const float side = static_cast<float>(ucmd->sidemove) / 200.0f;
-        const int jump = (ucmd->buttons & BUTTON_JUMP) ? 1 : 0;
+        const int jump = HasFlag(ucmd->buttons, BUTTON_JUMP) ? 1 : 0;
         const int mode = dequake_rt_on_client_think(idx, fwd, side, jump);
 
         if (mode == 1) {
@@ -951,9 +1100,15 @@ void Dequake_ServerCommand(void) {
 
 void Dequake_RunFrame(bool main_loop) {
     if (!s_orig_run_frame) return;
-    dequake_rt_on_run_frame_pre(main_loop ? 1 : 0);
-    s_orig_run_frame(main_loop);
-    dequake_rt_on_run_frame_post(main_loop ? 1 : 0);
+    try {
+        dequake_rt_on_run_frame_pre(main_loop ? 1 : 0);
+        s_orig_run_frame(main_loop);
+        dequake_rt_on_run_frame_post(main_loop ? 1 : 0);
+    } catch (const std::exception& ex) {
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake] Exception in RunFrame: %s\n", ex.what());
+        OpPrint(buf);
+    }
 }
 
 } // namespace
@@ -963,6 +1118,8 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     s_import = *import;
     s_has_import = true;
     s_orig_configstring = import->configstring;
+    s_frozen.clear();
+    s_prot_active = false;
 
     game_import_t wrapped = *import;
     wrapped.configstring = &Dequake_Configstring;

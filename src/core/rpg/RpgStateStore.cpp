@@ -945,22 +945,50 @@ std::string RpgStateStore::BuildQuake2JournalLayout(
         out += "xv 32 yv 8 picn inventory ";
     }
 
-    auto append_line = [&](int x, int y, const std::string& text, bool green) {
-        const std::string cmd =
-            "xv " + std::to_string(x) + " yv " + std::to_string(y) +
-            (green ? " string2 \"" : " string \"") +
-            util::SanitizeLayoutText(text, 36U) + "\" ";
+    const int left_x = (bg_kind == 0) ? 44 : 16;
+    const std::size_t max_chars = (bg_kind == 0) ? 30U : 36U;
+
+    auto append_raw = [&](const std::string& cmd) {
         if (out.size() + cmd.size() + 64U < kMaxSafeLayoutBytes) {
             out += cmd;
         }
     };
 
+    auto append_line = [&](int x, int y, std::string_view text, bool green) {
+        const std::string cmd =
+            "xv " + std::to_string(x) + " yv " + std::to_string(y) +
+            (green ? " string2 \"" : " string \"") +
+            util::SanitizeLayoutText(text, max_chars) + "\" ";
+        append_raw(cmd);
+    };
+
+    // Поддержка ключей локализации Kex Engine ($map_*) на вкладке Mission
+    auto append_objective = [&](int x, int& y, std::string_view raw, std::string_view fallback) {
+        const std::string_view trimmed = util::TrimAscii(raw);
+        if (trimmed.empty()) {
+            append_line(x, y, fallback, false);
+            y += 12;
+            return;
+        }
+        if (trimmed.starts_with('$')) {
+            const std::string key = util::SanitizeLayoutText(trimmed, 64U);
+            append_raw("xv " + std::to_string(x) + " yv " + std::to_string(y) +
+                       " loc_string 0 \"" + key + "\" ");
+            y += 28;
+            return;
+        }
+        for (const auto& ln : util::WrapPlainText(trimmed, max_chars - 1U, 3U)) {
+            append_line(x, y, ln, false);
+            y += 10;
+        }
+    };
+
     if (p == 0) {
-        append_line(16, 18, "[1:MISSION]  2:Quests/Squad  3:Hero", true);
+        append_line(left_x, 18, "[1:MISSION] 2:Squad 3:Hero", true);
     } else if (p == 1) {
-        append_line(16, 18, " 1:Mission  [2:QUESTS/SQUAD] 3:Hero", true);
+        append_line(left_x, 18, " 1:Mission [2:SQUAD] 3:Hero", true);
     } else {
-        append_line(16, 18, " 1:Mission   2:Quests/Squad [3:HERO]", true);
+        append_line(left_x, 18, " 1:Mission 2:Squad [3:HERO]", true);
     }
 
     int y = 36;
@@ -968,44 +996,36 @@ std::string RpgStateStore::BuildQuake2JournalLayout(
         const std::string title = (mission && !mission->map_title.empty())
         ? mission->map_title
         : (current_map_.empty() ? std::string("Field Computer") : current_map_);
-        append_line(16, y, "AREA: " + title, true);
+        append_line(left_x, y, "AREA: " + title, true);
         y += 14;
 
         if (mission) {
             const std::string stats =
                 "Monsters: " + std::to_string(mission->killed_monsters) + "/" +
                 std::to_string(mission->total_monsters) +
-                "   Secrets: " + std::to_string(mission->found_secrets) + "/" +
+                "  Secrets: " + std::to_string(mission->found_secrets) + "/" +
                 std::to_string(mission->total_secrets);
-            append_line(16, y, stats, false);
+            append_line(left_x, y, stats, false);
             y += 16;
         }
 
-        append_line(16, y, "PRIMARY OBJECTIVE:", true);
+        append_line(left_x, y, "PRIMARY OBJECTIVE:", true);
         y += 11;
-        const std::string m1 = (mission && !mission->help_message_1.empty())
-                                   ? mission->help_message_1
-                                   : std::string("No active primary dispatch.");
-        for (const auto& ln : util::WrapPlainText(m1, 35U, 4U)) {
-            append_line(18, y, ln, false);
-            y += 10;
-        }
+        append_objective(left_x + 2, y,
+                         mission ? std::string_view(mission->help_message_1) : std::string_view{},
+                         "No active primary dispatch.");
 
         y += 6;
-        append_line(16, y, "SECONDARY / DISPATCH:", true);
+        append_line(left_x, y, "SECONDARY / DISPATCH:", true);
         y += 11;
-        const std::string m2 = (mission && !mission->help_message_2.empty())
-                                   ? mission->help_message_2
-                                   : std::string("No secondary messages.");
-        for (const auto& ln : util::WrapPlainText(m2, 35U, 4U)) {
-            append_line(18, y, ln, false);
-            y += 10;
-        }
+        append_objective(left_x + 2, y,
+                         mission ? std::string_view(mission->help_message_2) : std::string_view{},
+                         "No secondary messages.");
     } else if (p == 1) {
-        append_line(16, y, "SQUAD (" + std::to_string(squad_members_.size()) + "):", true);
+        append_line(left_x, y, "SQUAD (" + std::to_string(squad_members_.size()) + "):", true);
         y += 11;
         if (squad_members_.empty()) {
-            append_line(18, y, "(No active companions)", false);
+            append_line(left_x + 2, y, "(No active companions)", false);
             y += 11;
         } else {
             for (const auto& m : squad_members_) {
@@ -1014,68 +1034,75 @@ std::string RpgStateStore::BuildQuake2JournalLayout(
                                            ? "DOWNED"
                                            : ("HP:" + std::to_string(m.health) + " AR:" + std::to_string(m.armor));
                 const char* ord = (m.order == RpgSquadOrder::Hold) ? "HOLD" : "FLW";
-                append_line(18, y, m.display_name + " [" + ord + "] " + st, !m.downed);
+                append_line(left_x + 2, y, m.display_name + " [" + ord + "] " + st, !m.downed);
                 y += 10;
             }
         }
 
         y += 6;
-        append_line(16, y, "QUEST LOG:", true);
+        append_line(left_x, y, "QUEST LOG:", true);
         y += 11;
         bool any_quest = false;
         for (const auto& [_, q] : quests_) {
             if (q.status == RpgQuestStatus::Inactive) continue;
-            if (y > 188) break;
+            if (y > 176) break;
             any_quest = true;
             const std::string tag = (q.status == RpgQuestStatus::Completed)
                                         ? "[DONE] "
                                         : ((q.status == RpgQuestStatus::Failed) ? "[FAIL] " : "[ACT] ");
-            append_line(18, y, tag + (q.title.empty() ? q.id : q.title), q.status == RpgQuestStatus::Active);
+            append_line(left_x + 2, y, tag + (q.title.empty() ? q.id : q.title), q.status == RpgQuestStatus::Active);
             y += 10;
-            if (!q.summary.empty() && y <= 188) {
-                append_line(22, y, q.summary, false);
+            if (!q.summary.empty() && y <= 176) {
+                append_line(left_x + 6, y, q.summary, false);
                 y += 10;
             }
         }
         if (!any_quest) {
-            append_line(18, y, "(No RPG quests recorded)", false);
+            append_line(left_x + 2, y, "(No RPG quests recorded)", false);
         }
     } else {
         const std::string g_str = (hero_.gender == RpgHeroGender::Female) ? "Female" : "Male";
-        append_line(16, y, "HERO: " + hero_.name + " (" + g_str + ")", true);
+        append_line(left_x, y, "HERO: " + hero_.name + " (" + g_str + ")", true);
         y += 11;
-        append_line(16, y, "SKIN: " + hero_.model_skin, false);
-        y += 15;
+        append_line(left_x, y, "SKIN: " + hero_.model_skin, false);
+        y += 13;
+        append_line(left_x, y, "> [4 / Enter / E] Edit Hero", true);
+        y += 16;
 
-        append_line(16, y, "RPG INVENTORY:", true);
+        append_line(left_x, y, "RPG INVENTORY:", true);
         y += 11;
         if (inventory_.empty()) {
-            append_line(18, y, "(Empty)", false);
+            append_line(left_x + 2, y, "(Empty)", false);
             y += 11;
         } else {
             for (const auto& [id, cnt] : inventory_) {
-                if (y > 140) break;
-                append_line(18, y, id + " x" + std::to_string(cnt), false);
+                if (y > 138) break;
+                append_line(left_x + 2, y, id + " x" + std::to_string(cnt), false);
                 y += 10;
             }
         }
 
         y += 6;
-        append_line(16, y, "WORLD VARIABLES:", true);
+        append_line(left_x, y, "WORLD VARIABLES:", true);
         y += 11;
         bool any_var = false;
         for (const auto& [k, v] : vars_) {
-            if (v == 0 || y > 188) continue;
+            if (v == 0 || y > 176) continue;
             any_var = true;
-            append_line(18, y, k + " = " + std::to_string(v), false);
+            append_line(left_x + 2, y, k + " = " + std::to_string(v), false);
             y += 10;
         }
         if (!any_var) {
-            append_line(18, y, "(Default)", false);
+            append_line(left_x + 2, y, "(Default)", false);
         }
     }
 
-    append_line(16, 204, "1-3 / A-D: Page   F1 / Tab: Close", true);
+    const int footer_y = (bg_kind == 0) ? 186 : 204;
+    if (p == 2) {
+        append_line(left_x, footer_y, "1-3/A-D:Tab  4/E:Edit  F1:Exit", true);
+    } else {
+        append_line(left_x, footer_y, "1-3 / A-D: Tab   F1 / Tab: Exit", true);
+    }
     return out;
 }
 

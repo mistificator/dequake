@@ -104,7 +104,7 @@ typedef struct DequakeEngineOps {
     void (*fire_target)(const char* targetname, int activator_idx);
     void (*give_q2_item)(int player_idx, const char* item_name, int32_t count);
 
-    /* Новые операции для напарников (Спринт C) */
+    /* Операции для напарников (Спринт C) */
     int  (*walkmove_edict)(int idx, float yaw, float dist);
     void (*set_edict_downed)(int idx, int downed, int32_t anim_frame);
     int  (*teleport_edict_near)(int idx, const float ref_origin[3], float ref_yaw);
@@ -123,6 +123,7 @@ typedef struct DequakeEngineOps {
     void (*set_player_pose)(int player_idx, const float origin[3], float yaw, float pitch);
     void (*set_player_stroyent_stat)(int player_idx, int value);
     void (*get_player_name)(int player_idx, char* out_buf, size_t out_size);
+    void (*get_player_skin)(int player_idx, char* out_buf, size_t out_size);
     void (*set_player_skin)(int player_idx, const char* model_skin);
     void (*get_mission_info)(int player_idx, DequakeMissionInfo* out_info, int* out_has_unread_help);
     void (*mark_help_read)(int player_idx);

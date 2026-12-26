@@ -38,6 +38,14 @@ constexpr std::array<const char*, 6> kFemaleNames = {
     "Kira", "Nova", "Vega", "Reyes", "Sloane", "Valerie"
 };
 
+bool IsPlaceholderName(std::string_view raw) noexcept {
+    const std::string_view t = util::TrimAscii(raw);
+    return t.empty() ||
+           t.starts_with("##") ||
+           util::EqualsIgnoreCase(t, "player") ||
+           util::EqualsIgnoreCase(t, "badinfo");
+}
+
 } // namespace
 
 void HeroCreatorUi::Open(std::string_view fallback_client_name, const RpgHeroProfile& current_profile) {
@@ -49,13 +57,12 @@ void HeroCreatorUi::Open(std::string_view fallback_client_name, const RpgHeroPro
                        ? (chosen_gender_ == RpgHeroGender::Female ? "female/athena" : "male/grunt")
                        : current_profile.model_skin;
 
-    const std::string_view trimmed = util::TrimAscii(fallback_client_name);
-    if (!trimmed.empty() && !util::EqualsIgnoreCase(trimmed, "player")) {
-        client_nick_ = util::SanitizeLayoutText(trimmed, 24U);
-    } else if (!current_profile.name.empty()) {
+    if (!IsPlaceholderName(fallback_client_name)) {
+        client_nick_ = util::SanitizeLayoutText(util::TrimAscii(fallback_client_name), 24U);
+    } else if (!IsPlaceholderName(current_profile.name)) {
         client_nick_ = util::SanitizeLayoutText(current_profile.name, 24U);
     } else {
-        client_nick_ = "Bitterman";
+        client_nick_ = (chosen_gender_ == RpgHeroGender::Female) ? "Kira" : "Bitterman";
     }
 }
 
@@ -75,7 +82,10 @@ int HeroCreatorUi::CurrentOptionCount() const noexcept {
 }
 
 std::string HeroCreatorUi::EffectiveClientName() const {
-    return client_nick_.empty() ? std::string("Bitterman") : client_nick_;
+    if (!IsPlaceholderName(client_nick_)) {
+        return client_nick_;
+    }
+    return (chosen_gender_ == RpgHeroGender::Female) ? "Kira" : "Bitterman";
 }
 
 bool HeroCreatorUi::MoveSelection(int delta) noexcept {
@@ -169,35 +179,38 @@ std::string HeroCreatorUi::BuildQuake2Layout(int bg_kind) const {
         out += "xv 32 yv 8 picn inventory ";
     }
 
+    const int left_x = (bg_kind == 0) ? 44 : 16;
+    const std::size_t max_chars = (bg_kind == 0) ? 30U : 36U;
+
     auto append_line = [&](int x, int y, const std::string& text, bool green) {
         const std::string cmd =
             "xv " + std::to_string(x) + " yv " + std::to_string(y) +
             (green ? " string2 \"" : " string \"") +
-            util::SanitizeLayoutText(text, 36U) + "\" ";
+            util::SanitizeLayoutText(text, max_chars) + "\" ";
         if (out.size() + cmd.size() + 48U < kMaxSafeLayoutBytes) {
             out += cmd;
         }
     };
 
     const int step_num = static_cast<int>(step_) + 1;
-    append_line(16, 20, "HERO PROFILE  [Step " + std::to_string(step_num) + " / 3]", true);
+    append_line(left_x, 20, "HERO PROFILE  [Step " + std::to_string(step_num) + " / 3]", true);
 
-    int y = 42;
+    int y = 40;
     auto draw_opt = [&](int idx, const std::string& label) {
         const bool sel = (idx == selected_);
         const std::string prefix = (sel ? ">" : " ") + std::to_string(idx + 1) + ". ";
-        append_line(18, y, prefix + label, sel);
+        append_line(left_x + 2, y, prefix + label, sel);
         y += 12;
     };
 
     if (step_ == Step::Gender) {
-        append_line(16, y, "Select your character gender:", false);
+        append_line(left_x, y, "Select your character gender:", false);
         y += 16;
         draw_opt(0, "Male Marine");
         draw_opt(1, "Female Marine");
     } else if (step_ == Step::Skin) {
         const char* g_lbl = (chosen_gender_ == RpgHeroGender::Female) ? "Female" : "Male";
-        append_line(16, y, std::string("Select appearance (") + g_lbl + "):", false);
+        append_line(left_x, y, std::string("Select appearance (") + g_lbl + "):", false);
         y += 16;
         const auto& skins = (chosen_gender_ == RpgHeroGender::Female) ? kFemaleSkins : kMaleSkins;
         for (int i = 0; i < static_cast<int>(skins.size()); ++i) {
@@ -205,18 +218,20 @@ std::string HeroCreatorUi::BuildQuake2Layout(int bg_kind) const {
         }
         draw_opt(static_cast<int>(skins.size()), "[Back]");
     } else {
-        append_line(16, y, "Select callsign (used by companions):", false);
+        append_line(left_x, y, "Select callsign for companions:", false);
         y += 16;
         const auto& names = (chosen_gender_ == RpgHeroGender::Female) ? kFemaleNames : kMaleNames;
         for (int i = 0; i < static_cast<int>(names.size()); ++i) {
             draw_opt(i, names[static_cast<std::size_t>(i)]);
         }
-        draw_opt(static_cast<int>(names.size()), "Use Quake II Nick (" + EffectiveClientName() + ")");
+        draw_opt(static_cast<int>(names.size()), "Keep Name (" + EffectiveClientName() + ")");
         draw_opt(static_cast<int>(names.size()) + 1, "[Back]");
     }
 
-    append_line(16, 190, "1-8 / W-S / Wheel: Pick   Enter: OK", true);
-    append_line(16, 202, "Tab: Skip (use defaults)", false);
+    const int f1_y = (bg_kind == 0) ? 174 : 190;
+    const int f2_y = (bg_kind == 0) ? 186 : 202;
+    append_line(left_x, f1_y, "1-8/W-S/Wheel:Pick Enter/E:OK", true);
+    append_line(left_x, f2_y, "F1 / Tab: Cancel", false);
     return out;
 }
 

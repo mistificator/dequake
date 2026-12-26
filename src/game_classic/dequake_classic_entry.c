@@ -101,12 +101,12 @@ static void Dequake_Configstring(int num, const char *str) {
 /* --- Реализация DequakeEngineOps --- */
 
 static void OpPrint(const char *msg) {
-    if (s_has_import && s_import.dprintf && msg) s_import.dprintf("%s", msg);
+    if (s_has_import && s_import.dprintf && msg && msg[0] != '\0') s_import.dprintf("%s", msg);
 }
 
 static void OpClientPrint(int idx, const char *msg) {
     edict_t *ent = EdictByIdx(idx);
-    if (ent && ent->inuse && ent->client && s_import.cprintf && msg) {
+    if (ent && ent->inuse && ent->client && s_import.cprintf && msg && msg[0] != '\0') {
         s_import.cprintf(ent, PRINT_HIGH, "%s\n", msg);
     }
 }
@@ -121,9 +121,10 @@ static void OpCenterPrint(int idx, const char *msg) {
 static void OpSendLayout(int idx, const char *layout) {
     edict_t *ent = EdictByIdx(idx);
     if (!ent || !ent->inuse || !ent->client || !layout) return;
-    ent->client->showscores = true;
+    ent->client->showscores = false;
     ent->client->showinventory = false;
     ent->client->showhelp = false;
+    ent->client->ps.stats[STAT_LAYOUTS] |= 1;
     s_import.WriteByte(svc_layout);
     s_import.WriteString((char *)layout);
     s_import.unicast(ent, true);
@@ -373,7 +374,7 @@ static void OpGiveQ2Item(int player_idx, const char *item_name, int32_t count) {
     ent->client->pers.inventory[ITEM_INDEX(it)] += (count > 0 ? count : 1);
 }
 
-/* --- Новые операции для напарников (Спринт C) --- */
+/* --- Операции для напарников (Спринт C) --- */
 
 static int OpWalkmoveEdict(int idx, float yaw, float dist) {
     edict_t *ent = EdictByIdx(idx);
@@ -576,6 +577,7 @@ static int OpMapWeaponIndexToSlot(int item_id) {
 static void OpSuppressVanillaLayouts(int player_idx) {
     edict_t *ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client) return;
+    ent->client->showscores = false;
     ent->client->showinventory = false;
     ent->client->showhelp = false;
 }
@@ -584,7 +586,10 @@ static void OpApplyPlayerOverlay(int player_idx, int modal_ui_open, int holstere
     edict_t *ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client) return;
     if (modal_ui_open) {
-        ent->client->ps.stats[STAT_LAYOUTS] = 1;
+        ent->client->showscores = false;
+        ent->client->showinventory = false;
+        ent->client->showhelp = false;
+        ent->client->ps.stats[STAT_LAYOUTS] |= 1;
         ent->client->ps.gunindex = 0;
         ent->client->newweapon = NULL;
     } else if (holstered) {
@@ -643,11 +648,27 @@ static void OpGetPlayerName(int player_idx, char *out_buf, size_t out_size) {
     }
 }
 
+static void OpGetPlayerSkin(int player_idx, char *out_buf, size_t out_size) {
+    edict_t *ent = EdictByIdx(player_idx);
+    if (ent && ent->inuse && ent->client) {
+        const char *val = Info_ValueForKey(ent->client->pers.userinfo, "skin");
+        CopyTrunc(out_buf, out_size, val);
+    } else if (out_buf && out_size > 0) {
+        out_buf[0] = '\0';
+    }
+}
+
 static void OpSetPlayerSkin(int player_idx, const char *model_skin) {
     edict_t *ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client || !model_skin || model_skin[0] == '\0') return;
-    Info_SetValueForKey(ent->client->pers.userinfo, "skin", (char *)model_skin);
-    ClientUserinfoChanged(ent, ent->client->pers.userinfo);
+    if (ent->client->pers.userinfo[0] == '\0') return;
+
+    char copy[MAX_INFO_STRING];
+    CopyTrunc(copy, sizeof(copy), ent->client->pers.userinfo);
+    Info_SetValueForKey(copy, "skin", (char *)model_skin);
+    if (Info_Validate(copy)) {
+        ClientUserinfoChanged(ent, copy);
+    }
 }
 
 static void OpGetMissionInfo(int player_idx, DequakeMissionInfo *out_info, int *out_has_unread_help) {
@@ -762,6 +783,7 @@ static void AttachClassicOps(void) {
     ops.set_player_pose = &OpSetPlayerPose;
     ops.set_player_stroyent_stat = &OpSetPlayerStroyentStat;
     ops.get_player_name = &OpGetPlayerName;
+    ops.get_player_skin = &OpGetPlayerSkin;
     ops.set_player_skin = &OpSetPlayerSkin;
     ops.get_mission_info = &OpGetMissionInfo;
     ops.mark_help_read = &OpMarkHelpRead;
