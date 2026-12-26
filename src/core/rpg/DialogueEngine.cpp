@@ -5,7 +5,9 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <queue>
 #include <sstream>
@@ -20,6 +22,80 @@ namespace {
 bool IsExitTarget(std::string_view next_id) noexcept {
     const std::string lower = util::ToLowerTrimmed(next_id);
     return lower.empty() || lower == "exit" || lower == "close" || lower == "end";
+}
+
+bool TryReadImageDimensions(const std::filesystem::path& p, int& out_w, int& out_h) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) return false;
+
+    std::array<std::uint8_t, 24> hdr{};
+    in.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    const std::streamsize got = in.gcount();
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height big-endian at bytes 16..23
+    if (got >= 24 &&
+        hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47 &&
+        hdr[12] == 'I' && hdr[13] == 'H' && hdr[14] == 'D' && hdr[15] == 'R') {
+        const std::uint32_t w = (std::uint32_t(hdr[16]) << 24) | (std::uint32_t(hdr[17]) << 16) |
+                                (std::uint32_t(hdr[18]) << 8)  |  std::uint32_t(hdr[19]);
+        const std::uint32_t h = (std::uint32_t(hdr[20]) << 24) | (std::uint32_t(hdr[21]) << 16) |
+                                (std::uint32_t(hdr[22]) << 8)  |  std::uint32_t(hdr[23]);
+        if (w >= 64 && w <= 2048 && h >= 48 && h <= 1024) {
+            out_w = static_cast<int>(w);
+            out_h = static_cast<int>(h);
+            return true;
+        }
+    }
+
+    // PCX: manufacturer 0x0A, little-endian xmin/ymin/xmax/ymax at bytes 4..11
+    if (got >= 12 && hdr[0] == 0x0A) {
+        const int xmin = int(hdr[4]) | (int(hdr[5]) << 8);
+        const int ymin = int(hdr[6]) | (int(hdr[7]) << 8);
+        const int xmax = int(hdr[8]) | (int(hdr[9]) << 8);
+        const int ymax = int(hdr[10]) | (int(hdr[11]) << 8);
+        const int w = xmax - xmin + 1;
+        const int h = ymax - ymin + 1;
+        if (w >= 64 && w <= 2048 && h >= 48 && h <= 1024) {
+            out_w = w;
+            out_h = h;
+            return true;
+        }
+    }
+
+    // TGA: little-endian width/height at bytes 12..15
+    const std::string ext = util::ToLowerAscii(p.extension().string());
+    if (ext == ".tga" && got >= 16) {
+        const int w = int(hdr[12]) | (int(hdr[13]) << 8);
+        const int h = int(hdr[14]) | (int(hdr[15]) << 8);
+        if (w >= 64 && w <= 2048 && h >= 48 && h <= 1024) {
+            out_w = w;
+            out_h = h;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool DetectWideDialoguePanel(
+    const std::vector<std::filesystem::path>& search_dirs,
+    int& out_w,
+    int& out_h) {
+    for (const auto& dir : search_dirs) {
+        if (dir.empty()) continue;
+        for (const char* ext : { ".png", ".tga", ".pcx" }) {
+            const auto cand = dir / "pics" / "dequake" / (std::string("dlg_panel") + ext);
+            if (util::IsExistingRegularFile(cand)) {
+                int w = 440;
+                int h = 112;
+                TryReadImageDimensions(cand, w, h);
+                out_w = w;
+                out_h = h;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 DialogueActionType ParseActionType(std::string_view raw) noexcept {
@@ -538,8 +614,23 @@ bool DialogueEngine::OpenSession(
         return false;
     }
 
-    return OpenSessionFromAsset(
-        session, std::move(*loaded), start_node_override, npc_edict_num, npc_id, store, out_effects);
+    if (!OpenSessionFromAsset(
+            session, std::move(*loaded), start_node_override, npc_edict_num, npc_id, store, out_effects)) {
+        return false;
+    }
+
+    int pw = 440;
+    int ph = 112;
+    if (DetectWideDialoguePanel(search_dirs, pw, ph)) {
+        session.has_wide_panel = true;
+        session.panel_width = pw;
+        session.panel_height = ph;
+    } else {
+        session.has_wide_panel = false;
+        session.panel_width = 256;
+        session.panel_height = 192;
+    }
+    return true;
 }
 
 bool DialogueEngine::OpenSessionFromAsset(
@@ -572,6 +663,8 @@ bool DialogueEngine::OpenSessionFromAsset(
 
     session.active = true;
     session.has_wide_panel = true;
+    session.panel_width = 440;
+    session.panel_height = 112;
     session.npc_edict_num = npc_edict_num;
     session.npc_id = util::ToLowerTrimmed(npc_id);
     session.asset = std::move(asset);
@@ -857,11 +950,10 @@ std::vector<std::string> DialogueEngine::WrapText(
 std::vector<std::string> DialogueEngine::WrapTextForQuake2(
     std::string_view text,
     bool has_portrait) {
-    // Используем всю ширину широкой диалоговой панели (правее портрета: 52 символа)
     if (has_portrait) {
-        return WrapText(text, 52U, 5U, 52U, kDialogueMaxLines);
+        return WrapText(text, 46U, 4U, 46U, kDialogueMaxLines);
     }
-    return WrapText(text, 60U, kDialogueMaxLines, 60U, kDialogueMaxLines);
+    return WrapText(text, 54U, kDialogueMaxLines, 54U, kDialogueMaxLines);
 }
 
 std::string DialogueEngine::BuildQuake2Layout(
@@ -883,28 +975,32 @@ std::string DialogueEngine::BuildQuake2Layout(
     const bool wide = session.has_wide_panel;
     const bool has_pic = !portrait.empty();
 
-    // Центрируем широкую панель (сдвиг xv -16, чтобы не улетала за правый край экрана)
-    // и выравниваем текст + ответы строго правее портрета без пересечений
-    const int panel_x = wide ? -16 : 32;
-    const int panel_y = wide ? 104 : 32;
+    const int panel_w = wide ? std::clamp(session.panel_width, 280, 640) : 256;
+    const int panel_h = wide ? std::clamp(session.panel_height, 88, 220) : 192;
+
+    // В SVC_LAYOUT центр экрана по X — это xv 160, а yb -N отсчитывается от реального нижнего края экрана
+    const int panel_x = 160 - (panel_w / 2);
+    const int panel_yb = -(panel_h + 8);
 
     if (wide) {
-        out += "xv " + std::to_string(panel_x) + " yv " + std::to_string(panel_y) + " picn dequake/dlg_panel ";
+        out += "xv " + std::to_string(panel_x) + " yb " + std::to_string(panel_yb) +
+               " picn dequake/dlg_panel ";
     } else {
-        out += "xv 32 yv 32 picn inventory ";
+        out += "xv " + std::to_string(panel_x) + " yb " + std::to_string(panel_yb) +
+               " picn inventory ";
     }
 
     if (has_pic) {
-        const int pic_x = wide ? (panel_x + 10) : 44;
-        const int pic_y = panel_y + 10;
-        out += "xv " + std::to_string(pic_x) + " yv " + std::to_string(pic_y) +
+        const int pic_x = panel_x + 10;
+        const int pic_yb = panel_yb + 10;
+        out += "xv " + std::to_string(pic_x) + " yb " + std::to_string(pic_yb) +
                " picn " + SanitizeLayoutText(portrait, 64U) + " ";
     }
 
-    const int text_x = wide ? (has_pic ? (panel_x + 84) : (panel_x + 14))
-                            : (has_pic ? 116 : 44);
-    const std::size_t line_chars = wide ? (has_pic ? 52U : 60U)
-                                        : (has_pic ? 20U : 29U);
+    const int left_pad = has_pic ? 84 : 14;
+    const int text_x = panel_x + left_pad;
+    const int avail_px = std::max(144, panel_w - left_pad - 12);
+    const std::size_t line_chars = static_cast<std::size_t>(std::clamp(avail_px / 8, 18, 60));
 
     auto append_cmd = [&](const std::string& cmd) {
         if (out.size() + cmd.size() + 48U < kMaxSafeLayoutBytes) {
@@ -912,58 +1008,62 @@ std::string DialogueEngine::BuildQuake2Layout(
         }
     };
 
-    append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(panel_y + 8) +
+    const int speaker_yb = panel_yb + 8;
+    append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(speaker_yb) +
                " string2 \"" + SanitizeLayoutText(speaker, line_chars) + "\" ");
 
-    const auto wrapped = WrapText(expanded_text, line_chars, 5U, line_chars, 5U);
-    int y = panel_y + 20;
+    const std::size_t max_npc_lines = (panel_h >= 120) ? 4U : 3U;
+    const auto wrapped = WrapText(expanded_text, line_chars, max_npc_lines, line_chars, max_npc_lines);
+
+    int yb = panel_yb + 19;
     for (const auto& ln : wrapped) {
         if (!ln.empty()) {
-            append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(y) +
+            append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(yb) +
                        " string \"" + ln + "\" ");
         }
-        y += 9;
+        yb += 9;
     }
 
-    const auto visible = session.VisibleChoiceIndices(store);
-    int cy = std::max(y + 6, panel_y + 48);
-    const int max_cy = panel_y + (wide ? 104 : 158);
+    const int footer_yb = panel_yb + panel_h - 12;
+    const int max_choice_yb = footer_yb - 11;
+    int cy = std::max(yb + 4, panel_yb + 38);
 
+    const auto visible = session.VisibleChoiceIndices(store);
     if (visible.empty()) {
-        append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+        append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(cy) +
                    " string2 \">1. [Continue]\" ");
     } else {
         const int total = static_cast<int>(visible.size());
         const int sel = std::clamp(session.selected_choice, 0, total - 1);
-        const int max_show = 5;
+        const int max_show = std::max(2, (max_choice_yb - cy + 10) / 10);
         int first_show = 0;
         if (total > max_show && sel >= max_show) {
             first_show = sel - max_show + 1;
         }
         const int end_show = std::min(total, first_show + max_show);
 
-        for (int i = first_show; i < end_show && cy <= max_cy; ++i) {
+        for (int i = first_show; i < end_show && cy <= max_choice_yb; ++i) {
             const auto& ch = node->choices[visible[static_cast<std::size_t>(i)]];
             const std::string ch_text = store.ExpandTextTemplates(ch.text);
             const bool is_sel = (i == sel);
             const std::string prefix = (is_sel ? ">" : " ") + std::to_string(i + 1) + ". ";
             const char* cmd = is_sel ? " string2 \"" : " string \"";
 
-            // Переносим длинные варианты ответа на 2 строки вместо жёсткого обрезания
             const std::size_t first_w = (line_chars > prefix.size()) ? (line_chars - prefix.size()) : 16U;
             const std::size_t cont_w = (line_chars > 4U) ? (line_chars - 4U) : 16U;
-            const auto ch_lines = WrapText(ch_text, first_w, 1U, cont_w, 2U);
+            const bool can_wrap_2 = (cy + 9 <= max_choice_yb) && (end_show - first_show <= 3);
+            const auto ch_lines = WrapText(ch_text, first_w, 1U, cont_w, can_wrap_2 ? 2U : 1U);
 
             if (ch_lines.empty()) {
-                append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(cy) +
                            cmd + prefix + "...\" ");
                 cy += 10;
             } else {
-                append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(cy) +
                            cmd + prefix + ch_lines[0] + "\" ");
                 cy += 9;
-                if (ch_lines.size() > 1U && cy <= max_cy) {
-                    append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                if (ch_lines.size() > 1U && cy <= max_choice_yb) {
+                    append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(cy) +
                                cmd + "    " + ch_lines[1] + "\" ");
                     cy += 9;
                 }
@@ -972,9 +1072,8 @@ std::string DialogueEngine::BuildQuake2Layout(
         }
     }
 
-    const int footer_y = wide ? (panel_y + 114) : 200;
-    append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(footer_y) +
-               " string2 \"1-5 / W-S / Wheel + Enter   Tab: Exit\" ");
+    append_cmd("xv " + std::to_string(text_x) + " yb " + std::to_string(footer_yb) +
+               " string2 \"" + SanitizeLayoutText("1-5 / W-S / Wheel + Enter   Tab: Exit", line_chars) + "\" ");
 
     return out;
 }

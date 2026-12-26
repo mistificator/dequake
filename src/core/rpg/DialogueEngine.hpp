@@ -16,6 +16,8 @@ namespace dequake::rpg {
 struct DialogueSession {
     bool active = false;
     bool has_wide_panel = true;
+    int panel_width = 440;
+    int panel_height = 112;
     std::int32_t npc_edict_num = 0;
     std::string npc_id;
     DialogueAsset asset;
@@ -29,11 +31,10 @@ struct DialogueSession {
 class DialogueEngine {
 public:
     static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
-    static constexpr std::size_t kDialogueMaxLines = 6U;
+    static constexpr std::size_t kDialogueMaxLines = 5U;
 
     static std::string_view ActionTypeName(DialogueActionType type) noexcept;
 
-    // Ищет dialogues/<id>.dlg.json (или .json) по каталогам search_dirs
     static std::filesystem::path FindDialogueFile(
         std::string_view dialogue_id,
         const std::vector<std::filesystem::path>& search_dirs);
@@ -46,18 +47,11 @@ public:
         const std::filesystem::path& file_path,
         std::string_view fallback_id = {});
 
-    static std::string SerializeToJson(
-        const DialogueAsset& asset,
-        int indent = 2);
+    static std::string SerializeToJson(const DialogueAsset& asset, int indent = 2);
+    static bool SaveToFile(const std::filesystem::path& file_path, const DialogueAsset& asset);
 
-    static bool SaveToFile(
-        const std::filesystem::path& file_path,
-        const DialogueAsset& asset);
-
-    // Проверяет граф диалога (наличие start_node, битые ссылки next, недостижимые узлы)
     static std::vector<std::string> ValidateAsset(const DialogueAsset& asset);
 
-    // Возвращает отображаемое имя спикера для текущего узла NPC (с развёрткой шаблонов)
     static std::string ResolveSpeakerName(
         std::string_view dialogue_id,
         std::string_view start_node_override,
@@ -65,7 +59,6 @@ public:
         const std::vector<std::filesystem::path>& search_dirs,
         const RpgStateStore& store);
 
-    // Открывает диалог в сессии, выбирает стартовый узел и выполняет его on_enter действия
     static bool OpenSession(
         DialogueSession& session,
         std::string_view dialogue_id,
@@ -76,7 +69,6 @@ public:
         RpgStateStore& store,
         DialogueExecutionEffects& out_effects);
 
-    // Открывает сессию из уже загруженного/редактируемого DialogueAsset (для Playtest в Студии)
     static bool OpenSessionFromAsset(
         DialogueSession& session,
         DialogueAsset asset,
@@ -86,13 +78,11 @@ public:
         RpgStateStore& store,
         DialogueExecutionEffects& out_effects);
 
-    // Сдвигает выделение варианта ответа (delta = -1 / +1)
     static bool MoveSelection(
         DialogueSession& session,
         int delta,
         const RpgStateStore& store);
 
-    // Выбирает вариант ответа (visible_choice_idx < 0 -> текущий выделенный)
     static bool Choose(
         DialogueSession& session,
         int visible_choice_idx,
@@ -101,15 +91,13 @@ public:
 
     static void CloseSession(DialogueSession& session) noexcept;
 
-    // Генерирует валидную строку Quake II SVC_LAYOUT (работает в Remaster, Q2RTX, Yamagi и Q2PRO)
-    static std::string BuildQuake2Layout(
-        const DialogueSession& session,
-        const RpgStateStore& store);
-
-    // Утилита переноса текста по правилам окна Quake II (используется и для превью в Студии)
     static std::vector<std::string> WrapTextForQuake2(
         std::string_view text,
         bool has_portrait);
+
+    static std::string BuildQuake2Layout(
+        const DialogueSession& session,
+        const RpgStateStore& store);
 
 private:
     static void ExecuteActions(

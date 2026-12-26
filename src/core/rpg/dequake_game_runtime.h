@@ -36,6 +36,7 @@ typedef struct DequakeEdictInfo {
     float yaw;
     int32_t player_armor;
     int player_low_ammo;
+    int player_crouching;
 } DequakeEdictInfo;
 
 typedef struct DequakePickupInfo {
@@ -106,6 +107,8 @@ typedef struct DequakeEngineOps {
 
     /* Операции для напарников (Спринт C) */
     int  (*walkmove_edict)(int idx, float yaw, float dist);
+    int  (*set_edict_crouch)(int idx, int crouch); /* Возвращает 1 при успехе (при вставании проверяет потолок) */
+    int  (*jump_edict)(int idx, float yaw, float fwd_speed, float up_speed);
     void (*set_edict_downed)(int idx, int downed, int32_t anim_frame);
     int  (*teleport_edict_near)(int idx, const float ref_origin[3], float ref_yaw);
     int  (*spawn_companion_actor)(const float origin[3], float yaw);

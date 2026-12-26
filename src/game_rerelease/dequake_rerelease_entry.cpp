@@ -216,7 +216,6 @@ void OpCenterPrint(int idx, const char* msg) {
 void OpSendLayout(int idx, const char* layout) {
     edict_t* ent = EdictByIdx(idx);
     if (!ent || !ent->inuse || !ent->client || !layout) return;
-    // Держим showscores=false, чтобы движок не перезаписал наш SVC_LAYOUT таблицей счёта
     ent->client->showscores = false;
     ent->client->showinventory = false;
     ent->client->showhelp = false;
@@ -328,6 +327,7 @@ int OpGetEdictInfo(int idx, DequakeEdictInfo* out) {
         const int bullets = ent->client->pers.inventory[IT_AMMO_BULLETS];
         const int shells = ent->client->pers.inventory[IT_AMMO_SHELLS];
         out->player_low_ammo = (bullets < 25 && shells < 10) ? 1 : 0;
+        out->player_crouching = (ent->maxs[2] < 16.0f || ent->viewheight < 10) ? 1 : 0;
     }
     return 1;
 }
@@ -482,6 +482,47 @@ int OpWalkmoveEdict(int idx, float yaw, float dist) {
     edict_t* ent = EdictByIdx(idx);
     if (!ent || !ent->inuse || ent->deadflag) return 0;
     return M_walkmove(ent, yaw, dist) ? 1 : 0;
+}
+
+int OpSetEdictCrouch(int idx, int crouch) {
+    edict_t* ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag) return 0;
+
+    if (crouch) {
+        if (ent->maxs[2] > 4.0f) {
+            ent->maxs[2] = 4.0f;
+            s_import.linkentity(ent);
+        }
+        return 1;
+    }
+
+    if (ent->maxs[2] >= 31.0f) {
+        return 1;
+    }
+    const vec3_t stand_maxs{ ent->maxs[0], ent->maxs[1], 32.0f };
+    const trace_t tr = s_import.trace(
+        ent->s.origin, &ent->mins, &stand_maxs, ent->s.origin, ent, MASK_MONSTERSOLID);
+    if (tr.startsolid || tr.allsolid) {
+        return 0;
+    }
+    ent->maxs[2] = 32.0f;
+    s_import.linkentity(ent);
+    return 1;
+}
+
+int OpJumpEdict(int idx, float yaw, float fwd_speed, float up_speed) {
+    edict_t* ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag || !ent->groundentity) return 0;
+
+    const float rad = yaw * (3.14159265f / 180.0f);
+    ent->groundentity = nullptr;
+    ent->s.origin[2] += 1.0f;
+    ent->velocity[0] = std::cos(rad) * fwd_speed;
+    ent->velocity[1] = std::sin(rad) * fwd_speed;
+    ent->velocity[2] = up_speed;
+    ent->s.angles[YAW] = yaw;
+    s_import.linkentity(ent);
+    return 1;
 }
 
 void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
@@ -781,8 +822,6 @@ void OpSetPlayerSkin(int player_idx, const char* model_skin) {
 
     const char* gender = StartsWithI(model_skin, "female/") ? "female" : "male";
 
-    // Обновляем только skin и gender в pers.userinfo (для голоса/звуков IsFemale),
-    // не вызывая ClientUserinfoChanged, который в Remaster зажимает пустой fov в 1.0°
     if (ent->client->pers.userinfo[0] != '\0') {
         char tmp1[MAX_INFO_STRING]{};
         char tmp2[MAX_INFO_STRING]{};
@@ -793,7 +832,6 @@ void OpSetPlayerSkin(int player_idx, const char* model_skin) {
         }
     }
 
-    // Обновляем визуальную модель и скин игрока напрямую в CS_PLAYERSKINS
     if (s_orig_configstring) {
         const char* netname = (ent->client->pers.netname[0] != '\0') ? ent->client->pers.netname : "Player";
         char cs_val[256]{};
@@ -950,6 +988,8 @@ void AttachRereleaseOps() {
     ops.give_q2_item = &OpGiveQ2Item;
 
     ops.walkmove_edict = &OpWalkmoveEdict;
+    ops.set_edict_crouch = &OpSetEdictCrouch;
+    ops.jump_edict = &OpJumpEdict;
     ops.set_edict_downed = &OpSetEdictDowned;
     ops.teleport_edict_near = &OpTeleportEdictNear;
     ops.spawn_companion_actor = &OpSpawnCompanionActor;

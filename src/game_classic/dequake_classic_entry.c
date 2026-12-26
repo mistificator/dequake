@@ -3,6 +3,7 @@
 #include "patches/dequake_actor_anim_config.h"
 #include "patches/dequake_game_helpers.h"
 #include "patches/dequake_patch_bridge.h"
+#include "patches/dequake_runtime_config.h"
 #include "rpg/dequake_game_runtime.h"
 #include "rpg/dequake_rpg_bridge.h"
 
@@ -236,6 +237,7 @@ static int OpGetEdictInfo(int idx, DequakeEdictInfo *out) {
         const int bul = it_bul ? ent->client->pers.inventory[ITEM_INDEX(it_bul)] : 50;
         const int shl = it_shl ? ent->client->pers.inventory[ITEM_INDEX(it_shl)] : 20;
         out->player_low_ammo = (bul < 25 && shl < 10) ? 1 : 0;
+        out->player_crouching = (ent->maxs[2] < 16.0f || ent->viewheight < 10) ? 1 : 0;
     }
     return 1;
 }
@@ -380,6 +382,48 @@ static int OpWalkmoveEdict(int idx, float yaw, float dist) {
     edict_t *ent = EdictByIdx(idx);
     if (!ent || !ent->inuse || ent->deadflag != DEAD_NO) return 0;
     return M_walkmove(ent, yaw, dist) ? 1 : 0;
+}
+
+static int OpSetEdictCrouch(int idx, int crouch) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag != DEAD_NO) return 0;
+
+    if (crouch) {
+        if (ent->maxs[2] > 4.0f) {
+            ent->maxs[2] = 4.0f;
+            s_import.linkentity(ent);
+        }
+        return 1;
+    }
+
+    if (ent->maxs[2] >= 31.0f) {
+        return 1;
+    }
+    vec3_t stand_maxs;
+    VectorCopy(ent->maxs, stand_maxs);
+    stand_maxs[2] = 32.0f;
+    trace_t tr = s_import.trace(ent->s.origin, ent->mins, stand_maxs, ent->s.origin, ent, MASK_MONSTERSOLID);
+    if (tr.startsolid || tr.allsolid) {
+        return 0;
+    }
+    ent->maxs[2] = 32.0f;
+    s_import.linkentity(ent);
+    return 1;
+}
+
+static int OpJumpEdict(int idx, float yaw, float fwd_speed, float up_speed) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag != DEAD_NO || !ent->groundentity) return 0;
+
+    const float rad = yaw * (3.14159265f / 180.0f);
+    ent->groundentity = NULL;
+    ent->s.origin[2] += 1.0f;
+    ent->velocity[0] = cosf(rad) * fwd_speed;
+    ent->velocity[1] = sinf(rad) * fwd_speed;
+    ent->velocity[2] = up_speed;
+    ent->s.angles[YAW] = yaw;
+    s_import.linkentity(ent);
+    return 1;
 }
 
 static void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
@@ -661,13 +705,25 @@ static void OpGetPlayerSkin(int player_idx, char *out_buf, size_t out_size) {
 static void OpSetPlayerSkin(int player_idx, const char *model_skin) {
     edict_t *ent = EdictByIdx(player_idx);
     if (!ent || !ent->inuse || !ent->client || !model_skin || model_skin[0] == '\0') return;
-    if (ent->client->pers.userinfo[0] == '\0') return;
+    if (strchr(model_skin, '\\') || strchr(model_skin, ';') || strchr(model_skin, '"')) return;
 
-    char copy[MAX_INFO_STRING];
-    CopyTrunc(copy, sizeof(copy), ent->client->pers.userinfo);
-    Info_SetValueForKey(copy, "skin", (char *)model_skin);
-    if (Info_Validate(copy)) {
-        ClientUserinfoChanged(ent, copy);
+    const char *gender = StartsWithI(model_skin, "female/") ? "female" : "male";
+
+    if (ent->client->pers.userinfo[0] != '\0') {
+        char copy[MAX_INFO_STRING];
+        CopyTrunc(copy, sizeof(copy), ent->client->pers.userinfo);
+        Info_SetValueForKey(copy, "skin", (char *)model_skin);
+        Info_SetValueForKey(copy, "gender", (char *)gender);
+        if (Info_Validate(copy)) {
+            CopyTrunc(ent->client->pers.userinfo, sizeof(ent->client->pers.userinfo), copy);
+        }
+    }
+
+    if (s_orig_configstring) {
+        const char *netname = (ent->client->pers.netname[0] != '\0') ? ent->client->pers.netname : "Player";
+        char cs_val[256];
+        snprintf(cs_val, sizeof(cs_val), "%s\\%s", netname, model_skin);
+        s_orig_configstring(CS_PLAYERSKINS + (player_idx - 1), cs_val);
     }
 }
 
@@ -767,6 +823,8 @@ static void AttachClassicOps(void) {
     ops.give_q2_item = &OpGiveQ2Item;
 
     ops.walkmove_edict = &OpWalkmoveEdict;
+    ops.set_edict_crouch = &OpSetEdictCrouch;
+    ops.jump_edict = &OpJumpEdict;
     ops.set_edict_downed = &OpSetEdictDowned;
     ops.teleport_edict_near = &OpTeleportEdictNear;
     ops.spawn_companion_actor = &OpSpawnCompanionActor;

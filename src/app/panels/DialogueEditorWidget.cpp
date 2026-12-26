@@ -1,7 +1,7 @@
 #include "DialogueEditorWidget.hpp"
-#include "panels/DialoguePlaytestDialog.hpp"
+#include "DialoguePlaytestDialog.hpp"
+#include "patches/PatchKeys.h"
 #include "rpg/DialogueEngine.hpp"
-#include "rpg/RpgStateStore.hpp"
 #include "textures/TextureLoader.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <fstream>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 
 #include <QAbstractItemView>
@@ -23,6 +25,7 @@
 #include <QHeaderView>
 #include <QImage>
 #include <QInputDialog>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPixmap>
 #include <QShortcut>
@@ -31,6 +34,8 @@
 #include <QSplitter>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <nlohmann/json.hpp>
 
 namespace dequake::app {
 
@@ -57,6 +62,117 @@ std::string SanitizeSlug(std::string_view raw) {
         out.pop_back();
     }
     return out;
+}
+
+std::string ExtractDialogueFileId(const std::filesystem::path& p) {
+    if (p.empty()) return {};
+    const std::string fname = util::ToLowerAscii(p.filename().string());
+    if (fname.ends_with(".dlg.json")) {
+        return fname.substr(0, fname.size() - 9U);
+    }
+    if (fname.ends_with(".json")) {
+        return fname.substr(0, fname.size() - 5U);
+    }
+    return util::ToLowerAscii(p.stem().string());
+}
+
+struct DialogueRefHit {
+    std::string rel_file;
+    int count = 0;
+};
+
+// Ищет ссылки dequake_dialogue в maps/*.override.json и remap_rules.json (и при new_id != empty — обновляет их)
+std::vector<DialogueRefHit> ScanOrRewriteDialogueReferences(
+    const std::filesystem::path& workspace_root,
+    std::string_view old_id,
+    std::string_view new_id,
+    int* out_files_modified = nullptr) {
+    if (out_files_modified) *out_files_modified = 0;
+    std::vector<DialogueRefHit> hits;
+    if (old_id.empty() || workspace_root.empty()) return hits;
+
+    const bool do_rewrite = !new_id.empty() && !util::EqualsIgnoreCase(old_id, new_id);
+    std::error_code ec;
+
+    auto process_json_file = [&](const std::filesystem::path& file_path, const std::string& label, bool is_remap) {
+        if (!util::IsExistingRegularFile(file_path)) return;
+        std::ifstream in(file_path, std::ios::binary);
+        if (!in.is_open()) return;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        in.close();
+
+        auto root = nlohmann::json::parse(ss.str(), nullptr, false);
+        if (root.is_discarded() || !root.is_object()) return;
+
+        int matched = 0;
+        auto check_props = [&](nlohmann::json& obj) {
+            if (!obj.is_object()) return;
+            for (auto& [k, v] : obj.items()) {
+                if (util::EqualsIgnoreCase(k, DEQ_KEY_DIALOGUE) && v.is_string()) {
+                    if (util::EqualsIgnoreCase(util::TrimAscii(v.get<std::string>()), old_id)) {
+                        ++matched;
+                        if (do_rewrite) {
+                            v = std::string(new_id);
+                        }
+                    }
+                }
+            }
+        };
+
+        if (is_remap) {
+            if (root.contains("rules") && root["rules"].is_array()) {
+                for (auto& r : root["rules"]) {
+                    if (r.is_object() && r.contains("set")) {
+                        check_props(r["set"]);
+                    }
+                }
+            }
+        } else {
+            if (root.contains("modified") && root["modified"].is_array()) {
+                for (auto& m : root["modified"]) {
+                    if (m.is_object() && m.contains("set")) {
+                        check_props(m["set"]);
+                    }
+                }
+            }
+            if (root.contains("added") && root["added"].is_array()) {
+                for (auto& a : root["added"]) {
+                    if (a.is_object() && a.contains("properties")) {
+                        check_props(a["properties"]);
+                    }
+                }
+            }
+        }
+
+        if (matched > 0) {
+            hits.push_back(DialogueRefHit{ label, matched });
+            if (do_rewrite) {
+                std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+                if (out.is_open()) {
+                    const std::string text = root.dump(2) + "\n";
+                    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+                    if (out.good() && out_files_modified) {
+                        ++(*out_files_modified);
+                    }
+                }
+            }
+        }
+    };
+
+    const auto maps_dir = workspace_root / "maps";
+    if (std::filesystem::exists(maps_dir, ec) && std::filesystem::is_directory(maps_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(maps_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string fname = util::ToLowerAscii(entry.path().filename().string());
+            if (fname.ends_with(".override.json")) {
+                process_json_file(entry.path(), "maps/" + entry.path().filename().string(), false);
+            }
+        }
+    }
+
+    process_json_file(workspace_root / "remap_rules.json", "remap_rules.json", true);
+    return hits;
 }
 
 QString SummarizeAction(const rpg::DialogueAction& act) {
@@ -164,21 +280,21 @@ bool EditActionsListDialog(
 
     auto* type_combo = new QComboBox(right);
     static constexpr std::array<std::pair<const char*, T>, 15> kTypes = {{
-        { "set_flag (bool)",           T::SetFlag },
-        { "set_var (int)",             T::SetVar },
-        { "add_var (+/- int)",         T::AddVar },
-        { "give_item (RPG item)",      T::GiveItem },
-        { "take_item (RPG item)",      T::TakeItem },
-        { "set_quest (Quest Log)",     T::SetQuest },
-        { "set_disposition (NPC AI)",  T::SetDisposition },
-        { "set_skin (MD2 skinnum)",    T::SetSkin },
-        { "set_node (Next greeting)",  T::SetNode },
-        { "join_squad (Recruit NPC)",  T::JoinSquad },
-        { "leave_squad (Dismiss NPC)", T::LeaveSquad },
-        { "fire_target (Map trigger)", T::FireTarget },
-        { "give_q2_item (Ammo/Wep)",   T::GiveQ2Item },
-        { "play_sound (.wav)",         T::PlaySound },
-        { "print (HUD message)",       T::Print }
+        { "set_flag (bool)",            T::SetFlag },
+        { "set_var (int)",              T::SetVar },
+        { "add_var (+/- int)",          T::AddVar },
+        { "give_item (RPG item)",       T::GiveItem },
+        { "take_item (RPG item)",       T::TakeItem },
+        { "set_quest (Quest Log)",      T::SetQuest },
+        { "set_disposition (NPC AI)",   T::SetDisposition },
+        { "set_skin (MD2 skinnum)",     T::SetSkin },
+        { "set_node (Next greeting)",   T::SetNode },
+        { "join_squad (Add companion)", T::JoinSquad },
+        { "leave_squad (Dismiss NPC)",  T::LeaveSquad },
+        { "fire_target (Map trigger)",  T::FireTarget },
+        { "give_q2_item (Ammo/Wep)",    T::GiveQ2Item },
+        { "play_sound (.wav)",          T::PlaySound },
+        { "print (HUD message)",        T::Print }
     }};
     for (const auto& [label, val] : kTypes) {
         type_combo->addItem(label, static_cast<int>(val));
@@ -235,19 +351,19 @@ bool EditActionsListDialog(
     };
 
     auto update_field_visibility = [&](T type) {
-        const bool need_key    = (type == T::SetFlag || type == T::SetVar || type == T::AddVar ||
+        const bool need_key     = (type == T::SetFlag || type == T::SetVar || type == T::AddVar ||
                                type == T::GiveItem || type == T::TakeItem || type == T::SetQuest ||
                                type == T::GiveQ2Item);
-        const bool need_target = (type == T::SetDisposition || type == T::SetSkin ||
+        const bool need_target  = (type == T::SetDisposition || type == T::SetSkin ||
                                   type == T::SetNode || type == T::FireTarget ||
                                   type == T::JoinSquad || type == T::LeaveSquad);
-        const bool need_text   = (type == T::SetDisposition || type == T::SetNode ||
+        const bool need_text    = (type == T::SetDisposition || type == T::SetNode ||
                                 type == T::PlaySound || type == T::Print);
-        const bool need_int    = (type == T::SetVar || type == T::AddVar || type == T::GiveItem ||
+        const bool need_int     = (type == T::SetVar || type == T::AddVar || type == T::GiveItem ||
                                type == T::TakeItem || type == T::SetQuest || type == T::SetSkin ||
                                type == T::GiveQ2Item);
-        const bool need_bool   = (type == T::SetFlag);
-        const bool need_quest  = (type == T::SetQuest);
+        const bool need_bool    = (type == T::SetFlag);
+        const bool need_quest   = (type == T::SetQuest);
 
         set_row_visible(key_label, key_edit, need_key);
         set_row_visible(target_label, target_edit, need_target);
@@ -348,7 +464,8 @@ bool EditActionsListDialog(
     QObject::connect(list, &QListWidget::currentRowChanged, &dlg, [&](int) { load_selected_to_form(); });
     QObject::connect(type_combo, &QComboBox::currentIndexChanged, &dlg, [&](int) {
         if (syncing) return;
-        update_field_visibility(static_cast<T>(type_combo->currentData().toInt()));
+        const auto new_type = static_cast<T>(type_combo->currentData().toInt());
+        update_field_visibility(new_type);
         save_form_to_selected();
     });
     QObject::connect(key_edit, &QLineEdit::textChanged, &dlg, [&](const QString&) { save_form_to_selected(); });
@@ -367,7 +484,8 @@ bool EditActionsListDialog(
         a.bool_value = true;
         a.int_value = 1;
         working.push_back(std::move(a));
-        rebuild_list(static_cast<int>(working.size()) - 1);
+        const int idx = static_cast<int>(working.size()) - 1;
+        rebuild_list(idx);
         load_selected_to_form();
     });
     QObject::connect(del_btn, &QPushButton::clicked, &dlg, [&]() {
@@ -435,6 +553,8 @@ void DialogueEditorWidget::BuildUi() {
     left_lay->addWidget(dlg_filter_edit_);
 
     dlg_list_ = new QListWidget(left_panel);
+    dlg_list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    dlg_list_->setToolTip("Double-click to open | Right-click (or F2 / Del) to rename or delete");
     left_lay->addWidget(dlg_list_, 1);
 
     auto* dlg_btn_row1 = new QHBoxLayout();
@@ -446,19 +566,31 @@ void DialogueEditorWidget::BuildUi() {
     left_lay->addLayout(dlg_btn_row1);
 
     auto* dlg_btn_row2 = new QHBoxLayout();
+    rename_dlg_btn_ = new QPushButton("Rename / ID...", left_panel);
+    rename_dlg_btn_->setToolTip("Rename dialogue file, update its JSON id and optionally update map references (F2)");
+    rename_dlg_btn_->setEnabled(false);
+    delete_dlg_btn_ = new QPushButton("Delete", left_panel);
+    delete_dlg_btn_->setToolTip("Delete selected workspace dialogue file from disk (Del)");
+    delete_dlg_btn_->setEnabled(false);
+    dlg_btn_row2->addWidget(rename_dlg_btn_);
+    dlg_btn_row2->addWidget(delete_dlg_btn_);
+    left_lay->addLayout(dlg_btn_row2);
+
+    auto* dlg_btn_row3 = new QHBoxLayout();
     reload_dlg_btn_ = new QPushButton("Reload", left_panel);
     open_json_btn_ = new QPushButton("Open JSON", left_panel);
     reload_dlg_btn_->setEnabled(false);
     open_json_btn_->setEnabled(false);
-    dlg_btn_row2->addWidget(reload_dlg_btn_);
-    dlg_btn_row2->addWidget(open_json_btn_);
-    left_lay->addLayout(dlg_btn_row2);
+    dlg_btn_row3->addWidget(reload_dlg_btn_);
+    dlg_btn_row3->addWidget(open_json_btn_);
+    left_lay->addLayout(dlg_btn_row3);
 
     playtest_btn_ = new QPushButton("Playtest Dialogue...", left_panel);
     playtest_btn_->setEnabled(false);
+    playtest_btn_->setToolTip("Simulate dialogue with live RPG flags, variables, templates and sounds");
     left_lay->addWidget(playtest_btn_);
 
-    // === 2. Средняя колонка: метаданные, List / Graph узлов и валидация ===
+    // === 2. Средняя колонка: метаданные, List / Visual Graph, валидация ===
     auto* mid_panel = new QWidget(splitter);
     auto* mid_lay = new QVBoxLayout(mid_panel);
     mid_lay->setContentsMargins(0, 0, 0, 0);
@@ -474,6 +606,18 @@ void DialogueEditorWidget::BuildUi() {
 
     auto* meta_form = new QFormLayout();
     meta_form->setSpacing(4);
+
+    auto* id_row = new QHBoxLayout();
+    dialogue_id_edit_ = new QLineEdit(meta_group);
+    dialogue_id_edit_->setReadOnly(true);
+    dialogue_id_edit_->setPlaceholderText("(none)");
+    change_id_btn_ = new QPushButton("Change ID...", meta_group);
+    change_id_btn_->setEnabled(false);
+    change_id_btn_->setToolTip("Rename dialogue file and update internal JSON 'id' + map references");
+    id_row->addWidget(dialogue_id_edit_, 1);
+    id_row->addWidget(change_id_btn_);
+    meta_form->addRow("Dialogue ID:", id_row);
+
     default_speaker_edit_ = new QLineEdit(meta_group);
     meta_form->addRow("Speaker:", default_speaker_edit_);
 
@@ -496,7 +640,7 @@ void DialogueEditorWidget::BuildUi() {
     meta_hbox->addWidget(portrait_preview_label_);
     mid_lay->addWidget(meta_group);
 
-    auto* nodes_group = new QGroupBox("Dialogue Nodes", mid_panel);
+    auto* nodes_group = new QGroupBox("Dialogue Structure (List / Visual Graph)", mid_panel);
     auto* nodes_lay = new QVBoxLayout(nodes_group);
     nodes_lay->setSpacing(4);
 
@@ -521,7 +665,7 @@ void DialogueEditorWidget::BuildUi() {
     auto* val_lay = new QVBoxLayout(val_group);
     val_lay->setContentsMargins(4, 4, 4, 4);
     validation_list_ = new QListWidget(val_group);
-    validation_list_->setMaximumHeight(110);
+    validation_list_->setMaximumHeight(104);
     val_lay->addWidget(validation_list_);
     mid_lay->addWidget(val_group, 1);
 
@@ -552,17 +696,18 @@ void DialogueEditorWidget::BuildUi() {
     node_sound_edit_ = new QLineEdit(node_group);
     node_sound_edit_->setPlaceholderText("e.g. misc/talk1.wav");
     row_ps->addWidget(node_sound_edit_, 1);
-    node_sound_play_btn_ = new QPushButton("Play", node_group);
-    node_sound_play_btn_->setFixedWidth(44);
+    node_sound_play_btn_ = new QPushButton(QString::fromUtf8("▶"), node_group);
+    node_sound_play_btn_->setFixedWidth(28);
+    node_sound_play_btn_->setToolTip("Preview node sound from VFS");
     row_ps->addWidget(node_sound_play_btn_);
     node_sound_browse_btn_ = new QPushButton("...", node_group);
     node_sound_browse_btn_->setFixedWidth(28);
-    node_sound_browse_btn_->setToolTip("Open VFS Sound Browser");
+    node_sound_browse_btn_->setToolTip("Open VFS Sound Browser to pick a sound");
     row_ps->addWidget(node_sound_browse_btn_);
     node_form->addRow("Portrait:", row_ps);
 
     node_text_edit_ = new QPlainTextEdit(node_group);
-    node_text_edit_->setPlaceholderText("NPC text (supports {player_name}, {g:male|female}, {var:k})...");
+    node_text_edit_->setPlaceholderText("NPC dialogue text (supports {player_name}, {g:male|female}, {var:key})...");
     node_text_edit_->setMaximumHeight(96);
     node_form->addRow("Text:", node_text_edit_);
     right_lay->addWidget(node_group);
@@ -604,7 +749,7 @@ void DialogueEditorWidget::BuildUi() {
     ch_form->addRow("Reply:", choice_text_edit_);
 
     choice_cond_edit_ = new QLineEdit(choices_group);
-    choice_cond_edit_->setPlaceholderText("Optional condition (e.g. !in_squad:vance && var:rep >= 10)");
+    choice_cond_edit_->setPlaceholderText("Optional condition (e.g. !flag:met_doc && in_squad:corp_vance)");
     ch_form->addRow("Condition:", choice_cond_edit_);
 
     auto* next_row = new QHBoxLayout();
@@ -634,7 +779,7 @@ void DialogueEditorWidget::BuildUi() {
     q2_preview_label_->setStyleSheet(
         "QLabel { background: #0c0e12; color: #e2e8f0; border: 2px solid #4b5563; "
         "border-radius: 4px; padding: 8px; font-family: Consolas, monospace; font-size: 12px; }");
-    q2_preview_label_->setMinimumHeight(156);
+    q2_preview_label_->setMinimumHeight(140);
     prev_lay->addWidget(q2_preview_label_);
 
     q2_budget_label_ = new QLabel("SVC_LAYOUT: 0 / 980 bytes", prev_group);
@@ -643,27 +788,46 @@ void DialogueEditorWidget::BuildUi() {
     right_lay->addWidget(prev_group, 1);
 
     splitter->setStretchFactor(0, 1);
-    splitter->setStretchFactor(1, 3);
+    splitter->setStretchFactor(1, 2);
     splitter->setStretchFactor(2, 3);
-    splitter->setSizes({ 210, 440, 560 });
+    splitter->setSizes({ 230, 400, 560 });
 
+    // Горячие клавиши
     auto* save_sc = new QShortcut(QKeySequence::Save, this);
     save_sc->setContext(Qt::WidgetWithChildrenShortcut);
     connect(save_sc, &QShortcut::activated, this, &DialogueEditorWidget::SaveCurrentDialogue);
 
+    auto* rename_sc = new QShortcut(QKeySequence(Qt::Key_F2), dlg_list_);
+    rename_sc->setContext(Qt::WidgetShortcut);
+    connect(rename_sc, &QShortcut::activated, this, [this]() { OnRenameDialogue(); });
+
+    auto* del_sc = new QShortcut(QKeySequence::Delete, dlg_list_);
+    del_sc->setContext(Qt::WidgetShortcut);
+    connect(del_sc, &QShortcut::activated, this, [this]() { OnDeleteDialogue(); });
+
     // --- Сигналы ---
     connect(dlg_filter_edit_, &QLineEdit::textChanged, this, &DialogueEditorWidget::PopulateDialogueList);
+    connect(dlg_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem*, QListWidgetItem*) {
+        UpdateDialogueListButtons();
+    });
     connect(dlg_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (item) {
             OpenDialogueById(item->data(Qt::UserRole).toString().toStdString());
         }
     });
+    connect(dlg_list_, &QWidget::customContextMenuRequested,
+            this, &DialogueEditorWidget::OnDialogueListContextMenu);
 
     connect(new_dlg_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnNewDialogue);
+    connect(rename_dlg_btn_, &QPushButton::clicked, this, [this]() { OnRenameDialogue(); });
+    connect(delete_dlg_btn_, &QPushButton::clicked, this, [this]() { OnDeleteDialogue(); });
     connect(save_dlg_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::SaveCurrentDialogue);
     connect(reload_dlg_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnReloadDialogue);
     connect(open_json_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnOpenExternalJson);
     connect(playtest_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnPlaytestDialogue);
+    connect(change_id_btn_, &QPushButton::clicked, this, [this]() {
+        OnRenameDialogue(CurrentFileStemId());
+    });
 
     connect(default_speaker_edit_, &QLineEdit::textChanged, this, &DialogueEditorWidget::ApplyMetaFromUi);
     connect(default_portrait_combo_, &QComboBox::currentTextChanged, this, &DialogueEditorWidget::ApplyMetaFromUi);
@@ -678,42 +842,32 @@ void DialogueEditorWidget::BuildUi() {
     });
 
     connect(graph_view_, &DialogueGraphView::nodeSelected, this, [this](const QString& node_id) {
+        if (updating_ui_) return;
         const std::string nid = node_id.toStdString();
         if (nid == current_node_id_) return;
         current_node_id_ = nid;
         selected_choice_row_ = -1;
-        {
-            QSignalBlocker b(node_list_);
-            for (int r = 0; r < node_list_->count(); ++r) {
-                if (node_list_->item(r)->data(Qt::UserRole).toString() == node_id) {
-                    node_list_->setCurrentRow(r);
-                    break;
-                }
-            }
-        }
+        PopulateNodeList(nid);
         PopulateNodeEditor();
     });
-
-    connect(graph_view_, &DialogueGraphView::nodeDoubleClicked, this, [this](const QString&) {
+    connect(graph_view_, &DialogueGraphView::nodeDoubleClicked, this, [this](const QString& node_id) {
+        current_node_id_ = node_id.toStdString();
+        selected_choice_row_ = -1;
+        PopulateNodeList(current_node_id_);
+        PopulateNodeEditor();
         node_text_edit_->setFocus();
     });
-
-    connect(graph_view_, &DialogueGraphView::nodePositionChanged, this, [this](const QString& node_id, float x, float y) {
-        if (!current_asset_) return;
-        const auto it = current_asset_->nodes.find(node_id.toStdString());
-        if (it == current_asset_->nodes.end()) return;
-        it->second.editor_x = x;
-        it->second.editor_y = y;
-        it->second.has_editor_pos = true;
-        dirty_ = true;
-        UpdateDirtyUi();
-    });
-
-    connect(nodes_view_tabs_, &QTabWidget::currentChanged, this, [this](int idx) {
-        if (idx == 1) {
-            RefreshGraphView();
-        }
-    });
+    connect(graph_view_, &DialogueGraphView::nodePositionChanged,
+            this, [this](const QString& node_id, float x, float y) {
+                if (!current_asset_) return;
+                const auto it = current_asset_->nodes.find(node_id.toStdString());
+                if (it == current_asset_->nodes.end()) return;
+                it->second.editor_x = x;
+                it->second.editor_y = y;
+                it->second.has_editor_pos = true;
+                dirty_ = true;
+                UpdateDirtyUi();
+            });
 
     connect(add_node_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnAddNode);
     connect(rename_node_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnRenameNode);
@@ -745,22 +899,24 @@ void DialogueEditorWidget::BuildUi() {
     connect(choice_actions_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnEditSelectedChoiceActions);
 
     PopulateNodeEditor();
+    UpdateDialogueListButtons();
 }
 
 void DialogueEditorWidget::SetVfs(
     const vfs::VirtualFileSystem* vfs,
     std::filesystem::path workspace_output_dir) {
+    sound_player_.Stop();
     vfs_ = vfs;
     workspace_output_dir_ = std::move(workspace_output_dir);
     RefreshCatalog();
 }
 
-void DialogueEditorWidget::SetPlaytestInitialState(rpg::RpgStateStore state) {
-    playtest_initial_state_ = std::move(state);
-}
-
 void DialogueEditorWidget::SetPlaytestStateProvider(std::function<rpg::RpgStateStore()> provider) {
     playtest_state_provider_ = std::move(provider);
+}
+
+void DialogueEditorWidget::SetPlaytestInitialState(rpg::RpgStateStore state) {
+    playtest_initial_state_ = std::move(state);
 }
 
 void DialogueEditorWidget::RefreshCatalog() {
@@ -770,18 +926,52 @@ void DialogueEditorWidget::RefreshCatalog() {
     RefreshValidationAndPreview();
 }
 
-bool DialogueEditorWidget::SetCurrentNodeSound(const QString& q2_sound_path) {
-    auto* node = CurrentNode();
-    if (!node) return false;
-    node_sound_edit_->setText(q2_sound_path.trimmed());
-    return true;
+std::filesystem::path DialogueEditorWidget::WorkspaceRootDir() const {
+    return workspace_output_dir_.empty()
+    ? (std::filesystem::current_path() / "overrides")
+    : workspace_output_dir_;
 }
 
 std::filesystem::path DialogueEditorWidget::WorkspaceDialoguePath(std::string_view id) const {
-    const std::filesystem::path root = workspace_output_dir_.empty()
-    ? (std::filesystem::current_path() / "overrides")
-    : workspace_output_dir_;
-    return root / "dialogues" / (std::string(id) + ".dlg.json");
+    return WorkspaceRootDir() / "dialogues" / (std::string(id) + ".dlg.json");
+}
+
+std::string DialogueEditorWidget::SelectedDialogueListId() const {
+    if (const QListWidgetItem* item = dlg_list_->currentItem()) {
+        return item->data(Qt::UserRole).toString().toStdString();
+    }
+    return {};
+}
+
+const DialogueEditorWidget::DialogueEntry* DialogueEditorWidget::FindEntryById(std::string_view id) const noexcept {
+    for (const auto& e : entries_) {
+        if (util::EqualsIgnoreCase(e.id, id)) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+std::string DialogueEditorWidget::CurrentFileStemId() const {
+    if (!current_save_path_.empty()) {
+        const std::string stem = ExtractDialogueFileId(current_save_path_);
+        if (!stem.empty()) return stem;
+    }
+    return current_asset_ ? current_asset_->id : std::string{};
+}
+
+void DialogueEditorWidget::UpdateDialogueListButtons() {
+    const std::string sel_id = SelectedDialogueListId();
+    const std::string target_id = !sel_id.empty() ? sel_id : CurrentFileStemId();
+    const DialogueEntry* entry = FindEntryById(target_id);
+
+    const bool has_target = !target_id.empty();
+    const bool has_disk_file =
+        (entry && !entry->disk_path.empty() && util::IsExistingRegularFile(entry->disk_path)) ||
+        (!target_id.empty() && util::IsExistingRegularFile(WorkspaceDialoguePath(target_id)));
+
+    if (rename_dlg_btn_) rename_dlg_btn_->setEnabled(has_target);
+    if (delete_dlg_btn_) delete_dlg_btn_->setEnabled(has_disk_file);
 }
 
 void DialogueEditorWidget::ScanDialoguesAndPortraits() {
@@ -815,10 +1005,7 @@ void DialogueEditorWidget::ScanDialoguesAndPortraits() {
     if (std::filesystem::exists(ws_dlg_dir, ec) && std::filesystem::is_directory(ws_dlg_dir, ec)) {
         for (const auto& it : std::filesystem::directory_iterator(ws_dlg_dir, ec)) {
             if (!it.is_regular_file(ec)) continue;
-            const std::string fname = util::ToLowerAscii(it.path().filename().string());
-            std::string id;
-            if (fname.ends_with(".dlg.json"))  id = fname.substr(0, fname.size() - 9U);
-            else if (fname.ends_with(".json")) id = fname.substr(0, fname.size() - 5U);
+            const std::string id = ExtractDialogueFileId(it.path());
             if (!id.empty()) {
                 auto& e = by_id[id];
                 e.id = id;
@@ -854,16 +1041,16 @@ void DialogueEditorWidget::ScanDialoguesAndPortraits() {
         }
     }
 
-    const std::filesystem::path ws_port_dir =
-        (workspace_output_dir_.empty() ? (std::filesystem::current_path() / "overrides") : workspace_output_dir_) /
-        "pics" / "dequake" / "portraits";
+    const std::filesystem::path ws_port_dir = WorkspaceRootDir() / "pics" / "dequake" / "portraits";
     if (std::filesystem::exists(ws_port_dir, ec) && std::filesystem::is_directory(ws_port_dir, ec)) {
         for (const auto& it : std::filesystem::directory_iterator(ws_port_dir, ec)) {
             if (!it.is_regular_file(ec)) continue;
             const std::string ext = util::ToLowerAscii(it.path().extension().string());
             if (ext == ".png" || ext == ".pcx" || ext == ".tga") {
                 const std::string stem = util::ToLowerAscii(it.path().stem().string());
-                if (!stem.empty()) portraits.insert("dequake/portraits/" + stem);
+                if (!stem.empty()) {
+                    portraits.insert("dequake/portraits/" + stem);
+                }
             }
         }
     }
@@ -873,18 +1060,29 @@ void DialogueEditorWidget::ScanDialoguesAndPortraits() {
 
 void DialogueEditorWidget::PopulateDialogueList() {
     QSignalBlocker b(dlg_list_);
+    const std::string prev_sel = SelectedDialogueListId();
     dlg_list_->clear();
 
     const QString needle = dlg_filter_edit_->text().trimmed();
+    const std::string active_file_id = CurrentFileStemId();
+
     for (const auto& e : entries_) {
         const QString qid = QString::fromStdString(e.id);
-        if (!needle.isEmpty() && !qid.contains(needle, Qt::CaseInsensitive)) continue;
-        auto* item = new QListWidgetItem(qid, dlg_list_);
+        if (!needle.isEmpty() && !qid.contains(needle, Qt::CaseInsensitive)) {
+            continue;
+        }
+        const bool is_ro = e.disk_path.empty();
+        auto* item = new QListWidgetItem(is_ro ? (qid + "  [archive]") : qid, dlg_list_);
         item->setData(Qt::UserRole, qid);
-        if (current_asset_ && current_asset_->id == e.id) {
+        if (is_ro) {
+            item->setForeground(QColor(148, 163, 184));
+        }
+        if ((!active_file_id.empty() && e.id == active_file_id) ||
+            (active_file_id.empty() && !prev_sel.empty() && e.id == prev_sel)) {
             dlg_list_->setCurrentItem(item);
         }
     }
+    UpdateDialogueListButtons();
 }
 
 void DialogueEditorWidget::PopulatePortraitCombos() {
@@ -906,13 +1104,15 @@ void DialogueEditorWidget::PopulatePortraitCombos() {
 }
 
 bool DialogueEditorWidget::MaybeSaveDirty() {
-    if (!dirty_ || !current_asset_) return true;
+    if (!dirty_ || !current_asset_) {
+        return true;
+    }
 
     const auto reply = QMessageBox::question(
         this,
         "Unsaved Dialogue Changes",
         QString("Save changes to dialogue '%1' before continuing?")
-            .arg(QString::fromStdString(current_asset_->id)),
+            .arg(QString::fromStdString(CurrentFileStemId())),
         QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
         QMessageBox::Save);
 
@@ -924,7 +1124,9 @@ bool DialogueEditorWidget::MaybeSaveDirty() {
 bool DialogueEditorWidget::OpenDialogueById(const std::string& dialogue_id) {
     const std::string norm_id = util::ToLowerTrimmed(dialogue_id);
     if (norm_id.empty()) return false;
-    if (current_asset_ && current_asset_->id == norm_id && !dirty_) return true;
+    if (current_asset_ && util::EqualsIgnoreCase(CurrentFileStemId(), norm_id) && !dirty_) {
+        return true;
+    }
     if (!MaybeSaveDirty()) return false;
 
     ScanDialoguesAndPortraits();
@@ -956,7 +1158,9 @@ bool DialogueEditorWidget::OpenDialogueById(const std::string& dialogue_id) {
         return false;
     }
 
-    if (loaded->id.empty()) loaded->id = norm_id;
+    if (loaded->id.empty()) {
+        loaded->id = norm_id;
+    }
 
     current_asset_ = std::move(*loaded);
     current_save_path_ = save_path;
@@ -980,9 +1184,36 @@ bool DialogueEditorWidget::OpenDialogueById(const std::string& dialogue_id) {
 
     emit editorStatusUpdated(
         QString("Dialogue Editor | %1 (%2 nodes)")
-            .arg(QString::fromStdString(current_asset_->id))
+            .arg(QString::fromStdString(CurrentFileStemId()))
             .arg(current_asset_->nodes.size()));
     return true;
+}
+
+bool DialogueEditorWidget::AssignSoundToCurrentNode(const QString& q2_sound_path) {
+    auto* node = CurrentNode();
+    if (!node) {
+        emit statusMessageRequested("Open a dialogue and select a node before assigning a sound.", 3500);
+        return false;
+    }
+    const std::string norm = util::NormalizeVirtualPath(q2_sound_path.toStdString());
+    node->sound = norm;
+    {
+        QSignalBlocker b(node_sound_edit_);
+        node_sound_edit_->setText(QString::fromStdString(norm));
+    }
+    dirty_ = true;
+    UpdateDirtyUi();
+    RefreshGraphView();
+    RefreshValidationAndPreview();
+    emit statusMessageRequested(
+        QString("Assigned sound '%1' to node '%2'")
+            .arg(QString::fromStdString(norm), QString::fromStdString(node->id)),
+        3500);
+    return true;
+}
+
+void DialogueEditorWidget::SetCurrentNodeSound(const QString& q2_sound_path) {
+    AssignSoundToCurrentNode(q2_sound_path);
 }
 
 bool DialogueEditorWidget::SaveCurrentDialogue() {
@@ -1003,7 +1234,7 @@ bool DialogueEditorWidget::SaveCurrentDialogue() {
     ScanDialoguesAndPortraits();
     PopulateDialogueList();
 
-    emit dialogueSaved(QString::fromStdString(current_asset_->id), PathToQString(current_save_path_));
+    emit dialogueSaved(QString::fromStdString(CurrentFileStemId()), PathToQString(current_save_path_));
     emit statusMessageRequested("Saved dialogue: " + PathToQString(current_save_path_), 4500);
     return true;
 }
@@ -1013,13 +1244,23 @@ void DialogueEditorWidget::OnNewDialogue() {
 
     bool ok = false;
     const QString raw = QInputDialog::getText(
-        this, "New Dialogue",
+        this,
+        "New Dialogue",
         "Dialogue ID (saved to dialogues/<id>.dlg.json):",
-        QLineEdit::Normal, "npc_new", &ok);
+        QLineEdit::Normal,
+        "npc_new",
+        &ok);
     if (!ok) return;
 
     const std::string id = SanitizeSlug(raw.toStdString());
     if (id.empty()) return;
+
+    if (util::IsExistingRegularFile(WorkspaceDialoguePath(id))) {
+        QMessageBox::warning(
+            this, "Dialogue Already Exists",
+            QString("Dialogue '%1' already exists. Choose a different ID.").arg(QString::fromStdString(id)));
+        return;
+    }
 
     rpg::DialogueAsset asset;
     asset.id = id;
@@ -1048,9 +1289,281 @@ void DialogueEditorWidget::OnNewDialogue() {
     SaveCurrentDialogue();
 }
 
+void DialogueEditorWidget::OnRenameDialogue(const std::string& explicit_entry_id) {
+    const std::string old_file_id = !explicit_entry_id.empty()
+    ? util::ToLowerTrimmed(explicit_entry_id)
+    : (!SelectedDialogueListId().empty() ? SelectedDialogueListId() : CurrentFileStemId());
+    if (old_file_id.empty()) return;
+
+    const bool is_open_dialogue =
+        current_asset_.has_value() && util::EqualsIgnoreCase(CurrentFileStemId(), old_file_id);
+
+    const DialogueEntry* entry = FindEntryById(old_file_id);
+    std::filesystem::path old_disk_path;
+    if (is_open_dialogue && !current_save_path_.empty() && util::IsExistingRegularFile(current_save_path_)) {
+        old_disk_path = current_save_path_;
+    } else if (entry && !entry->disk_path.empty() && util::IsExistingRegularFile(entry->disk_path)) {
+        old_disk_path = entry->disk_path;
+    } else if (const auto cand = WorkspaceDialoguePath(old_file_id); util::IsExistingRegularFile(cand)) {
+        old_disk_path = cand;
+    }
+
+    const std::string current_json_id = is_open_dialogue ? current_asset_->id : old_file_id;
+    const auto refs = ScanOrRewriteDialogueReferences(WorkspaceRootDir(), old_file_id, {});
+
+    // Диалог переименования и смены ID
+    QDialog dlg(this);
+    dlg.setWindowTitle("Rename Dialogue / Change ID");
+    dlg.setMinimumWidth(440);
+    auto* lay = new QVBoxLayout(&dlg);
+
+    auto* form = new QFormLayout();
+    auto* new_id_edit = new QLineEdit(QString::fromStdString(old_file_id), &dlg);
+    new_id_edit->selectAll();
+    form->addRow("New Dialogue ID:", new_id_edit);
+
+    auto* info_lbl = new QLabel(&dlg);
+    info_lbl->setWordWrap(true);
+    info_lbl->setStyleSheet("color: #9aa4b2; font-size: 11px;");
+    QString info_txt = QString("File: dialogues/%1.dlg.json -> dialogues/<new_id>.dlg.json\n"
+                               "Internal JSON \"id\" will also be set to <new_id>.")
+                           .arg(QString::fromStdString(old_file_id));
+    if (is_open_dialogue && !util::EqualsIgnoreCase(current_json_id, old_file_id)) {
+        info_txt += QString("\nNote: current JSON id ('%1') differs from filename ('%2'). "
+                            "Keeping '%2' will sync them.")
+                        .arg(QString::fromStdString(current_json_id),
+                             QString::fromStdString(old_file_id));
+    }
+    if (old_disk_path.empty()) {
+        info_txt += "\nNote: source is in a read-only archive; a new editable copy will be created in workspace.";
+    }
+    info_lbl->setText(info_txt);
+    lay->addLayout(form);
+    lay->addWidget(info_lbl);
+
+    auto* update_refs_check = new QCheckBox(&dlg);
+    if (!refs.empty()) {
+        int total_refs = 0;
+        QStringList file_names;
+        for (const auto& h : refs) {
+            total_refs += h.count;
+            file_names.push_back(QString("%1 (%2)").arg(QString::fromStdString(h.rel_file)).arg(h.count));
+        }
+        update_refs_check->setText(
+            QString("Update %1 'dequake_dialogue' reference(s) in: %2")
+                .arg(total_refs).arg(file_names.join(", ")));
+        update_refs_check->setChecked(true);
+    } else {
+        update_refs_check->setText("Update 'dequake_dialogue' references in maps/*.override.json (none found)");
+        update_refs_check->setChecked(false);
+        update_refs_check->setEnabled(false);
+    }
+    lay->addWidget(update_refs_check);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const std::string new_id = SanitizeSlug(new_id_edit->text().toStdString());
+    if (new_id.empty()) {
+        QMessageBox::warning(this, "Invalid Dialogue ID", "Dialogue ID must contain letters or digits.");
+        return;
+    }
+
+    const bool same_file = util::EqualsIgnoreCase(new_id, old_file_id);
+    const bool same_json_id = util::EqualsIgnoreCase(new_id, current_json_id);
+    if (same_file && same_json_id && !old_disk_path.empty()) {
+        return;
+    }
+
+    const std::filesystem::path new_path = WorkspaceDialoguePath(new_id);
+    if (!same_file && util::IsExistingRegularFile(new_path)) {
+        QMessageBox::warning(
+            this, "Target Exists",
+            QString("Dialogue file '%1' already exists.").arg(PathToQString(new_path)));
+        return;
+    }
+
+    // Загружаем активный ассет (если переименовываем не текущий открытый)
+    rpg::DialogueAsset asset_to_save;
+    if (is_open_dialogue) {
+        asset_to_save = *current_asset_;
+    } else {
+        std::optional<rpg::DialogueAsset> loaded;
+        if (!old_disk_path.empty()) {
+            loaded = rpg::DialogueEngine::LoadFromFile(old_disk_path, old_file_id);
+        } else if (vfs_ && entry && !entry->vfs_path.empty()) {
+            if (const auto txt = vfs_->ReadText(entry->vfs_path)) {
+                loaded = rpg::DialogueEngine::ParseFromJsonText(*txt, old_file_id);
+            }
+        }
+        if (!loaded) {
+            QMessageBox::warning(this, "Rename Failed", "Could not read source dialogue file.");
+            return;
+        }
+        asset_to_save = std::move(*loaded);
+    }
+
+    asset_to_save.id = new_id;
+    const std::filesystem::path write_path = same_file && !old_disk_path.empty() ? old_disk_path : new_path;
+
+    if (!rpg::DialogueEngine::SaveToFile(write_path, asset_to_save)) {
+        QMessageBox::warning(this, "Rename Failed", "Could not write: " + PathToQString(write_path));
+        return;
+    }
+
+    if (!same_file && !old_disk_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(old_disk_path, ec);
+    }
+
+    int updated_ref_files = 0;
+    if (!same_file && update_refs_check->isChecked()) {
+        ScanOrRewriteDialogueReferences(WorkspaceRootDir(), old_file_id, new_id, &updated_ref_files);
+    }
+
+    if (is_open_dialogue) {
+        current_asset_->id = new_id;
+        current_save_path_ = write_path;
+        dirty_ = false;
+        UpdateDirtyUi();
+    }
+
+    ScanDialoguesAndPortraits();
+    PopulateDialogueList();
+
+    emit dialogueCatalogChanged(
+        QString("Renamed dialogue '%1' -> '%2'")
+            .arg(QString::fromStdString(old_file_id), QString::fromStdString(new_id)));
+
+    QString status = same_file
+                         ? QString("Synchronized dialogue JSON id to '%1'").arg(QString::fromStdString(new_id))
+                         : QString("Renamed dialogue '%1' -> '%2'").arg(QString::fromStdString(old_file_id),
+                                                                        QString::fromStdString(new_id));
+    if (updated_ref_files > 0) {
+        status += QString(" (updated references in %1 map/remap file(s))").arg(updated_ref_files);
+    }
+    emit statusMessageRequested(status, 5500);
+}
+
+void DialogueEditorWidget::OnDeleteDialogue(const std::string& explicit_entry_id) {
+    const std::string target_id = !explicit_entry_id.empty()
+    ? util::ToLowerTrimmed(explicit_entry_id)
+    : (!SelectedDialogueListId().empty() ? SelectedDialogueListId() : CurrentFileStemId());
+    if (target_id.empty()) return;
+
+    const bool is_open_dialogue =
+        current_asset_.has_value() && util::EqualsIgnoreCase(CurrentFileStemId(), target_id);
+
+    const DialogueEntry* entry = FindEntryById(target_id);
+    std::filesystem::path disk_path;
+    if (is_open_dialogue && !current_save_path_.empty() && util::IsExistingRegularFile(current_save_path_)) {
+        disk_path = current_save_path_;
+    } else if (entry && !entry->disk_path.empty() && util::IsExistingRegularFile(entry->disk_path)) {
+        disk_path = entry->disk_path;
+    } else if (const auto cand = WorkspaceDialoguePath(target_id); util::IsExistingRegularFile(cand)) {
+        disk_path = cand;
+    }
+
+    if (disk_path.empty()) {
+        QMessageBox::information(
+            this,
+            "Read-Only Archive Dialogue",
+            QString("Dialogue '%1' lives inside a read-only archive and cannot be deleted from disk.")
+                .arg(QString::fromStdString(target_id)));
+        return;
+    }
+
+    const auto refs = ScanOrRewriteDialogueReferences(WorkspaceRootDir(), target_id, {});
+    QString confirm_text = QString("Delete dialogue '%1' permanently from disk?\n\n%2")
+                               .arg(QString::fromStdString(target_id), PathToQString(disk_path));
+    if (!refs.empty()) {
+        confirm_text += "\n\nWarning — this dialogue is still referenced in:";
+        for (const auto& h : refs) {
+            confirm_text += QString("\n  • %1 (%2 ref(s))")
+                                .arg(QString::fromStdString(h.rel_file))
+                                .arg(h.count);
+        }
+    }
+
+    const auto reply = QMessageBox::question(
+        this,
+        "Delete Dialogue",
+        confirm_text,
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (reply != QMessageBox::Yes) return;
+
+    std::error_code ec;
+    if (!std::filesystem::remove(disk_path, ec) || ec) {
+        QMessageBox::warning(
+            this, "Delete Failed",
+            QString("Could not remove file:\n%1\n%2")
+                .arg(PathToQString(disk_path), QString::fromStdString(ec.message())));
+        return;
+    }
+
+    if (is_open_dialogue) {
+        sound_player_.Stop();
+        current_asset_.reset();
+        current_save_path_.clear();
+        current_node_id_.clear();
+        selected_choice_row_ = -1;
+        dirty_ = false;
+
+        updating_ui_ = true;
+        default_speaker_edit_->clear();
+        default_portrait_combo_->setCurrentText("");
+        updating_ui_ = false;
+
+        PopulateNodeList();
+        RefreshGraphView();
+        PopulateNodeEditor();
+        UpdateDirtyUi();
+    }
+
+    ScanDialoguesAndPortraits();
+    PopulateDialogueList();
+
+    emit dialogueCatalogChanged(QString("Deleted dialogue '%1'").arg(QString::fromStdString(target_id)));
+    emit statusMessageRequested(
+        QString("Deleted dialogue '%1'").arg(QString::fromStdString(target_id)), 4500);
+}
+
+void DialogueEditorWidget::OnDialogueListContextMenu(const QPoint& pos) {
+    QListWidgetItem* item = dlg_list_->itemAt(pos);
+    if (!item) return;
+    dlg_list_->setCurrentItem(item);
+    const std::string id = item->data(Qt::UserRole).toString().toStdString();
+
+    QMenu menu(this);
+    QAction* open_act   = menu.addAction("Open");
+    QAction* rename_act = menu.addAction("Rename / Change ID... (F2)");
+    menu.addSeparator();
+    QAction* delete_act = menu.addAction("Delete... (Del)");
+
+    const DialogueEntry* entry = FindEntryById(id);
+    const bool has_disk =
+        (entry && !entry->disk_path.empty() && util::IsExistingRegularFile(entry->disk_path)) ||
+        util::IsExistingRegularFile(WorkspaceDialoguePath(id));
+    delete_act->setEnabled(has_disk);
+
+    QAction* chosen = menu.exec(dlg_list_->viewport()->mapToGlobal(pos));
+    if (chosen == open_act) {
+        OpenDialogueById(id);
+    } else if (chosen == rename_act) {
+        OnRenameDialogue(id);
+    } else if (chosen == delete_act) {
+        OnDeleteDialogue(id);
+    }
+}
+
 void DialogueEditorWidget::OnReloadDialogue() {
     if (!current_asset_) return;
-    const std::string id = current_asset_->id;
+    const std::string id = CurrentFileStemId();
     dirty_ = false;
     OpenDialogueById(id);
 }
@@ -1065,6 +1578,7 @@ void DialogueEditorWidget::OnOpenExternalJson() {
 
 void DialogueEditorWidget::OnPlaytestDialogue() {
     if (!current_asset_) return;
+    sound_player_.Stop();
     rpg::RpgStateStore init_state = playtest_state_provider_
                                         ? playtest_state_provider_()
                                         : playtest_initial_state_;
@@ -1074,11 +1588,16 @@ void DialogueEditorWidget::OnPlaytestDialogue() {
 
 void DialogueEditorWidget::OnPreviewNodeSound() {
     if (!vfs_) return;
-    const std::string snd = util::NormalizeVirtualPath(node_sound_edit_->text().trimmed().toStdString());
-    if (snd.empty()) return;
+    const QString snd = node_sound_edit_->text().trimmed();
+    if (snd.isEmpty()) {
+        emit statusMessageRequested("Node has no sound assigned.", 2500);
+        return;
+    }
     std::string err;
-    if (!sound_player_.PlayFromVfs(*vfs_, snd, &err)) {
-        emit statusMessageRequested("Sound preview: " + QString::fromStdString(err), 4000);
+    if (!sound_player_.PlayFromVfs(*vfs_, snd.toStdString(), &err)) {
+        emit statusMessageRequested(QString::fromStdString(err), 4000);
+    } else {
+        emit statusMessageRequested("Playing: " + snd, 2500);
     }
 }
 
@@ -1097,7 +1616,9 @@ void DialogueEditorWidget::PopulateNodeList(const std::string& select_node_id) {
 
     std::vector<std::string> ids;
     ids.reserve(current_asset_->nodes.size());
-    for (const auto& [nid, _] : current_asset_->nodes) ids.push_back(nid);
+    for (const auto& [nid, _] : current_asset_->nodes) {
+        ids.push_back(nid);
+    }
     std::sort(ids.begin(), ids.end());
 
     const std::string wanted = !select_node_id.empty() ? select_node_id : current_node_id_;
@@ -1110,7 +1631,9 @@ void DialogueEditorWidget::PopulateNodeList(const std::string& select_node_id) {
 
         const auto& node = current_asset_->nodes.at(nid);
         QString label = q;
-        if (nid == current_asset_->start_node) label = "[START] " + label;
+        if (nid == current_asset_->start_node) {
+            label = "[START] " + label;
+        }
         label += QString("  (%1 ch)").arg(node.choices.size());
 
         auto* item = new QListWidgetItem(label, node_list_);
@@ -1131,7 +1654,9 @@ void DialogueEditorWidget::PopulateNodeList(const std::string& select_node_id) {
     current_node_id_ = chosen_id;
 
     const int sidx = start_node_combo_->findText(QString::fromStdString(current_asset_->start_node));
-    if (sidx >= 0) start_node_combo_->setCurrentIndex(sidx);
+    if (sidx >= 0) {
+        start_node_combo_->setCurrentIndex(sidx);
+    }
     updating_ui_ = false;
 }
 
@@ -1171,6 +1696,7 @@ void DialogueEditorWidget::PopulateNodeEditor() {
     const bool has_asset = current_asset_.has_value();
     const bool has_node = (node != nullptr);
 
+    change_id_btn_->setEnabled(has_asset);
     default_speaker_edit_->setEnabled(has_asset);
     default_portrait_combo_->setEnabled(has_asset);
     start_node_combo_->setEnabled(has_asset);
@@ -1185,7 +1711,7 @@ void DialogueEditorWidget::PopulateNodeEditor() {
     node_speaker_edit_->setEnabled(has_node);
     node_portrait_combo_->setEnabled(has_node);
     node_sound_edit_->setEnabled(has_node);
-    node_sound_play_btn_->setEnabled(has_node && vfs_ != nullptr);
+    node_sound_play_btn_->setEnabled(has_node);
     node_sound_browse_btn_->setEnabled(has_node);
     node_on_enter_btn_->setEnabled(has_node);
     node_text_edit_->setEnabled(has_node);
@@ -1224,11 +1750,9 @@ void DialogueEditorWidget::PopulateChoicesTable(int select_row) {
             choices_table_->setItem(r, 1, new QTableWidgetItem(QString::fromStdString(ch.text)));
             choices_table_->setItem(r, 2, new QTableWidgetItem(QString::fromStdString(ch.condition)));
             const QString next_str = QString::fromStdString(ch.next.empty() ? "exit" : ch.next);
-            choices_table_->setItem(
-                r, 3,
-                new QTableWidgetItem(ch.actions.empty()
-                                         ? next_str
-                                         : QString("%1 [%2 act]").arg(next_str).arg(ch.actions.size())));
+            auto* next_item = new QTableWidgetItem(
+                ch.actions.empty() ? next_str : QString("%1 [%2 act]").arg(next_str).arg(ch.actions.size()));
+            choices_table_->setItem(r, 3, next_item);
         }
 
         if (select_row >= 0 && select_row < static_cast<int>(node->choices.size())) {
@@ -1289,7 +1813,7 @@ void DialogueEditorWidget::ApplyMetaFromUi() {
     }
     dirty_ = true;
     PopulateNodeList(current_node_id_);
-    if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
+    RefreshGraphView();
     UpdateDirtyUi();
     RefreshValidationAndPreview();
 }
@@ -1298,14 +1822,15 @@ void DialogueEditorWidget::ApplyNodeFieldsFromUi() {
     if (updating_ui_) return;
     auto* node = CurrentNode();
     if (!node) return;
+
     node->speaker = node_speaker_edit_->text().trimmed().toStdString();
     node->portrait = util::NormalizeVirtualPath(node_portrait_combo_->currentText().trimmed().toStdString());
     node->sound = util::NormalizeVirtualPath(node_sound_edit_->text().trimmed().toStdString());
     node->text = node_text_edit_->toPlainText().toStdString();
 
     dirty_ = true;
-    if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
     UpdateDirtyUi();
+    RefreshGraphView();
     RefreshValidationAndPreview();
 }
 
@@ -1313,6 +1838,7 @@ void DialogueEditorWidget::ApplySelectedChoiceFromUi() {
     if (updating_ui_) return;
     auto* ch = CurrentChoice();
     if (!ch) return;
+
     ch->text = choice_text_edit_->text().toStdString();
     ch->condition = choice_cond_edit_->text().trimmed().toStdString();
     ch->next = util::ToLowerTrimmed(choice_next_combo_->currentText().toStdString());
@@ -1332,8 +1858,8 @@ void DialogueEditorWidget::ApplySelectedChoiceFromUi() {
     }
 
     dirty_ = true;
-    if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
     UpdateDirtyUi();
+    RefreshGraphView();
     RefreshValidationAndPreview();
 }
 
@@ -1376,7 +1902,9 @@ void DialogueEditorWidget::OnRenameNode() {
     if (!ok) return;
 
     const std::string new_id = SanitizeSlug(raw.toStdString());
-    if (new_id.empty() || new_id == current_node_id_ || current_asset_->nodes.contains(new_id)) return;
+    if (new_id.empty() || new_id == current_node_id_ || current_asset_->nodes.contains(new_id)) {
+        return;
+    }
 
     const std::string old_id = current_node_id_;
     auto node = std::move(current_asset_->nodes.at(old_id));
@@ -1389,11 +1917,18 @@ void DialogueEditorWidget::OnRenameNode() {
     }
     for (auto& [_, n] : current_asset_->nodes) {
         for (auto& ch : n.choices) {
-            if (util::EqualsIgnoreCase(ch.next, old_id)) ch.next = new_id;
+            if (util::EqualsIgnoreCase(ch.next, old_id)) {
+                ch.next = new_id;
+            }
             for (auto& a : ch.actions) {
                 if (a.type == rpg::DialogueActionType::SetNode && util::EqualsIgnoreCase(a.text, old_id)) {
                     a.text = new_id;
                 }
+            }
+        }
+        for (auto& a : n.on_enter) {
+            if (a.type == rpg::DialogueActionType::SetNode && util::EqualsIgnoreCase(a.text, old_id)) {
+                a.text = new_id;
             }
         }
     }
@@ -1406,8 +1941,9 @@ void DialogueEditorWidget::OnRenameNode() {
 }
 
 void DialogueEditorWidget::OnDeleteNode() {
-    if (!current_asset_ || current_node_id_.empty() || current_asset_->nodes.size() <= 1U) return;
-
+    if (!current_asset_ || current_node_id_.empty() || current_asset_->nodes.size() <= 1U) {
+        return;
+    }
     const auto reply = QMessageBox::question(
         this, "Delete Node",
         QString("Delete dialogue node '%1'?").arg(QString::fromStdString(current_node_id_)),
@@ -1443,8 +1979,8 @@ void DialogueEditorWidget::OnEditNodeOnEnterActions() {
             node->on_enter)) {
         node_on_enter_btn_->setText(QString("On Enter Actions (%1)...").arg(node->on_enter.size()));
         dirty_ = true;
-        if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
         UpdateDirtyUi();
+        RefreshGraphView();
         RefreshValidationAndPreview();
     }
 }
@@ -1457,7 +1993,7 @@ void DialogueEditorWidget::OnAddChoice() {
     const int idx = static_cast<int>(node->choices.size()) - 1;
     dirty_ = true;
     PopulateNodeList(current_node_id_);
-    if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
+    RefreshGraphView();
     PopulateChoicesTable(idx);
     UpdateDirtyUi();
     RefreshValidationAndPreview();
@@ -1473,7 +2009,7 @@ void DialogueEditorWidget::OnRemoveChoice() {
     const int next_sel = std::min(selected_choice_row_, static_cast<int>(node->choices.size()) - 1);
     dirty_ = true;
     PopulateNodeList(current_node_id_);
-    if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
+    RefreshGraphView();
     PopulateChoicesTable(next_sel);
     UpdateDirtyUi();
     RefreshValidationAndPreview();
@@ -1488,8 +2024,8 @@ void DialogueEditorWidget::OnMoveChoice(int delta) {
     std::swap(node->choices[static_cast<std::size_t>(selected_choice_row_)],
               node->choices[static_cast<std::size_t>(target)]);
     dirty_ = true;
-    if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
     PopulateChoicesTable(target);
+    RefreshGraphView();
     UpdateDirtyUi();
     RefreshValidationAndPreview();
 }
@@ -1508,8 +2044,8 @@ void DialogueEditorWidget::OnEditSelectedChoiceActions() {
             ids,
             ch->actions)) {
         dirty_ = true;
-        if (nodes_view_tabs_->currentIndex() == 1) RefreshGraphView();
         PopulateChoicesTable(selected_choice_row_);
+        RefreshGraphView();
         UpdateDirtyUi();
         RefreshValidationAndPreview();
     }
@@ -1550,9 +2086,7 @@ QPixmap DialogueEditorWidget::LoadPortraitPixmap(std::string_view portrait_id, i
     const std::string norm = util::NormalizeVirtualPath(portrait_id);
     if (norm.empty()) return {};
 
-    const std::filesystem::path ws_root = workspace_output_dir_.empty()
-                                              ? (std::filesystem::current_path() / "overrides")
-                                              : workspace_output_dir_;
+    const std::filesystem::path ws_root = WorkspaceRootDir();
     for (const char* ext : { ".png", ".tga", ".jpg" }) {
         const auto p = ws_root / "pics" / (norm + ext);
         if (std::filesystem::exists(p)) {
@@ -1628,20 +2162,20 @@ void DialogueEditorWidget::RefreshValidationAndPreview() {
         return;
     }
 
-    const rpg::RpgStateStore preview_state = playtest_state_provider_
-                                                 ? playtest_state_provider_()
-                                                 : playtest_initial_state_;
-
-    const std::string raw_speaker = node->speaker.empty() ? current_asset_->default_speaker : node->speaker;
-    const std::string speaker = preview_state.ExpandTextTemplates(raw_speaker);
-    const std::string expanded_text = preview_state.ExpandTextTemplates(node->text);
+    const std::string& speaker = node->speaker.empty() ? current_asset_->default_speaker : node->speaker;
     const std::string& portrait = node->portrait.empty() ? current_asset_->default_portrait : node->portrait;
     UpdatePortraitPreview(portrait);
 
+    const rpg::RpgStateStore preview_store = playtest_state_provider_
+                                                 ? playtest_state_provider_()
+                                                 : playtest_initial_state_;
+
+    const std::string expanded_speaker = preview_store.ExpandTextTemplates(speaker);
+    const std::string expanded_text = preview_store.ExpandTextTemplates(node->text);
     const auto wrapped = rpg::DialogueEngine::WrapTextForQuake2(expanded_text, !portrait.empty());
 
     QString html = QString("<span style='color:#6ee787;'><b>%1</b></span>")
-                       .arg(QString::fromStdString(speaker).toHtmlEscaped());
+                       .arg(QString::fromStdString(expanded_speaker).toHtmlEscaped());
     if (!portrait.empty()) {
         html += QString("  <span style='color:#93c5fd;'>[pic: %1]</span>")
         .arg(QString::fromStdString(portrait).toHtmlEscaped());
@@ -1661,13 +2195,15 @@ void DialogueEditorWidget::RefreshValidationAndPreview() {
             const auto& ch = node->choices[static_cast<std::size_t>(i)];
             const bool is_sel = (i == std::max(0, selected_choice_row_));
             const QString prefix = QString(is_sel ? "&gt;%1. " : "&nbsp;%1. ").arg(i + 1);
-            QString line = QString::fromStdString(preview_state.ExpandTextTemplates(ch.text)).toHtmlEscaped();
+            QString line = QString::fromStdString(preview_store.ExpandTextTemplates(ch.text)).toHtmlEscaped();
             if (!ch.condition.empty()) {
                 line += QString(" <span style='color:#fbbf24;'>[if]</span>");
             }
-            html += is_sel
-                        ? ("<span style='color:#6ee787;'>" + prefix + line + "</span><br>")
-                        : (prefix + line + "<br>");
+            if (is_sel) {
+                html += "<span style='color:#6ee787;'>" + prefix + line + "</span><br>";
+            } else {
+                html += prefix + line + "<br>";
+            }
         }
         if (node->choices.size() > 5U) {
             html += QString("<span style='color:#9aa4b2;'>... (+%1 more scrolled with wheel)</span>")
@@ -1678,30 +2214,46 @@ void DialogueEditorWidget::RefreshValidationAndPreview() {
 
     rpg::DialogueSession sim;
     sim.active = true;
+    sim.has_wide_panel = true;
     sim.asset = *current_asset_;
     sim.current_node_id = node->id;
     sim.selected_choice = std::max(0, selected_choice_row_);
-    const std::string raw_layout = rpg::DialogueEngine::BuildQuake2Layout(sim, preview_state);
+    const std::string raw_layout = rpg::DialogueEngine::BuildQuake2Layout(sim, preview_store);
     const std::size_t bytes = raw_layout.size();
 
     const QString color = (bytes > 900U) ? "#ffb84d" : "#6ee787";
     q2_budget_label_->setText(
-        QString("SVC_LAYOUT: <span style='color:%1;'><b>%2 / %3 bytes</b></span> | Wrapped lines: %4/%5")
+        QString("SVC_LAYOUT: <span style='color:%1;'><b>%2 / %3 bytes</b></span> | Wrapped lines: %4")
             .arg(color)
             .arg(bytes)
             .arg(rpg::DialogueEngine::kMaxSafeLayoutBytes)
-            .arg(wrapped.size())
-            .arg(rpg::DialogueEngine::kDialogueMaxLines));
+            .arg(wrapped.size()));
 }
 
 void DialogueEditorWidget::UpdateDirtyUi() {
     if (!current_asset_) {
         active_file_label_->setText("No dialogue loaded");
+        dialogue_id_edit_->clear();
+        dialogue_id_edit_->setStyleSheet({});
         return;
     }
+
+    const std::string file_id = CurrentFileStemId();
+    const bool id_mismatch = !file_id.empty() && !util::EqualsIgnoreCase(current_asset_->id, file_id);
+
+    if (id_mismatch) {
+        dialogue_id_edit_->setText(
+            QString("%1  (file: %2 — mismatch!)")
+                .arg(QString::fromStdString(current_asset_->id), QString::fromStdString(file_id)));
+        dialogue_id_edit_->setStyleSheet("color: #ffb84d;");
+    } else {
+        dialogue_id_edit_->setText(QString::fromStdString(current_asset_->id));
+        dialogue_id_edit_->setStyleSheet({});
+    }
+
     active_file_label_->setText(
         QString("%1%2  (%3)")
-            .arg(QString::fromStdString(current_asset_->id))
+            .arg(QString::fromStdString(file_id))
             .arg(dirty_ ? " *" : "")
             .arg(PathToQString(current_save_path_)));
 }

@@ -754,6 +754,13 @@ void MainWindow::WireMapControllerSignals() {
         }
     });
     connect(dialogue_editor_, &DialogueEditorWidget::dialogueSaved, this, &MainWindow::OnDialogueSaved);
+    connect(dialogue_editor_, &DialogueEditorWidget::dialogueCatalogChanged, this, [this](const QString& reason) {
+        vfs_.MountOrRefreshDirectory("workspace", EffectiveWorkspaceDir(), "");
+        RefreshAllCatalogs();
+        if (debug_bridge_dock_) {
+            debug_bridge_dock_->TriggerHotReload(reason);
+        }
+    });
     connect(dialogue_editor_, &DialogueEditorWidget::openSoundBrowserRequested, this, [this]() {
         sound_browser_dock_->show();
         sound_browser_dock_->raise();
