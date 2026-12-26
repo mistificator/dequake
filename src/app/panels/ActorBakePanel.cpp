@@ -176,6 +176,14 @@ void ActorBakePanel::BuildUi() {
     max_verts_spin_->setToolTip("Classic MD2 hard limit is 2048 vertices (higher meshes will be decimated on bake)");
     cfg_form->addRow("Max MD2 V:", max_verts_spin_);
 
+    tessellation_combo_ = new QComboBox(cfg_group);
+    tessellation_combo_->addItem("Off (1x tris)", 0);
+    tessellation_combo_->addItem("1x — PN-Triangles (4x tris)", 1);
+    tessellation_combo_->addItem("2x — PN-Triangles (16x tris)", 2);
+    tessellation_combo_->setToolTip(
+        "Curved PN-Triangles subdivision: smooths silhouettes while preserving UV seams and hard edges");
+    cfg_form->addRow("Tessellation:", tessellation_combo_);
+
     export_md5_check_ = new QCheckBox("Also bake MD5 (.md5mesh + .md5anim)", cfg_group);
     export_md5_check_->setChecked(true);
     export_md5_check_->setToolTip(
@@ -340,6 +348,11 @@ void ActorBakePanel::BuildUi() {
     // --- Сигналы ---
     connect(weapon_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int) { RefreshBudgetSummary(); });
     connect(max_verts_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { RefreshBudgetSummary(); });
+    connect(tessellation_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        const int lvl = TessellationLevel();
+        RefreshBudgetSummary();
+        emit tessellationLevelChanged(lvl);
+    });
     connect(export_md5_check_, &QCheckBox::toggled, this, [this](bool checked) {
         bake_md2_btn_->setText(checked ? "Bake to MD2 + MD5..." : "Bake to MD2...");
         RefreshBudgetSummary();
@@ -369,6 +382,28 @@ void ActorBakePanel::BuildUi() {
     connect(save_recipe_btn_, &QPushButton::clicked, this, &ActorBakePanel::saveRecipeRequested);
     connect(render_portrait_btn_, &QPushButton::clicked, this, &ActorBakePanel::renderPortraitRequested);
     connect(bake_md2_btn_, &QPushButton::clicked, this, &ActorBakePanel::bakeMd2Requested);
+}
+
+int ActorBakePanel::TessellationLevel() const noexcept {
+    if (!tessellation_combo_) {
+        return 0;
+    }
+    return std::clamp(tessellation_combo_->currentData().toInt(), 0, 2);
+}
+
+void ActorBakePanel::SetTessellationLevel(int level) {
+    if (!tessellation_combo_) {
+        return;
+    }
+    const int clamped = std::clamp(level, 0, 2);
+    {
+        QSignalBlocker b(tessellation_combo_);
+        const int idx = tessellation_combo_->findData(clamped);
+        if (idx >= 0) {
+            tessellation_combo_->setCurrentIndex(idx);
+        }
+    }
+    RefreshBudgetSummary();
 }
 
 void ActorBakePanel::PopulateClipCombos(
@@ -667,6 +702,7 @@ void ActorBakePanel::UpdateSceneContext(
     }
 
     const bool has_model = (primary != nullptr);
+    tessellation_combo_->setEnabled(has_model);
     auto_fit_btn_->setEnabled(has_model);
     auto_fill_btn_->setEnabled(has_model);
     use_current_frame_btn_->setEnabled(has_model);
@@ -713,6 +749,11 @@ void ActorBakePanel::ApplyRecipeToUi(const models::ActorBakeRecipe& recipe) {
         max_verts_spin_->setValue(std::clamp(recipe.max_vertices, 256, models::ActorBakeRecipe::kMd2MaxVertices));
     }
     {
+        QSignalBlocker bt(tessellation_combo_);
+        const int tidx = tessellation_combo_->findData(std::clamp(recipe.tessellation_level, 0, 2));
+        tessellation_combo_->setCurrentIndex(tidx >= 0 ? tidx : 0);
+    }
+    {
         QSignalBlocker b4(export_md5_check_);
         export_md5_check_->setChecked(recipe.export_md5);
     }
@@ -752,6 +793,7 @@ void ActorBakePanel::FillRecipeFromUi(models::ActorBakeRecipe& in_out_recipe) co
         static_cast<models::ActorSkinFormat>(skin_format_combo_->currentData().toInt());
     in_out_recipe.atlas_size = atlas_size_combo_->currentData().toInt();
     in_out_recipe.max_vertices = max_verts_spin_->value();
+    in_out_recipe.tessellation_level = TessellationLevel();
     in_out_recipe.export_md5 = export_md5_check_->isChecked();
     in_out_recipe.skin_variants = skin_variants_;
 
@@ -830,12 +872,19 @@ void ActorBakePanel::RefreshBudgetSummary() {
         wep_note = QString(" | VWeap: %1v/%2t").arg(stats_.weapon_vertices).arg(stats_.weapon_triangles);
     }
 
+    const int tess = TessellationLevel();
+    QString tess_note;
+    if (tess > 0) {
+        tess_note = QString(" | <span style='color:#93c5fd;'><b>PN %1x</b></span>").arg(tess);
+    }
+
     budget_label_->setText(
-        QString("Mesh: <b>%1</b> verts / <b>%2</b> tris%3<br>"
-                "Skins: <b>%4</b> | States: %5/8 | Frames: <b>%6</b> | %7")
+        QString("Mesh: <b>%1</b> verts / <b>%2</b> tris%3%4<br>"
+                "Skins: <b>%5</b> | States: %6/8 | Frames: <b>%7</b> | %8")
             .arg(verts)
             .arg(tris)
             .arg(wep_note)
+            .arg(tess_note)
             .arg(1U + skin_variants_.size())
             .arg(mapped_slots)
             .arg(total_frames)

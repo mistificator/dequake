@@ -37,6 +37,7 @@ add_executable(dequake_studio
     panels/DebugBridgeDock.cpp
     panels/ModelStudioWidget.hpp
     panels/ModelStudioWidget.cpp
+    panels/ModelStudioBakeExport.cpp
     panels/ActorBakePanel.hpp
     panels/ActorBakePanel.cpp
     panels/DialoguePlaytestDialog.hpp
@@ -45,6 +46,8 @@ add_executable(dequake_studio
     panels/DialogueGraphView.cpp
     panels/DialogueEditorWidget.hpp
     panels/DialogueEditorWidget.cpp
+    panels/ModPackagerDialog.hpp
+    panels/ModPackagerDialog.cpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc
 )
 

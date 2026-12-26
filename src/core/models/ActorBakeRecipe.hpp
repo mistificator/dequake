@@ -115,6 +115,7 @@ struct ActorBakeRecipe {
     ActorWeaponExportMode weapon_mode = ActorWeaponExportMode::BakeIntoBody;
     ActorSkinFormat skin_format = ActorSkinFormat::Png;
     bool export_md5 = true; // Параллельно запекать md5/tris.md5mesh + md5/tris.md5anim (включено по умолчанию)
+    int tessellation_level = 0; // 0 = Off, 1 = 1x (4x tris), 2 = 2x (16x tris) Curved PN-Triangles
     int atlas_size = 1024;
     int max_vertices = kMd2MaxVertices;
 

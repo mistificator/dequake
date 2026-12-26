@@ -72,6 +72,13 @@ private:
     void OnEditDialogueRequested(const QString& dialogue_id);
     void OnDialogueSaved(const QString& dialogue_id, const QString& saved_path);
 
+    // Упаковка, установка/обновление и запуск мода (Шаг 7)
+    std::filesystem::path EffectiveWorkspaceDir() const;
+    bool EnsureDeployTargetConfigured();
+    void OpenModPackagerDialog();
+    void QuickUpdateMod();
+    void LaunchModInGame();
+
     void ApplyPatchUiState(const MapPatchUiState& state);
     void SyncPreviewOriginalUi(bool original);
     void SyncGlobalRemapUi(bool enabled);
@@ -119,6 +126,7 @@ private:
     DebugBridgeDock* debug_bridge_dock_ = nullptr;
     QMenu* entities_menu_ = nullptr;
     QMenu* patch_menu_ = nullptr;
+    QMenu* mod_menu_ = nullptr;
 
     QLineEdit* map_filter_edit_ = nullptr;
     QListWidget* map_list_ = nullptr;

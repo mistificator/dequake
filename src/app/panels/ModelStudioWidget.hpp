@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -68,6 +69,7 @@ private:
         SlotAttachment attachment;
     };
 
+    // --- Основной UI, сборка слотов, тесселяция и материалы (ModelStudioWidget.cpp) ---
     void BuildUi();
     void PopulateModelList();
     std::string SelectedBrowserModelPath() const;
@@ -91,11 +93,17 @@ private:
     void OnHeadVariantChanged(int combo_index);
     void OnSlotSkinChanged(ModelSlot slot, int combo_index);
     void OnClearSlot(ModelSlot slot);
+    void OnTessellationLevelChanged(int level);
 
     void RefreshSlotInfoUi();
     void RefreshAnimationControls();
     void RefreshExternalMd5List();
     void RefreshMaterialDiagnostics();
+    void OnCopyMissingShaders();
+    void OnLoadExternalMd5Anim();
+    void OnPlaybackUpdated(const PlaybackInfo& info);
+
+    // --- Запекание MD2/MD5, рецепты, портреты и маркеры кадров (ModelStudioBakeExport.cpp) ---
     void SyncBakePanel(bool reset_recipe);
     models::ActorBakeRecipe BuildRecipeFromCurrentScene() const;
 
@@ -109,17 +117,18 @@ private:
     void OnCaptureCurrentSkinVariant();
     void OnPreviewSkinVariant(int variant_index, const models::ActorSkinVariant& variant);
     void OnRenderPortrait();
-    void OnCopyMissingShaders();
-    void OnLoadExternalMd5Anim();
 
-    void OnPlaybackUpdated(const PlaybackInfo& info);
     void OnAddFrameMarker();
     void OnRemoveSelectedMarker();
     void RebuildMarkersTable();
     void ExportMarkersJson();
     void ExportMarkersCppHeader();
 
+    // Общие хелперы для обеих единиц трансляции
     static int FindClipIndexByName(const models::ModelAsset& asset, std::string_view name) noexcept;
+    static const char* FormatDisplayName(models::ModelFormat fmt) noexcept;
+    static QString ToQString(std::string_view sv);
+    static QString PathToQString(const std::filesystem::path& p);
 
     const vfs::VirtualFileSystem* vfs_ = nullptr;
     std::filesystem::path workspace_output_dir_;
@@ -129,6 +138,9 @@ private:
     // Кэш загрузчиков на сессию VFS
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> tex_loader_cache_;
     std::unordered_map<std::string, std::shared_ptr<models::Q4AssemblyResolver>> q4_resolver_cache_;
+
+    // Верхний тулбар
+    QComboBox* tess_toolbar_combo_ = nullptr;
 
     // Браузер моделей (левая панель)
     QComboBox* format_filter_combo_ = nullptr;

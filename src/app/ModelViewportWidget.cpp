@@ -1,8 +1,9 @@
 #include "ModelViewportWidget.hpp"
+#include "models/MeshSubdivider.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <limits>
 
@@ -22,19 +23,6 @@ namespace {
 
 constexpr std::size_t SlotIdx(ModelSlot s) noexcept {
     return static_cast<std::size_t>(s);
-}
-
-bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
 }
 
 void ExpandBoundsTransformed(
@@ -142,14 +130,15 @@ void ModelViewportWidget::SetSlotModel(
     st.attachment = attachment;
     st.time_sec = 0.0;
     st.clip_index = (st.asset && !st.asset->animations.empty()) ? 0 : -1;
+    RebuildSlotDisplayAsset(slot);
 
     if (in_batch_update_) {
         return;
     }
 
-    if (gl_initialized_ && st.asset) {
+    if (gl_initialized_ && st.display_asset) {
         makeCurrent();
-        st.gpu_id = model_renderer_.UploadModel(st.asset, st.tex_loader.get(), prefer_hd_);
+        st.gpu_id = model_renderer_.UploadModel(st.display_asset, st.tex_loader.get(), prefer_hd_);
         doneCurrent();
     }
 
@@ -256,9 +245,13 @@ void ModelViewportWidget::RefreshSlotMaterials(ModelSlot slot, bool prefer_hd) {
         return;
     }
 
-    const auto& st = slots_[SlotIdx(slot)];
+    auto& st = slots_[SlotIdx(slot)];
     if (!st.asset || st.gpu_id == render::kInvalidModelId) {
         return;
+    }
+
+    if (st.display_asset && st.display_asset != st.asset) {
+        st.display_asset->materials = st.asset->materials;
     }
 
     bool shared_loader = true;
@@ -294,6 +287,54 @@ void ModelViewportWidget::ReloadAllTextures(bool prefer_hd) {
 
 std::shared_ptr<models::ModelAsset> ModelViewportWidget::SlotAsset(ModelSlot slot) const noexcept {
     return slots_[SlotIdx(slot)].asset;
+}
+
+std::size_t ModelViewportWidget::SlotDisplayedVertexCount(ModelSlot slot) const noexcept {
+    const auto& st = slots_[SlotIdx(slot)];
+    const auto& a = st.display_asset ? st.display_asset : st.asset;
+    return a ? a->TotalVertexCount() : 0U;
+}
+
+std::size_t ModelViewportWidget::SlotDisplayedTriangleCount(ModelSlot slot) const noexcept {
+    const auto& st = slots_[SlotIdx(slot)];
+    const auto& a = st.display_asset ? st.display_asset : st.asset;
+    return a ? a->TotalTriangleCount() : 0U;
+}
+
+void ModelViewportWidget::RebuildSlotDisplayAsset(ModelSlot slot) {
+    auto& st = slots_[SlotIdx(slot)];
+    if (!st.asset) {
+        st.display_asset.reset();
+        return;
+    }
+    if (tessellation_level_ <= 0) {
+        st.display_asset = st.asset;
+        return;
+    }
+    models::SubdivideOptions opts;
+    opts.level = models::MeshSubdivider::ClampLevel(tessellation_level_);
+    st.display_asset = std::make_shared<models::ModelAsset>(
+        models::MeshSubdivider::SubdivideAsset(*st.asset, opts));
+}
+
+void ModelViewportWidget::SetTessellationLevel(int level) {
+    const int clamped = std::clamp(level, 0, 2);
+    if (clamped == tessellation_level_) {
+        return;
+    }
+    tessellation_level_ = clamped;
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        RebuildSlotDisplayAsset(static_cast<ModelSlot>(i));
+    }
+    if (gl_initialized_) {
+        makeCurrent();
+        ReuploadAllSlotsToGpu();
+        doneCurrent();
+    }
+    EvaluateAllPoses();
+    UpdateSlotTransforms();
+    emit materialDiagnosticsUpdated();
+    update();
 }
 
 std::vector<SlotMaterialDiagnostic> ModelViewportWidget::CollectMaterialDiagnostics() const {
@@ -528,8 +569,23 @@ void ModelViewportWidget::AutoAdjustFloorForPrimary() {
         return;
     }
 
-    if (primary.asset->format == models::ModelFormat::Md5 ||
-        primary.asset->bounds_min.z >= -4.0f) {
+    // Определяем уровень пола по реальной геометрии и скелету, а не по формату файла:
+    // у Q4 MD5 / glTF / FBX ступни около Z = 0, а у Q2 MD2, Q2 Remastered MD5,
+    // Q3 MD3, RTCW MDS и запечённых актёров — около Z = -24.
+    float min_z = primary.asset->bounds_min.z;
+    if (primary.asset->HasSkeleton() &&
+        primary.asset->nodes.size() == primary.pose.node_model_transforms.size()) {
+        for (std::size_t i = 0; i < primary.asset->nodes.size(); ++i) {
+            if (primary.asset->nodes[i].bone_index >= 0) {
+                const float bz = primary.pose.node_model_transforms[i][3].z;
+                if (std::isfinite(bz)) {
+                    min_z = std::min(min_z, bz);
+                }
+            }
+        }
+    }
+
+    if (min_z >= -8.0f) {
         helper_settings_.floor_z = 0.0f;
         helper_settings_.ref_box_z_offset = 24.0f;
     } else {
@@ -638,7 +694,7 @@ void ModelViewportWidget::paintGL() {
         }
 
         for (const auto& st : slots_) {
-            if (st.asset && st.gpu_id != render::kInvalidModelId) {
+            if (st.display_asset && st.gpu_id != render::kInvalidModelId) {
                 model_renderer_.DrawModel(
                     st.gpu_id, st.world_transform, st.pose, vp, cam_pos, effective_settings);
             }
@@ -646,7 +702,7 @@ void ModelViewportWidget::paintGL() {
 
         if (!portrait_capture_mode_ && (show_skeleton_ || show_tags_)) {
             for (const auto& st : slots_) {
-                if (st.asset && st.gpu_id != render::kInvalidModelId) {
+                if (st.display_asset && st.gpu_id != render::kInvalidModelId) {
                     model_renderer_.DrawModelDebugOverlays(
                         st.gpu_id, st.world_transform, st.pose, vp, show_skeleton_, show_tags_);
                 }
@@ -662,20 +718,25 @@ void ModelViewportWidget::ReuploadAllSlotsToGpu() {
         return;
     }
     model_renderer_.ClearModels();
-    for (auto& st : slots_) {
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        auto& st = slots_[i];
         st.gpu_id = render::kInvalidModelId;
         if (st.asset) {
-            st.gpu_id = model_renderer_.UploadModel(st.asset, st.tex_loader.get(), prefer_hd_);
+            if (!st.display_asset) {
+                RebuildSlotDisplayAsset(static_cast<ModelSlot>(i));
+            }
+            st.gpu_id = model_renderer_.UploadModel(st.display_asset, st.tex_loader.get(), prefer_hd_);
         }
     }
 }
 
 void ModelViewportWidget::EvaluateAllPoses() {
     for (auto& st : slots_) {
-        if (!st.asset) {
+        const auto& eval_asset = st.display_asset ? st.display_asset : st.asset;
+        if (!eval_asset) {
             continue;
         }
-        st.pose = render::ModelAnimator::Evaluate(*st.asset, st.clip_index, st.time_sec, looping_);
+        st.pose = render::ModelAnimator::Evaluate(*eval_asset, st.clip_index, st.time_sec, looping_);
     }
 }
 
@@ -690,7 +751,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
         return exact_tag;
     }
     for (const auto& [tname, mat] : parent_slot.pose.tag_transforms) {
-        if (EqualsIgnoreCase(tname, joint_or_tag_name)) {
+        if (util::EqualsIgnoreCase(tname, joint_or_tag_name)) {
             return mat;
         }
     }
@@ -699,7 +760,7 @@ std::optional<glm::mat4> ModelViewportWidget::FindAttachmentMatrix(
     const auto& xforms = parent_slot.pose.node_model_transforms;
     if (nodes.size() == xforms.size()) {
         for (std::size_t i = 0; i < nodes.size(); ++i) {
-            if (EqualsIgnoreCase(nodes[i].name, joint_or_tag_name)) {
+            if (util::EqualsIgnoreCase(nodes[i].name, joint_or_tag_name)) {
                 return xforms[i];
             }
         }

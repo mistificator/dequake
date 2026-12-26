@@ -140,6 +140,10 @@ add_library(dequake_core STATIC
     models/IqmLoader.cpp
     models/Md5Writer.hpp
     models/Md5Writer.cpp
+    models/MeshSubdivider.hpp
+    models/MeshSubdivider.cpp
+    packaging/ModPackager.hpp
+    packaging/ModPackager.cpp
 )
 
 add_library(dequake::core ALIAS dequake_core)

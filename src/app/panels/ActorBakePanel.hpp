@@ -47,6 +47,9 @@ public:
     void AddSkinVariant(models::ActorSkinVariant variant);
     std::string CurrentActorId() const;
 
+    int TessellationLevel() const noexcept;
+    void SetTessellationLevel(int level);
+
     models::BakedSlotMapping MappingForSlot(models::ActorAnimSlot slot) const;
     void SetAttackFireFrame(int relative_frame);
 
@@ -57,6 +60,7 @@ signals:
     void useCurrentFrameForFireRequested();
     void captureCurrentSkinVariantRequested();
     void skinVariantPreviewRequested(int variant_index, const models::ActorSkinVariant& variant);
+    void tessellationLevelChanged(int level);
     void loadRecipeRequested();
     void saveRecipeRequested();
     void renderPortraitRequested();
@@ -91,6 +95,7 @@ private:
     QComboBox* skin_format_combo_ = nullptr;
     QComboBox* atlas_size_combo_ = nullptr;
     QSpinBox* max_verts_spin_ = nullptr;
+    QComboBox* tessellation_combo_ = nullptr;
     QCheckBox* export_md5_check_ = nullptr;
     QLabel* budget_label_ = nullptr;
 

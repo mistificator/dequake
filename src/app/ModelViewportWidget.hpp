@@ -81,8 +81,15 @@ public:
     void RefreshSlotMaterials(ModelSlot slot, bool prefer_hd);
     void ReloadAllTextures(bool prefer_hd);
 
+    // Возвращает исходный (нетесселлированный) ModelAsset слота
     std::shared_ptr<models::ModelAsset> SlotAsset(ModelSlot slot) const noexcept;
+    // Возвращает фактическое число вершин/треугольников с учётом активной тесселяции
+    std::size_t SlotDisplayedVertexCount(ModelSlot slot) const noexcept;
+    std::size_t SlotDisplayedTriangleCount(ModelSlot slot) const noexcept;
     std::vector<SlotMaterialDiagnostic> CollectMaterialDiagnostics() const;
+
+    void SetTessellationLevel(int level);
+    int TessellationLevel() const noexcept { return tessellation_level_; }
 
     void SetSlotClip(ModelSlot slot, int clip_index);
     void SetPlaying(bool playing);
@@ -151,7 +158,8 @@ private:
     enum class DragMode { None, Orbit, Pan };
 
     struct SlotState {
-        std::shared_ptr<models::ModelAsset> asset;
+        std::shared_ptr<models::ModelAsset> asset;         // Оригинальная сетка (без тесселяции)
+        std::shared_ptr<models::ModelAsset> display_asset; // Сетка на GPU (== asset при Off, иначе PN-Triangles)
         std::shared_ptr<textures::TextureLoader> tex_loader;
         render::ModelId gpu_id = render::kInvalidModelId;
         SlotAttachment attachment;
@@ -161,6 +169,7 @@ private:
         glm::mat4 world_transform{ 1.0f };
     };
 
+    void RebuildSlotDisplayAsset(ModelSlot slot);
     void ReuploadAllSlotsToGpu();
     void EvaluateAllPoses();
     void UpdateSlotTransforms();
@@ -178,6 +187,7 @@ private:
     render::StudioHelperSettings helper_settings_;
 
     std::array<SlotState, kModelSlotCount> slots_{};
+    int tessellation_level_ = 0; // 0 = Off, 1 = 1x (4x tris), 2 = 2x (16x tris)
     bool prefer_hd_ = true;
     bool gl_initialized_ = false;
     bool in_batch_update_ = false;

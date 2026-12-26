@@ -5,6 +5,7 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <queue>
 #include <sstream>
@@ -791,7 +792,21 @@ void DialogueEngine::ExecuteActions(
 }
 
 std::string DialogueEngine::SanitizeLayoutText(std::string_view raw, std::size_t max_chars) {
-    return util::SanitizeLayoutText(raw, max_chars);
+    std::string out;
+    out.reserve(std::min(raw.size(), max_chars));
+    for (unsigned char c : raw) {
+        if (out.size() >= max_chars) break;
+        if (c == '"' || c == '\\') {
+            out.push_back('\'');
+        } else if (c == '\r' || c == '\n' || c == '\t') {
+            out.push_back(' ');
+        } else if (c >= 32U && c < 127U) {
+            out.push_back(static_cast<char>(c));
+        } else if (c >= 128U) {
+            out.push_back('?');
+        }
+    }
+    return out;
 }
 
 std::vector<std::string> DialogueEngine::WrapText(
@@ -800,16 +815,53 @@ std::vector<std::string> DialogueEngine::WrapText(
     std::size_t first_lines_count,
     std::size_t normal_width,
     std::size_t max_lines) {
-    return util::WrapLayoutText(text, first_lines_width, first_lines_count, normal_width, max_lines);
+    std::vector<std::string> lines;
+    std::string clean;
+    clean.reserve(text.size());
+    for (char c : text) {
+        if (c == '\r') continue;
+        clean.push_back(c);
+    }
+
+    std::size_t pos = 0;
+    while (pos < clean.size() && lines.size() < max_lines) {
+        const std::size_t nl = clean.find('\n', pos);
+        const std::size_t seg_end = (nl == std::string::npos) ? clean.size() : nl;
+        std::string_view seg(clean.data() + pos, seg_end - pos);
+
+        while (!seg.empty() && lines.size() < max_lines) {
+            while (!seg.empty() && seg.front() == ' ') seg.remove_prefix(1);
+            if (seg.empty()) break;
+
+            const std::size_t width = (lines.size() < first_lines_count) ? first_lines_width : normal_width;
+            if (seg.size() <= width) {
+                lines.push_back(SanitizeLayoutText(seg, width));
+                break;
+            }
+            std::size_t cut = width;
+            const std::size_t sp = seg.rfind(' ', width);
+            if (sp != std::string_view::npos && sp > 0) {
+                cut = sp;
+            }
+            lines.push_back(SanitizeLayoutText(seg.substr(0, cut), width));
+            seg.remove_prefix(cut);
+        }
+
+        if (nl == std::string::npos) break;
+        pos = nl + 1U;
+    }
+
+    return lines;
 }
 
 std::vector<std::string> DialogueEngine::WrapTextForQuake2(
     std::string_view text,
     bool has_portrait) {
+    // Используем всю ширину широкой диалоговой панели (правее портрета: 52 символа)
     if (has_portrait) {
-        return WrapText(text, 28U, 5U, 36U, kDialogueMaxLines);
+        return WrapText(text, 52U, 5U, 52U, kDialogueMaxLines);
     }
-    return WrapText(text, 36U, kDialogueMaxLines, 36U, kDialogueMaxLines);
+    return WrapText(text, 60U, kDialogueMaxLines, 60U, kDialogueMaxLines);
 }
 
 std::string DialogueEngine::BuildQuake2Layout(
@@ -828,40 +880,58 @@ std::string DialogueEngine::BuildQuake2Layout(
     std::string out;
     out.reserve(kMaxSafeLayoutBytes);
 
-    if (session.has_wide_panel) {
-        out += "xv 0 yv 120 picn dequake/dlg_panel ";
-    } else {
-        out += "xv 32 yv 120 picn inventory ";
-    }
-
+    const bool wide = session.has_wide_panel;
     const bool has_pic = !portrait.empty();
-    if (has_pic) {
-        out += "xv 10 yv 128 picn " + SanitizeLayoutText(portrait, 64U) + " ";
+
+    // Центрируем широкую панель (сдвиг xv -16, чтобы не улетала за правый край экрана)
+    // и выравниваем текст + ответы строго правее портрета без пересечений
+    const int panel_x = wide ? -16 : 32;
+    const int panel_y = wide ? 104 : 32;
+
+    if (wide) {
+        out += "xv " + std::to_string(panel_x) + " yv " + std::to_string(panel_y) + " picn dequake/dlg_panel ";
+    } else {
+        out += "xv 32 yv 32 picn inventory ";
     }
 
-    const int text_x = has_pic ? 82 : 16;
+    if (has_pic) {
+        const int pic_x = wide ? (panel_x + 10) : 44;
+        const int pic_y = panel_y + 10;
+        out += "xv " + std::to_string(pic_x) + " yv " + std::to_string(pic_y) +
+               " picn " + SanitizeLayoutText(portrait, 64U) + " ";
+    }
+
+    const int text_x = wide ? (has_pic ? (panel_x + 84) : (panel_x + 14))
+                            : (has_pic ? 116 : 44);
+    const std::size_t line_chars = wide ? (has_pic ? 52U : 60U)
+                                        : (has_pic ? 20U : 29U);
+
     auto append_cmd = [&](const std::string& cmd) {
-        if (out.size() + cmd.size() + 32U < kMaxSafeLayoutBytes) {
+        if (out.size() + cmd.size() + 48U < kMaxSafeLayoutBytes) {
             out += cmd;
         }
     };
 
-    append_cmd("xv " + std::to_string(text_x) + " yv 126 string2 \"" +
-               SanitizeLayoutText(speaker, 28U) + "\" ");
+    append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(panel_y + 8) +
+               " string2 \"" + SanitizeLayoutText(speaker, line_chars) + "\" ");
 
-    const auto wrapped = WrapTextForQuake2(expanded_text, has_pic);
-    int y = 138;
-    for (std::size_t i = 0; i < wrapped.size(); ++i) {
-        const int lx = (has_pic && i < 5U) ? text_x : 16;
-        append_cmd("xv " + std::to_string(lx) + " yv " + std::to_string(y) +
-                   " string \"" + wrapped[i] + "\" ");
+    const auto wrapped = WrapText(expanded_text, line_chars, 5U, line_chars, 5U);
+    int y = panel_y + 20;
+    for (const auto& ln : wrapped) {
+        if (!ln.empty()) {
+            append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(y) +
+                       " string \"" + ln + "\" ");
+        }
         y += 9;
     }
 
     const auto visible = session.VisibleChoiceIndices(store);
-    int cy = std::max(y + 4, 182);
+    int cy = std::max(y + 6, panel_y + 48);
+    const int max_cy = panel_y + (wide ? 104 : 158);
+
     if (visible.empty()) {
-        append_cmd("xv 16 yv " + std::to_string(cy) + " string2 \">1. [Continue]\" ");
+        append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                   " string2 \">1. [Continue]\" ");
     } else {
         const int total = static_cast<int>(visible.size());
         const int sel = std::clamp(session.selected_choice, 0, total - 1);
@@ -871,17 +941,40 @@ std::string DialogueEngine::BuildQuake2Layout(
             first_show = sel - max_show + 1;
         }
         const int end_show = std::min(total, first_show + max_show);
-        for (int i = first_show; i < end_show; ++i) {
+
+        for (int i = first_show; i < end_show && cy <= max_cy; ++i) {
             const auto& ch = node->choices[visible[static_cast<std::size_t>(i)]];
             const std::string ch_text = store.ExpandTextTemplates(ch.text);
             const bool is_sel = (i == sel);
             const std::string prefix = (is_sel ? ">" : " ") + std::to_string(i + 1) + ". ";
-            append_cmd("xv 16 yv " + std::to_string(cy) +
-                       (is_sel ? " string2 \"" : " string \"") +
-                       SanitizeLayoutText(prefix + ch_text, 36U) + "\" ");
-            cy += 9;
+            const char* cmd = is_sel ? " string2 \"" : " string \"";
+
+            // Переносим длинные варианты ответа на 2 строки вместо жёсткого обрезания
+            const std::size_t first_w = (line_chars > prefix.size()) ? (line_chars - prefix.size()) : 16U;
+            const std::size_t cont_w = (line_chars > 4U) ? (line_chars - 4U) : 16U;
+            const auto ch_lines = WrapText(ch_text, first_w, 1U, cont_w, 2U);
+
+            if (ch_lines.empty()) {
+                append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                           cmd + prefix + "...\" ");
+                cy += 10;
+            } else {
+                append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                           cmd + prefix + ch_lines[0] + "\" ");
+                cy += 9;
+                if (ch_lines.size() > 1U && cy <= max_cy) {
+                    append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(cy) +
+                               cmd + "    " + ch_lines[1] + "\" ");
+                    cy += 9;
+                }
+                cy += 1;
+            }
         }
     }
+
+    const int footer_y = wide ? (panel_y + 114) : 200;
+    append_cmd("xv " + std::to_string(text_x) + " yv " + std::to_string(footer_y) +
+               " string2 \"1-5 / W-S / Wheel + Enter   Tab: Exit\" ");
 
     return out;
 }

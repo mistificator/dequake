@@ -595,6 +595,7 @@ ActorBakeRecipe ActorBakeRecipe::LoadFromFile(const std::filesystem::path& file_
         r.max_vertices = std::clamp(exp.value("max_vertices", kMd2MaxVertices), 256, kMd2MaxVertices);
     }
     r.export_md5 = root.value("export_md5", true);
+    r.tessellation_level = std::clamp(root.value("tessellation_level", 0), 0, 2);
 
     if (root.contains("animations") && root["animations"].is_object()) {
         const auto& anims_obj = root["animations"];
@@ -673,6 +674,7 @@ void ActorBakeRecipe::SaveToFile(const std::filesystem::path& file_path) const {
         { "max_vertices", max_vertices }
     };
     root["export_md5"] = export_md5;
+    root["tessellation_level"] = tessellation_level;
 
     nlohmann::json anims_obj = nlohmann::json::object();
     for (std::size_t i = 0; i < kActorAnimSlotCount; ++i) {

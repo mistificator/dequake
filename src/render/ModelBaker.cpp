@@ -1,5 +1,6 @@
 #include "ModelBaker.hpp"
 #include "ModelAnimator.hpp"
+#include "models/MeshSubdivider.hpp"
 #include "models/ModelLoader.hpp"
 #include "models/Q3SkinParser.hpp"
 #include "textures/Palette.hpp"
@@ -1201,6 +1202,37 @@ ModelBakeResult ModelBaker::BakeActor(
         throw std::runtime_error("ModelBaker: primary model is missing");
     }
 
+    // Опциональная тесселяция Curved PN-Triangles (1x = 4x tris, 2x = 16x tris)
+    if (recipe.tessellation_level > 0) {
+        models::SubdivideOptions sub_opts;
+        sub_opts.level = models::MeshSubdivider::ClampLevel(recipe.tessellation_level);
+        models::SubdivideStats total_sub{};
+
+        for (auto& sl : resolved.slots) {
+            if (!sl.asset) {
+                continue;
+            }
+            models::SubdivideStats slot_stats{};
+            auto subdivided = std::make_shared<models::ModelAsset>(
+                models::MeshSubdivider::SubdivideAsset(*sl.asset, sub_opts, &slot_stats));
+            total_sub.input_vertices += slot_stats.input_vertices;
+            total_sub.input_triangles += slot_stats.input_triangles;
+            total_sub.output_vertices += slot_stats.output_vertices;
+            total_sub.output_triangles += slot_stats.output_triangles;
+            sl.asset = std::move(subdivided);
+            FinalizeLoadedSlotMeta(sl);
+        }
+
+        if (total_sub.output_triangles > total_sub.input_triangles) {
+            result.warnings.push_back(
+                "PN-Triangles tessellation " + std::to_string(recipe.tessellation_level) + "x: " +
+                std::to_string(total_sub.input_triangles) + " -> " +
+                std::to_string(total_sub.output_triangles) + " tris (" +
+                std::to_string(total_sub.input_vertices) + " -> " +
+                std::to_string(total_sub.output_vertices) + " verts)");
+        }
+    }
+
     std::vector<BakeSlotKind> body_slots = { BakeSlotKind::Primary };
     if (resolved.slots[kU].asset) body_slots.push_back(BakeSlotKind::Upper);
     if (resolved.slots[kH].asset) body_slots.push_back(BakeSlotKind::Head);
@@ -1471,6 +1503,9 @@ ModelBakeResult ModelBaker::BakeActor(
     manifest["classname"] = "misc_actor_" + result.actor_id;
     manifest["display_name"] = recipe.display_name.empty() ? result.actor_id : recipe.display_name;
     manifest["model"] = actor_vdir + "tris.md2";
+    if (recipe.tessellation_level > 0) {
+        manifest["tessellation_level"] = recipe.tessellation_level;
+    }
     if (result.has_md5) {
         manifest["md5_model"] = actor_vdir + "md5/tris.md5mesh";
         manifest["md5_anim"] = actor_vdir + "md5/tris.md5anim";

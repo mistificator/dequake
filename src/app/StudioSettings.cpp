@@ -43,6 +43,19 @@ StudioSettings StudioSettings::Load() {
     s.debug_port             = j.value("debug_port", s.debug_port);
     s.auto_hot_reload_on_save = j.value("auto_hot_reload_on_save", s.auto_hot_reload_on_save);
 
+    s.mod_folder_name            = j.value("mod_folder_name", s.mod_folder_name);
+    s.mod_title                  = j.value("mod_title", s.mod_title);
+    s.mod_version                = j.value("mod_version", s.mod_version);
+    s.mod_start_map              = j.value("mod_start_map", s.mod_start_map);
+    s.mod_deploy_engine_root     = j.value("mod_deploy_engine_root", s.mod_deploy_engine_root);
+    s.mod_deploy_executable      = j.value("mod_deploy_executable", s.mod_deploy_executable);
+    s.mod_deploy_engine_type     = j.value("mod_deploy_engine_type", s.mod_deploy_engine_type);
+    s.mod_deploy_extra_args      = j.value("mod_deploy_extra_args", s.mod_deploy_extra_args);
+    s.mod_rerelease_dll_override = j.value("mod_rerelease_dll_override", s.mod_rerelease_dll_override);
+    s.mod_classic_dll_override   = j.value("mod_classic_dll_override", s.mod_classic_dll_override);
+    s.mod_last_zip_path          = j.value("mod_last_zip_path", s.mod_last_zip_path);
+    s.mod_last_release_dir       = j.value("mod_last_release_dir", s.mod_last_release_dir);
+
     if (j.contains("window_geometry_b64") && j["window_geometry_b64"].is_string()) {
         const std::string b64 = j["window_geometry_b64"].get<std::string>();
         s.window_geometry = QByteArray::fromBase64(QByteArray::fromStdString(b64));
@@ -73,6 +86,19 @@ bool StudioSettings::Save() const {
     j["debug_host"]              = debug_host;
     j["debug_port"]              = debug_port;
     j["auto_hot_reload_on_save"] = auto_hot_reload_on_save;
+
+    j["mod_folder_name"]            = mod_folder_name;
+    j["mod_title"]                  = mod_title;
+    j["mod_version"]                = mod_version;
+    j["mod_start_map"]              = mod_start_map;
+    j["mod_deploy_engine_root"]     = mod_deploy_engine_root;
+    j["mod_deploy_executable"]      = mod_deploy_executable;
+    j["mod_deploy_engine_type"]     = mod_deploy_engine_type;
+    j["mod_deploy_extra_args"]      = mod_deploy_extra_args;
+    j["mod_rerelease_dll_override"] = mod_rerelease_dll_override;
+    j["mod_classic_dll_override"]   = mod_classic_dll_override;
+    j["mod_last_zip_path"]          = mod_last_zip_path;
+    j["mod_last_release_dir"]       = mod_last_release_dir;
 
     if (!window_geometry.isEmpty()) {
         j["window_geometry_b64"] = window_geometry.toBase64().toStdString();

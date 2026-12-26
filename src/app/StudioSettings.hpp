@@ -20,10 +20,24 @@ struct StudioSettings {
     int entity_display_mode = 0; // render::EntityDisplayMode
     int logic_links_mode = 0;    // 0 = Selected, 1 = All, 2 = Off
 
-    // Настройки отладочного моста (используются начиная с Этапа S3)
+    // Настройки отладочного моста
     std::string debug_host = "127.0.0.1";
     int debug_port = 27980;
     bool auto_hot_reload_on_save = true;
+
+    // Настройки установки, обновления и упаковки мода (Шаг 7)
+    std::string mod_folder_name = "dequake";
+    std::string mod_title = "Dequake Mod";
+    std::string mod_version = "0.1.0";
+    std::string mod_start_map = "base1";
+    std::string mod_deploy_engine_root;
+    std::string mod_deploy_executable;
+    int mod_deploy_engine_type = 0; // 0 = Remaster, 1 = Classic
+    std::string mod_deploy_extra_args;
+    std::string mod_rerelease_dll_override;
+    std::string mod_classic_dll_override;
+    std::string mod_last_zip_path;
+    std::string mod_last_release_dir;
 
     QByteArray window_geometry;
     QByteArray map_docks_state;

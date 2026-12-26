@@ -1,10 +1,13 @@
 #include "MainWindow.hpp"
 #include "config/ResourceConfig.hpp"
+#include "packaging/ModPackager.hpp"
+#include "panels/ModPackagerDialog.hpp"
 
 #include <algorithm>
 #include <string>
 
 #include <QActionGroup>
+#include <QApplication>
 #include <QFileDialog>
 #include <QKeySequence>
 #include <QMenuBar>
@@ -334,7 +337,7 @@ void MainWindow::BuildUi() {
         map_doc_->ResetCameraToStart();
     });
 
-    // --- Главное меню: File / View / Entities / Patch ---
+    // --- Главное меню: File / View / Entities / Patch / Mod ---
     auto* file_menu = menuBar()->addMenu("&File");
     auto* open_cfg_action = file_menu->addAction("Open resources.json...");
     connect(open_cfg_action, &QAction::triggered, this, [this]() {
@@ -547,6 +550,26 @@ void MainWindow::BuildUi() {
 
     clear_patch_action_ = patch_menu_->addAction("&Clear Map Patch Changes...");
     connect(clear_patch_action_, &QAction::triggered, map_doc_, &MapDocumentController::ClearCurrentPatch);
+
+    // Меню Mod (доступно во всех вкладках: установка, обновление, упаковка, запуск)
+    mod_menu_ = menuBar()->addMenu("&Mod");
+
+    auto* pkg_mod_act = mod_menu_->addAction("Install / &Package Mod...");
+    pkg_mod_act->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P));
+    pkg_mod_act->setToolTip("Audit workspace, install/update mod in Quake II or build distributable .zip release");
+    connect(pkg_mod_act, &QAction::triggered, this, &MainWindow::OpenModPackagerDialog);
+
+    auto* quick_update_act = mod_menu_->addAction("Quick &Update Installed Mod");
+    quick_update_act->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_U));
+    quick_update_act->setToolTip("Incrementally copy modified mod files & DLL to configured Quake II directory");
+    connect(quick_update_act, &QAction::triggered, this, &MainWindow::QuickUpdateMod);
+
+    mod_menu_->addSeparator();
+
+    auto* launch_mod_act = mod_menu_->addAction("&Launch Quake II with Mod");
+    launch_mod_act->setShortcut(QKeySequence(Qt::Key_F5));
+    launch_mod_act->setToolTip("Start configured Quake II executable with +set game <mod>");
+    connect(launch_mod_act, &QAction::triggered, this, &MainWindow::LaunchModInGame);
 
     // --- Статус-бар ---
     last_map_stats_text_ = "No map loaded | LMB: entity | Alt+LMB: wall | RMB+WASD/QE(C): fly";
@@ -837,6 +860,115 @@ void MainWindow::SaveStudioSettings() {
     studio_settings_.Save();
 }
 
+std::filesystem::path MainWindow::EffectiveWorkspaceDir() const {
+    return workspace_output_dir_.empty()
+    ? (std::filesystem::current_path() / "overrides")
+    : workspace_output_dir_;
+}
+
+bool MainWindow::EnsureDeployTargetConfigured() {
+    if (!studio_settings_.mod_deploy_engine_root.empty() &&
+        std::filesystem::exists(PathFromUtf8(studio_settings_.mod_deploy_engine_root))) {
+        return true;
+    }
+
+    if (!current_config_path_.empty() && std::filesystem::exists(current_config_path_)) {
+        try {
+            const auto cfg = config::ResourceConfig::LoadFromFile(current_config_path_);
+            const auto targets = packaging::ModPackager::DetectGameInstallTargets(cfg);
+            if (!targets.empty()) {
+                studio_settings_.mod_deploy_engine_root = PathToUtf8(targets[0].engine_root);
+                studio_settings_.mod_deploy_executable = PathToUtf8(targets[0].executable_path);
+                studio_settings_.mod_deploy_engine_type = static_cast<int>(targets[0].engine);
+                studio_settings_.Save();
+                return true;
+            }
+        } catch (...) {}
+    }
+
+    return false;
+}
+
+void MainWindow::OpenModPackagerDialog() {
+    ModPackagerDialog dlg(
+        &vfs_,
+        EffectiveWorkspaceDir(),
+        current_config_path_,
+        studio_settings_,
+        this);
+    dlg.exec();
+}
+
+void MainWindow::QuickUpdateMod() {
+    if (!EnsureDeployTargetConfigured()) {
+        statusBar()->showMessage("Select a target Quake II directory to configure Quick Update...", 4000);
+        OpenModPackagerDialog();
+        return;
+    }
+
+    packaging::ModInstallOptions opts;
+    opts.workspace_dir = EffectiveWorkspaceDir();
+    opts.engine_root = PathFromUtf8(studio_settings_.mod_deploy_engine_root);
+    opts.mod_folder_name = studio_settings_.mod_folder_name.empty()
+                               ? std::string("dequake")
+                               : studio_settings_.mod_folder_name;
+    opts.engine = static_cast<packaging::GameEngineTarget>(
+        std::clamp(studio_settings_.mod_deploy_engine_type, 0, 1));
+    opts.dlls = ModPackagerDialog::ResolveEffectiveDlls(studio_settings_);
+    opts.install_dll = true;
+    opts.clean_obsolete_files = true;
+    opts.create_launch_script = true;
+    opts.start_map = studio_settings_.mod_start_map.empty()
+                         ? std::string("base1")
+                         : studio_settings_.mod_start_map;
+    opts.extra_launch_args = studio_settings_.mod_deploy_extra_args;
+    opts.executable_path = PathFromUtf8(studio_settings_.mod_deploy_executable);
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto res = packaging::ModPackager::InstallOrUpdateMod(opts);
+    QApplication::restoreOverrideCursor();
+
+    if (!res.success) {
+        QMessageBox::warning(this, "Quick Update Failed", QString::fromStdString(res.error_message));
+        return;
+    }
+
+    statusBar()->showMessage(
+        QString("Mod '%1' updated: %2 copied, %3 unchanged, %4 removed%5")
+            .arg(QString::fromStdString(opts.mod_folder_name))
+            .arg(res.files_copied)
+            .arg(res.files_skipped_unchanged)
+            .arg(res.files_removed)
+            .arg(res.dll_updated ? " (+DLL)" : ""),
+        6000);
+}
+
+void MainWindow::LaunchModInGame() {
+    if (!EnsureDeployTargetConfigured() || studio_settings_.mod_deploy_executable.empty()) {
+        statusBar()->showMessage("Configure Quake II executable in Mod Packager to launch...", 4000);
+        OpenModPackagerDialog();
+        return;
+    }
+
+    QString err;
+    if (!ModPackagerDialog::LaunchGameExecutable(
+            PathFromUtf8(studio_settings_.mod_deploy_executable),
+            PathFromUtf8(studio_settings_.mod_deploy_engine_root),
+            studio_settings_.mod_folder_name.empty() ? std::string("dequake") : studio_settings_.mod_folder_name,
+            studio_settings_.mod_start_map,
+            studio_settings_.mod_deploy_extra_args,
+            err)) {
+        QMessageBox::warning(this, "Launch Quake II Failed", err);
+    } else {
+        statusBar()->showMessage(
+            QString("Launched Quake II (+set game %1)")
+                .arg(QString::fromStdString(
+                    studio_settings_.mod_folder_name.empty() ? std::string("dequake")
+                                                             : studio_settings_.mod_folder_name)),
+            5000);
+    }
+}
+
 std::size_t MainWindow::RefreshAllCatalogs() {
     std::vector<std::string> dialogues;
     const std::size_t discovered = map_doc_->RefreshVfsCatalogs(&dialogues);
@@ -969,9 +1101,7 @@ void MainWindow::OnEditDialogueRequested(const QString& dialogue_id) {
 }
 
 void MainWindow::OnDialogueSaved(const QString& dialogue_id, const QString& /*saved_path*/) {
-    const std::filesystem::path out_root = workspace_output_dir_.empty()
-    ? (std::filesystem::current_path() / "overrides")
-    : workspace_output_dir_;
+    const std::filesystem::path out_root = EffectiveWorkspaceDir();
     vfs_.MountOrRefreshDirectory("workspace", out_root, "");
     RefreshAllCatalogs();
     if (debug_bridge_dock_) {
@@ -983,16 +1113,16 @@ void MainWindow::OnDialogueSaved(const QString& dialogue_id, const QString& /*sa
 }
 
 void MainWindow::ApplyPatchUiState(const MapPatchUiState& st) {
-    if (undo_patch_action_)     undo_patch_action_->setEnabled(st.can_undo);
-    if (redo_patch_action_)     redo_patch_action_->setEnabled(st.can_redo);
-    if (save_patch_action_)     save_patch_action_->setEnabled(st.has_map);
-    if (save_patch_as_action_)  save_patch_as_action_->setEnabled(st.has_map);
-    if (load_patch_action_)     load_patch_action_->setEnabled(st.has_map);
-    if (export_ent_action_)     export_ent_action_->setEnabled(st.has_map);
-    if (save_tex_patch_action_) save_tex_patch_action_->setEnabled(st.has_map);
-    if (export_tex_mod_action_) export_tex_mod_action_->setEnabled(st.has_map);
+    if (undo_patch_action_)      undo_patch_action_->setEnabled(st.can_undo);
+    if (redo_patch_action_)      redo_patch_action_->setEnabled(st.can_redo);
+    if (save_patch_action_)      save_patch_action_->setEnabled(st.has_map);
+    if (save_patch_as_action_)   save_patch_as_action_->setEnabled(st.has_map);
+    if (load_patch_action_)      load_patch_action_->setEnabled(st.has_map);
+    if (export_ent_action_)      export_ent_action_->setEnabled(st.has_map);
+    if (save_tex_patch_action_)  save_tex_patch_action_->setEnabled(st.has_map);
+    if (export_tex_mod_action_)  export_tex_mod_action_->setEnabled(st.has_map);
     if (toggle_original_action_) toggle_original_action_->setEnabled(st.has_map);
-    if (clear_patch_action_)    clear_patch_action_->setEnabled(st.editable && st.has_entity_changes);
+    if (clear_patch_action_)     clear_patch_action_->setEnabled(st.editable && st.has_entity_changes);
 }
 
 void MainWindow::SyncPreviewOriginalUi(bool original) {

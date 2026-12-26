@@ -154,6 +154,13 @@ int32_t StandPoseFrame(const NpcRuntimeSlot& slot) noexcept {
     return DEQ_PF_STAND_FIRST;
 }
 
+int32_t StandLastFrame(const NpcRuntimeSlot& slot) noexcept {
+    if (slot.anim.enabled && slot.anim.layout.stand.last >= slot.anim.layout.stand.first) {
+        return slot.anim.layout.stand.last;
+    }
+    return DEQ_PF_STAND_LAST;
+}
+
 std::vector<std::filesystem::path> CollectSearchDirPaths() {
     const char* raw_dirs[DEQ_MAX_SEARCH_DIRS]{};
     const int count = dequake_collect_search_dirs(
@@ -196,7 +203,6 @@ int DetectPanelBgKind() {
         s_bg_kind_cache = 1;
         return 1;
     }
-    // Фоллбэк на встроенную тёмную рамку Quake II (picn inventory)
     s_bg_kind_cache = 0;
     return 0;
 }
@@ -383,9 +389,13 @@ void SyncSquadMembersToStore() {
     }
 }
 
-void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot) {
+void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot, const char* preferred_id = nullptr) {
     if (slot.npc_id[0] == '\0') {
-        std::snprintf(slot.npc_id, sizeof(slot.npc_id), "companion_%d", idx);
+        if (preferred_id && preferred_id[0] != '\0') {
+            CopyTruncated(slot.npc_id, sizeof(slot.npc_id), preferred_id);
+        } else {
+            std::snprintf(slot.npc_id, sizeof(slot.npc_id), "companion_%d", idx);
+        }
     }
     if (slot.display_name[0] == '\0') {
         RefreshNpcDisplayName(slot);
@@ -403,6 +413,8 @@ void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot) {
             const int32_t hp = (info.health > 0 && info.health < dequake::rpg::kEssentialHpBuffer)
             ? info.health : 100;
             InitCompanionAiForSlot(idx, slot, hp, 0, 80);
+            slot.ai.in_squad = true;
+            slot.ai.squad_order = DEQUAKE_SQUAD_FOLLOW;
         }
     }
     SyncSquadMembersToStore();
@@ -641,14 +653,27 @@ void ApplyDialogueEffects(int player_idx, int npc_idx, const DequakeDialogueEffe
         const auto& ne = eff.npc_effects[i];
         int target_idx = npc_idx;
         if (ne.target_npc_id[0] != '\0') {
-            target_idx = 0;
+            int found_idx = 0;
             for (int e = 1; e < limit; ++e) {
-                if (s_npc_slots[static_cast<std::size_t>(e)].active &&
-                    EqualsIgnoreCase(s_npc_slots[static_cast<std::size_t>(e)].npc_id, ne.target_npc_id)) {
-                    target_idx = e;
+                const auto& cand = s_npc_slots[static_cast<std::size_t>(e)];
+                if (!cand.active) continue;
+                if (EqualsIgnoreCase(cand.npc_id, ne.target_npc_id)) {
+                    found_idx = e;
                     break;
                 }
             }
+            if (found_idx <= 0) {
+                for (int e = 1; e < limit; ++e) {
+                    const auto& cand = s_npc_slots[static_cast<std::size_t>(e)];
+                    if (!cand.active) continue;
+                    if (EqualsIgnoreCase(cand.dialogue_id, ne.target_npc_id)) {
+                        found_idx = e;
+                        break;
+                    }
+                }
+            }
+            // Если на карте не нашли другой слот с этим ID — применяем к текущему собеседнику
+            target_idx = (found_idx > 0) ? found_idx : npc_idx;
         }
         if (target_idx <= 0 || target_idx >= limit) continue;
 
@@ -670,17 +695,19 @@ void ApplyDialogueEffects(int player_idx, int npc_idx, const DequakeDialogueEffe
             RefreshNpcDisplayName(slot);
         }
         if (ne.squad_change > 0) {
-            RegisterNpcIntoSquad(target_idx, slot);
+            RegisterNpcIntoSquad(target_idx, slot, ne.target_npc_id);
             char msg[128]{};
             std::snprintf(msg, sizeof(msg), "[Squad] %s joined your squad.",
                           slot.display_name[0] ? slot.display_name : slot.npc_id);
             PrintClient(player_idx, msg);
+            PrintCenter(player_idx, msg);
         } else if (ne.squad_change < 0) {
             RemoveNpcFromSquad(slot);
             char msg[128]{};
             std::snprintf(msg, sizeof(msg), "[Squad] %s left your squad.",
                           slot.display_name[0] ? slot.display_name : slot.npc_id);
             PrintClient(player_idx, msg);
+            PrintCenter(player_idx, msg);
         }
     }
 
@@ -759,6 +786,30 @@ bool OpenDialogueWithNpc(int player_idx, int npc_idx, const char* override_dialo
     DequakeDialogueEffects eff{};
     if (!dequake_dlg_open(player_idx - 1, dlg_id, start_node, npc_idx, npc_id, raw_dirs, dir_count, &eff)) {
         return false;
+    }
+
+    // Переводим собеседника в естественную стойку Stand и поворачиваем к игроку
+    if (npc_idx > 0 && static_cast<std::size_t>(npc_idx) < s_npc_slots.size()) {
+        auto& slot = s_npc_slots[static_cast<std::size_t>(npc_idx)];
+        if (slot.active && !slot.ai.downed) {
+            if (slot.anim.enabled && s_ops.set_edict_frame) {
+                const int32_t s_first = StandPoseFrame(slot);
+                const int32_t s_last = StandLastFrame(slot);
+                if (slot.anim.frame < s_first || slot.anim.frame > s_last) {
+                    slot.anim.frame = s_first;
+                }
+                s_ops.set_edict_frame(npc_idx, slot.anim.frame);
+            }
+            if (s_ops.get_edict_info && s_ops.face_yaw) {
+                DequakeEdictInfo pinfo{}, ninfo{};
+                if (s_ops.get_edict_info(player_idx, &pinfo) && pinfo.inuse &&
+                    s_ops.get_edict_info(npc_idx, &ninfo) && ninfo.inuse) {
+                    const float yaw = std::atan2(pinfo.origin[1] - ninfo.origin[1],
+                                                 pinfo.origin[0] - ninfo.origin[0]) * kRadToDeg;
+                    s_ops.face_yaw(npc_idx, yaw);
+                }
+            }
+        }
     }
 
     ui->journal_open = false;
@@ -1076,6 +1127,16 @@ void ConfirmHeroCreatorOption(int player_idx, int option_idx) {
         PrintClient(player_idx, "[Dequake] Hero profile saved.");
     } else {
         SendHeroCreatorLayout(player_idx);
+    }
+}
+
+void TryWalkmoveWithObstacleAvoidance(int idx, float move_yaw, float move_dist) {
+    if (!s_ops.walkmove_edict) return;
+    static constexpr std::array<float, 5> kYawOffsets = { 0.0f, 35.0f, -35.0f, 70.0f, -70.0f };
+    for (float off : kYawOffsets) {
+        if (s_ops.walkmove_edict(idx, move_yaw + off, move_dist)) {
+            return;
+        }
     }
 }
 
@@ -1674,6 +1735,12 @@ void dequake_rt_on_run_frame_pre(int main_loop) {
         s_ops.suppress_player_vanilla_layouts(1);
     }
 
+    // При паузе (диалог/журнал) НЕ откатываем ent->s.frame на сырой кадр m_actor,
+    // иначе персонаж ломается в случайную/предсмертную позу
+    if (s_world_frozen) {
+        return;
+    }
+
     const int num_edicts = s_ops.get_num_edicts ? s_ops.get_num_edicts() : 0;
     const int limit = std::min(num_edicts, static_cast<int>(s_npc_slots.size()));
 
@@ -1714,12 +1781,16 @@ void dequake_rt_on_run_frame_post(int main_loop) {
         s_ops.set_player_stroyent_stat(1, val);
     }
 
+    const int num_edicts = s_ops.get_num_edicts ? s_ops.get_num_edicts() : 0;
+    const int limit = std::min(num_edicts, static_cast<int>(s_npc_slots.size()));
+    const int div = std::max(1, s_ops.anim_divisor);
+    const int step_10hz = ((s_frame_counter % static_cast<uint32_t>(div)) == 0U) ? 1 : 0;
+
     if (s_world_frozen) {
         if (s_ops.apply_player_overlay) {
             s_ops.apply_player_overlay(1, 1, s_player_ui[0].holstered ? 1 : 0);
         }
         const int maxcl = s_ops.get_maxclients ? s_ops.get_maxclients() : 1;
-        const int num_edicts = s_ops.get_num_edicts ? s_ops.get_num_edicts() : 0;
         if (s_ops.delay_edict_think) {
             for (int i = maxcl + 1; i < num_edicts; ++i) {
                 s_ops.delay_edict_think(i);
@@ -1728,13 +1799,43 @@ void dequake_rt_on_run_frame_post(int main_loop) {
         if (s_ops.set_player_dialogue_protection) {
             s_ops.set_player_dialogue_protection(1, 1, 1);
         }
+
+        // Держим спокойную Idle-анимацию собеседника и чистые кадры всех остальных NPC
+        const int talking_npc = dequake_dlg_is_open(0) ? dequake_dlg_get_npc_edict(0) : 0;
+        DequakeEdictInfo p1{};
+        const bool has_p1_frozen = (talking_npc > 0) && s_ops.get_edict_info &&
+                                   s_ops.get_edict_info(1, &p1) && p1.inuse;
+
+        for (int i = maxcl + 1; i < limit; ++i) {
+            auto& slot = s_npc_slots[static_cast<std::size_t>(i)];
+            if (!slot.active || !slot.anim.enabled || slot.ai.downed) continue;
+
+            if (i == talking_npc) {
+                if (step_10hz) {
+                    const int32_t s_first = StandPoseFrame(slot);
+                    const int32_t s_last = StandLastFrame(slot);
+                    if (slot.anim.frame < s_first || slot.anim.frame >= s_last) {
+                        slot.anim.frame = s_first;
+                    } else {
+                        ++slot.anim.frame;
+                    }
+                }
+                if (has_p1_frozen && s_ops.face_yaw) {
+                    DequakeEdictInfo ninfo{};
+                    if (s_ops.get_edict_info(i, &ninfo) && ninfo.inuse && !ninfo.dead) {
+                        const float yaw = std::atan2(p1.origin[1] - ninfo.origin[1],
+                                                     p1.origin[0] - ninfo.origin[0]) * kRadToDeg;
+                        s_ops.face_yaw(i, yaw);
+                    }
+                }
+            }
+
+            if (s_ops.set_edict_frame) {
+                s_ops.set_edict_frame(i, slot.anim.frame);
+            }
+        }
         return;
     }
-
-    const int num_edicts = s_ops.get_num_edicts ? s_ops.get_num_edicts() : 0;
-    const int limit = std::min(num_edicts, static_cast<int>(s_npc_slots.size()));
-    const int div = std::max(1, s_ops.anim_divisor);
-    const int step_10hz = ((s_frame_counter % static_cast<uint32_t>(div)) == 0U) ? 1 : 0;
 
     DequakeEdictInfo p1_info{};
     const bool has_p1 = s_ops.get_edict_info && s_ops.get_edict_info(1, &p1_info) && p1_info.inuse && !p1_info.dead;
@@ -1858,8 +1959,8 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 }
                 if (act.request_teleport_to_player && has_p1 && s_ops.teleport_edict_near) {
                     s_ops.teleport_edict_near(i, p1_info.origin, p1_info.v_angle[1]);
-                } else if (act.request_move_step && s_ops.walkmove_edict) {
-                    s_ops.walkmove_edict(i, act.move_yaw, act.move_dist);
+                } else if (act.request_move_step) {
+                    TryWalkmoveWithObstacleAvoidance(i, act.move_yaw, act.move_dist);
                 }
                 if (act.request_face_point && s_ops.face_yaw) {
                     const float yaw = std::atan2(act.face_point[1] - info.origin[1],
