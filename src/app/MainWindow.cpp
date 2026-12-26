@@ -2,6 +2,7 @@
 #include "config/ResourceConfig.hpp"
 #include "packaging/ModPackager.hpp"
 #include "panels/ModPackagerDialog.hpp"
+#include "util/PathUtil.hpp"
 
 #include <algorithm>
 #include <string>
@@ -130,7 +131,7 @@ void MainWindow::BuildUi() {
     tabifyDockWidget(sound_browser_dock_, debug_bridge_dock_);
     debug_bridge_dock_->hide();
 
-    // --- Левый верхний док: список карт VFS ---
+    // --- Левый верхний док: дерево/список карт VFS ---
     maps_dock_ = new QDockWidget("VFS Maps (.bsp)", map_workspace_);
     maps_dock_->setObjectName("VfsMapsDock");
     maps_dock_->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
@@ -140,13 +141,15 @@ void MainWindow::BuildUi() {
     auto* layout = new QVBoxLayout(dock_body);
     layout->setContentsMargins(6, 6, 6, 6);
 
-    map_filter_edit_ = new QLineEdit(dock_body);
-    map_filter_edit_->setPlaceholderText("Filter maps (e.g. base1)...");
-    map_filter_edit_->setClearButtonEnabled(true);
-    layout->addWidget(map_filter_edit_);
-
-    map_list_ = new QListWidget(dock_body);
-    layout->addWidget(map_list_);
+    map_browser_ = new ResourceBrowserWidget(dock_body);
+    ResourceBrowserCapabilities map_caps;
+    map_caps.allow_reveal_in_explorer = true;
+    map_caps.show_source_badge = true;
+    map_caps.file_noun = "Map";
+    map_caps.count_prefix = "Maps";
+    map_browser_->SetCapabilities(map_caps);
+    map_browser_->SetFilterPlaceholder("Filter maps (e.g. base1)...");
+    layout->addWidget(map_browser_, 1);
 
     maps_dock_->setWidget(dock_body);
     map_workspace_->addDockWidget(Qt::LeftDockWidgetArea, maps_dock_);
@@ -551,7 +554,7 @@ void MainWindow::BuildUi() {
     clear_patch_action_ = patch_menu_->addAction("&Clear Map Patch Changes...");
     connect(clear_patch_action_, &QAction::triggered, map_doc_, &MapDocumentController::ClearCurrentPatch);
 
-    // Меню Mod (доступно во всех вкладках: установка, обновление, упаковка, запуск)
+    // Меню Mod (доступно во всех вкладках)
     mod_menu_ = menuBar()->addMenu("&Mod");
 
     auto* pkg_mod_act = mod_menu_->addAction("Install / &Package Mod...");
@@ -585,12 +588,12 @@ void MainWindow::BuildUi() {
 }
 
 void MainWindow::WireMapControllerSignals() {
-    // 1. Список карт
-    connect(map_filter_edit_, &QLineEdit::textChanged, this, &MainWindow::PopulateMapList);
-    connect(map_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
-        if (item) {
+    // 1. Браузер карт
+    connect(map_browser_, &ResourceBrowserWidget::itemActivated, this, [this](const QString& vpath) {
+        if (!vpath.isEmpty()) {
             workspace_tabs_->setCurrentIndex(TabMapViewer);
-            map_doc_->OpenMap(item->data(Qt::UserRole).toString().toStdString());
+            map_doc_->OpenMap(vpath.toStdString());
+            map_browser_->SetActiveId(map_doc_->CurrentMapPath());
         }
     });
 
@@ -698,6 +701,9 @@ void MainWindow::WireMapControllerSignals() {
     connect(map_doc_, &MapDocumentController::patchUiStateChanged, this, &MainWindow::ApplyPatchUiState);
     connect(map_doc_, &MapDocumentController::mapStatsUpdated, this, [this](const QString& stats) {
         last_map_stats_text_ = stats;
+        if (map_browser_) {
+            map_browser_->SetActiveId(map_doc_->CurrentMapPath());
+        }
         if (workspace_tabs_->currentIndex() == TabMapViewer) {
             map_stats_label_->setText(last_map_stats_text_);
         }
@@ -1019,7 +1025,7 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         texture_patch_dock_->SetVfs(&vfs_);
 
         bsp_entries_ = vfs_.FindByExtension(".bsp");
-        PopulateMapList(map_filter_edit_->text());
+        PopulateMapList();
 
         statusBar()->showMessage(
             QString("Mounted %1 sources, found %2 BSP maps, auto-discovered %3 entity classes")
@@ -1047,26 +1053,34 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         }
         if (!initial_map.empty()) {
             map_doc_->OpenMap(initial_map);
+            map_browser_->SetActiveId(initial_map);
+            map_browser_->SelectById(initial_map);
         }
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, "Config Error", QString::fromUtf8(ex.what()));
     }
 }
 
-void MainWindow::PopulateMapList(const QString& filter) {
-    map_list_->clear();
-    const QString needle = filter.trimmed();
+void MainWindow::PopulateMapList() {
+    std::vector<ResourceBrowserItem> items;
+    items.reserve(bsp_entries_.size());
 
+    const auto ws_root = EffectiveWorkspaceDir();
     for (const auto& entry : bsp_entries_) {
-        const QString vpath = QString::fromStdString(entry.virtual_path);
-        const QString src = QString::fromStdString(entry.source_id);
-        if (!needle.isEmpty() && !vpath.contains(needle, Qt::CaseInsensitive) &&
-            !src.contains(needle, Qt::CaseInsensitive)) {
-            continue;
+        ResourceBrowserItem item;
+        item.id = entry.virtual_path;
+        item.tree_path = entry.virtual_path;
+        item.source_badge = entry.source_id;
+        item.editable = false;
+        const auto local_bsp = ws_root / PathFromUtf8(entry.virtual_path);
+        if (util::IsExistingRegularFile(local_bsp)) {
+            item.disk_path = local_bsp;
         }
-        auto* item = new QListWidgetItem(QString("%1  [%2]").arg(vpath, src), map_list_);
-        item->setData(Qt::UserRole, vpath);
+        items.push_back(std::move(item));
     }
+
+    map_browser_->SetResources(std::move(items));
+    map_browser_->SetActiveId(map_doc_->CurrentMapPath());
 }
 
 void MainWindow::OnActorBaked(

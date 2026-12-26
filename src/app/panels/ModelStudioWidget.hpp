@@ -6,6 +6,7 @@
 #include "models/Q3SkinParser.hpp"
 #include "models/Q4AssemblyResolver.hpp"
 #include "panels/ActorBakePanel.hpp"
+#include "panels/ResourceBrowserWidget.hpp"
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
@@ -22,7 +23,6 @@
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QPushButton>
 #include <QSlider>
 #include <QTabWidget>
@@ -142,12 +142,10 @@ private:
     // Верхний тулбар
     QComboBox* tess_toolbar_combo_ = nullptr;
 
-    // Браузер моделей (левая панель)
+    // Браузер моделей (левая панель — общий ResourceBrowserWidget)
     QComboBox* format_filter_combo_ = nullptr;
-    QLineEdit* model_filter_edit_ = nullptr;
-    QLabel* model_count_label_ = nullptr;
-    QListWidget* model_list_ = nullptr;
     QCheckBox* auto_assemble_check_ = nullptr;
+    ResourceBrowserWidget* model_browser_ = nullptr;
 
     // 3D-вьюпорт и таймлайн (центр)
     ModelViewportWidget* viewport_ = nullptr;

@@ -17,6 +17,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QMenu>
 #include <QMessageBox>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -52,6 +53,12 @@ const char* SlotShortName(ModelSlot s) noexcept {
     case ModelSlot::Count:
     default:                 return "?";
     }
+}
+
+std::filesystem::path Utf8ToPath(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
 }
 
 } // namespace
@@ -109,14 +116,22 @@ void ModelStudioWidget::BuildUi() {
     auto* main_splitter = new QSplitter(Qt::Horizontal, this);
     root_layout->addWidget(main_splitter, 1);
 
-    // === 1. ЛЕВАЯ ПАНЕЛЬ: браузер моделей VFS ===
+    // === 1. ЛЕВАЯ ПАНЕЛЬ: единый браузер моделей VFS (дерево папок по умолчанию) ===
     auto* left_panel = new QWidget(main_splitter);
     auto* left_layout = new QVBoxLayout(left_panel);
     left_layout->setContentsMargins(6, 6, 6, 6);
     left_layout->setSpacing(4);
 
-    auto* filter_row = new QHBoxLayout();
-    format_filter_combo_ = new QComboBox(left_panel);
+    model_browser_ = new ResourceBrowserWidget(left_panel);
+    ResourceBrowserCapabilities browser_caps;
+    browser_caps.allow_reveal_in_explorer = true;
+    browser_caps.show_source_badge = true;
+    browser_caps.file_noun = "Model";
+    browser_caps.count_prefix = "Models";
+    model_browser_->SetCapabilities(browser_caps);
+    model_browser_->SetFilterPlaceholder("Filter models (sarge, infantryss, marine...)");
+
+    format_filter_combo_ = new QComboBox(model_browser_);
     format_filter_combo_->addItem("All", "");
     format_filter_combo_->addItem("MD2", ".md2");
     format_filter_combo_->addItem("MD3", ".md3");
@@ -126,29 +141,16 @@ void ModelStudioWidget::BuildUi() {
     format_filter_combo_->addItem("IQM", ".iqm");
     format_filter_combo_->addItem("glTF/GLB", "gltf");
     format_filter_combo_->addItem("FBX/OBJ", "fbxobj");
-    format_filter_combo_->setFixedWidth(104);
-    filter_row->addWidget(format_filter_combo_);
+    format_filter_combo_->setFixedWidth(96);
+    model_browser_->AddTopFilterWidget(format_filter_combo_);
 
-    model_filter_edit_ = new QLineEdit(left_panel);
-    model_filter_edit_->setPlaceholderText("Filter models (sarge, infantryss, marine...)");
-    model_filter_edit_->setClearButtonEnabled(true);
-    filter_row->addWidget(model_filter_edit_, 1);
-    left_layout->addLayout(filter_row);
-
-    auto* count_row = new QHBoxLayout();
-    model_count_label_ = new QLabel("Models: 0", left_panel);
-    count_row->addWidget(model_count_label_, 1);
-
-    auto_assemble_check_ = new QCheckBox("Auto-Assemble", left_panel);
+    auto_assemble_check_ = new QCheckBox("Auto-Assemble", model_browser_);
     auto_assemble_check_->setChecked(true);
     auto_assemble_check_->setToolTip(
         "Automatically assemble Q3 (lower+upper+head), Q4 (body+def_head) and RTCW (body.mds+head.mdc)");
-    count_row->addWidget(auto_assemble_check_);
-    left_layout->addLayout(count_row);
+    model_browser_->AddCountBarWidget(auto_assemble_check_);
 
-    model_list_ = new QListWidget(left_panel);
-    model_list_->setUniformItemSizes(true);
-    left_layout->addWidget(model_list_, 1);
+    left_layout->addWidget(model_browser_, 1);
 
     auto* open_row = new QHBoxLayout();
     auto* open_primary_btn = new QPushButton("Open Selected", left_panel);
@@ -504,14 +506,29 @@ void ModelStudioWidget::BuildUi() {
     connect(format_filter_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         PopulateModelList();
     });
-    connect(model_filter_edit_, &QLineEdit::textChanged, this, [this](const QString&) {
-        PopulateModelList();
-    });
-    connect(model_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
-        if (item) {
-            OpenModel(item->data(Qt::UserRole).toString().toStdString());
+    connect(model_browser_, &ResourceBrowserWidget::itemActivated, this, [this](const QString& vpath) {
+        if (!vpath.isEmpty()) {
+            OpenModel(vpath.toStdString());
         }
     });
+    connect(model_browser_, &ResourceBrowserWidget::customContextMenuRequested,
+            this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
+                if (is_empty || is_folder || id.isEmpty()) return;
+                const std::string vpath = id.toStdString();
+                menu->addSeparator();
+                QAction* act_upper = menu->addAction("Attach as Upper (tag_torso)");
+                QAction* act_head  = menu->addAction("Attach as Head (tag_head)");
+                QAction* act_wep   = menu->addAction("Attach as Weapon (tag_weapon)");
+                connect(act_upper, &QAction::triggered, this, [this, vpath]() {
+                    LoadModelIntoSlot(ModelSlot::Upper, vpath, false);
+                });
+                connect(act_head, &QAction::triggered, this, [this, vpath]() {
+                    LoadModelIntoSlot(ModelSlot::Head, vpath, false);
+                });
+                connect(act_wep, &QAction::triggered, this, [this, vpath]() {
+                    LoadModelIntoSlot(ModelSlot::Weapon, vpath, false);
+                });
+            });
 
     connect(open_primary_btn, &QPushButton::clicked, this, [this]() {
         if (const auto path = SelectedBrowserModelPath(); !path.empty()) {
@@ -644,6 +661,9 @@ void ModelStudioWidget::SetVfs(
     RebuildMarkersTable();
 
     all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
+    if (model_browser_) {
+        model_browser_->SetActiveId({});
+    }
     PopulateModelList();
     RefreshSlotInfoUi();
     RefreshAnimationControls();
@@ -679,11 +699,16 @@ std::shared_ptr<models::Q4AssemblyResolver> ModelStudioWidget::GetOrCreateQ4Reso
 }
 
 void ModelStudioWidget::PopulateModelList() {
-    model_list_->clear();
-    const QString fmt_filter = format_filter_combo_->currentData().toString();
-    const QString needle = model_filter_edit_->text().trimmed();
+    if (!model_browser_) return;
 
-    int shown = 0;
+    const QString fmt_filter = format_filter_combo_->currentData().toString();
+    const std::filesystem::path ws_root = workspace_output_dir_.empty()
+                                              ? (std::filesystem::current_path() / "overrides")
+                                              : workspace_output_dir_;
+
+    std::vector<ResourceBrowserItem> items;
+    items.reserve(all_models_.size());
+
     for (const auto& entry : all_models_) {
         const std::string& p = entry.virtual_path;
         if (fmt_filter == "gltf") {
@@ -694,27 +719,26 @@ void ModelStudioWidget::PopulateModelList() {
             if (!p.ends_with(fmt_filter.toStdString())) continue;
         }
 
-        const QString qpath = QString::fromStdString(p);
-        const QString qsrc = QString::fromStdString(entry.source_id);
-        if (!needle.isEmpty() &&
-            !qpath.contains(needle, Qt::CaseInsensitive) &&
-            !qsrc.contains(needle, Qt::CaseInsensitive)) {
-            continue;
+        ResourceBrowserItem item;
+        item.id = p;
+        item.tree_path = p;
+        item.source_badge = entry.source_id;
+        item.editable = false;
+        const auto local_file = ws_root / Utf8ToPath(p);
+        if (util::IsExistingRegularFile(local_file)) {
+            item.disk_path = local_file;
         }
-
-        auto* item = new QListWidgetItem(QString("%1  [%2]").arg(qpath, qsrc), model_list_);
-        item->setData(Qt::UserRole, qpath);
-        ++shown;
+        items.push_back(std::move(item));
     }
 
-    model_count_label_->setText(QString("Models: %1 / %2").arg(shown).arg(all_models_.size()));
+    model_browser_->SetResources(std::move(items));
+    if (const auto primary = viewport_->SlotAsset(ModelSlot::Primary)) {
+        model_browser_->SetActiveId(primary->source_virtual_path);
+    }
 }
 
 std::string ModelStudioWidget::SelectedBrowserModelPath() const {
-    if (const auto* item = model_list_->currentItem()) {
-        return item->data(Qt::UserRole).toString().toStdString();
-    }
-    return {};
+    return model_browser_ ? model_browser_->SelectedItemId() : std::string{};
 }
 
 std::string ModelStudioWidget::CurrentSlotSkinPath(ModelSlot slot) const {
@@ -1213,6 +1237,9 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
     }
 
     const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (model_browser_) {
+        model_browser_->SetActiveId(primary ? primary->source_virtual_path : std::string{});
+    }
     if (!primary) {
         model_stats_label_->setText("No model loaded\nDouble-click any model on the left.");
         return;

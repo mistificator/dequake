@@ -8,6 +8,7 @@
 #include "panels/EntityInspectorDock.hpp"
 #include "panels/HistoryDock.hpp"
 #include "panels/ModelStudioWidget.hpp"
+#include "panels/ResourceBrowserWidget.hpp"
 #include "panels/SoundBrowserDock.hpp"
 #include "panels/TexturePatchDock.hpp"
 #include "panels/WorldStateSimDock.hpp"
@@ -24,8 +25,6 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QLabel>
-#include <QLineEdit>
-#include <QListWidget>
 #include <QMainWindow>
 #include <QMenu>
 #include <QStringList>
@@ -64,7 +63,7 @@ private:
 
     std::size_t RefreshAllCatalogs();
     void LoadConfig(const std::filesystem::path& config_path);
-    void PopulateMapList(const QString& filter = {});
+    void PopulateMapList();
 
     void OnActorBaked(const QString& output_root_dir,
                       const QString& actor_id,
@@ -72,7 +71,7 @@ private:
     void OnEditDialogueRequested(const QString& dialogue_id);
     void OnDialogueSaved(const QString& dialogue_id, const QString& saved_path);
 
-    // Упаковка, установка/обновление и запуск мода (Шаг 7)
+    // Упаковка, установка/обновление и запуск мода
     std::filesystem::path EffectiveWorkspaceDir() const;
     bool EnsureDeployTargetConfigured();
     void OpenModPackagerDialog();
@@ -128,8 +127,7 @@ private:
     QMenu* patch_menu_ = nullptr;
     QMenu* mod_menu_ = nullptr;
 
-    QLineEdit* map_filter_edit_ = nullptr;
-    QListWidget* map_list_ = nullptr;
+    ResourceBrowserWidget* map_browser_ = nullptr;
     QAction* hd_action_ = nullptr;
     QAction* crosshair_action_ = nullptr;
     QAction* pick_walls_action_ = nullptr;

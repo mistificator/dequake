@@ -291,17 +291,20 @@ std::string_view DialogueEngine::ActionTypeName(DialogueActionType type) noexcep
 std::filesystem::path DialogueEngine::FindDialogueFile(
     std::string_view dialogue_id,
     const std::vector<std::filesystem::path>& search_dirs) {
-    const std::string slug = util::ToLowerTrimmed(dialogue_id);
-    if (slug.empty()) {
+    const std::string slug = util::NormalizeVirtualPath(dialogue_id);
+    if (slug.empty() || slug.find("..") != std::string::npos) {
         return {};
     }
+
+    const std::filesystem::path rel_dlg = util::PathFromUtf8(slug + DEQ_DIALOGUE_FILE_SUFFIX);
+    const std::filesystem::path rel_json = util::PathFromUtf8(slug + ".json");
 
     for (const auto& dir : search_dirs) {
         if (dir.empty()) continue;
         const std::filesystem::path cands[] = {
-            dir / DEQ_DIALOGUES_DIR / (slug + DEQ_DIALOGUE_FILE_SUFFIX),
-            dir / DEQ_DIALOGUES_DIR / (slug + ".json"),
-            dir / (slug + DEQ_DIALOGUE_FILE_SUFFIX)
+            dir / DEQ_DIALOGUES_DIR / rel_dlg,
+            dir / DEQ_DIALOGUES_DIR / rel_json,
+            dir / rel_dlg
         };
         for (const auto& p : cands) {
             if (util::IsExistingRegularFile(p)) {

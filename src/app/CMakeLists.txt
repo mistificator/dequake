@@ -48,6 +48,10 @@ add_executable(dequake_studio
     panels/DialogueEditorWidget.cpp
     panels/ModPackagerDialog.hpp
     panels/ModPackagerDialog.cpp
+    panels/ResourceBrowserWidget.hpp
+    panels/ResourceBrowserWidget.cpp
+    panels/DialogueNodeEditorPanel.hpp
+    panels/DialogueNodeEditorPanel.cpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc
 )
 
