@@ -38,11 +38,11 @@ bool IsAuxiliarySkinTextureStem(std::string_view stem, bool allow_weapon_stems) 
         return false;
     }
 
-    static constexpr std::array<std::string_view, 19> kAuxSuffixes = {
+    static constexpr std::array<std::string_view, 21> kAuxSuffixes = {
         "_bump", "_norm", "_normal", "_nrm",
         "_rough", "_roughness", "_metal", "_metallic",
         "_glow", "_light", "_emissive", "_spec", "_specular",
-        "_local", "_height", "_ao", "_orm", "_n", "_m"
+        "_local", "_height", "_ao", "_orm", "_mask", "_n", "_m", "_s"
     };
     for (const auto suf : kAuxSuffixes) {
         if (stem.ends_with(suf)) {
@@ -59,7 +59,7 @@ int TextureFormatPriority(std::string_view virtual_path) noexcept {
     const std::string lower = util::ToLowerAscii(virtual_path);
     if (lower.ends_with(".png")) return 5;
     if (lower.ends_with(".tga")) return 4;
-    if (lower.ends_with(".jpg")) return 3;
+    if (lower.ends_with(".jpg") || lower.ends_with(".jpeg")) return 3;
     if (lower.ends_with(".dds")) return 2;
     if (lower.ends_with(".pcx")) return 1;
     return 0;
@@ -74,6 +74,20 @@ std::string ParentDirectoryOfDir(std::string_view dir_with_slash) {
         trimmed.remove_suffix(1U);
     }
     return util::ParentDir(trimmed);
+}
+
+// Убирает суффикс _d (который Assimp дописывает к шейдерам MD5) и служебные расширения вроде .msh
+std::string CleanMd5MaterialStem(std::string_view raw_path_or_name) {
+    std::string s = util::ToLowerAscii(util::FileStem(raw_path_or_name));
+    if (s.size() > 2U && s.ends_with("_d")) {
+        s.resize(s.size() - 2U);
+    }
+    for (const std::string_view extra : { ".msh", ".pcx", ".png", ".tga", ".jpg", ".dds" }) {
+        if (s.size() > extra.size() && s.ends_with(extra)) {
+            s.resize(s.size() - extra.size());
+        }
+    }
+    return s;
 }
 
 void TryAssignFallbackMd2Skin(const vfs::VirtualFileSystem& vfs, ModelAsset& asset) {
@@ -111,16 +125,25 @@ bool HasDirectTextureInVfs(
         const std::string stem = (dot != std::string::npos && (slash == std::string::npos || dot > slash))
                                      ? p.substr(0, dot)
                                      : p;
-        for (const std::string_view ext : { ".png", ".tga", ".jpg", ".dds", ".pcx" }) {
+        static constexpr std::array<std::string_view, 5> kExts = { ".png", ".tga", ".jpg", ".dds", ".pcx" };
+        for (const auto ext : kExts) {
             if (vfs.Exists(stem + std::string(ext))) {
                 return true;
+            }
+        }
+        if (stem.size() > 2U && stem.ends_with("_d")) {
+            const std::string no_d = stem.substr(0, stem.size() - 2U);
+            for (const auto ext : kExts) {
+                if (vfs.Exists(no_d + std::string(ext))) {
+                    return true;
+                }
             }
         }
         return false;
     };
 
-    if (exists_with_any_ext(norm)) return true;
     if (!model_dir.empty() && exists_with_any_ext(std::string(model_dir) + norm)) return true;
+    if (exists_with_any_ext(norm)) return true;
     if (!base_prefix.empty() && !norm.starts_with(base_prefix) &&
         exists_with_any_ext(std::string(base_prefix) + norm)) {
         return true;
@@ -135,7 +158,7 @@ std::string FindTextureByStemInDir(
     if (dir.empty() || target_stem.empty()) {
         return {};
     }
-    static constexpr std::array<std::string_view, 5> kExts = { ".png", ".tga", ".jpg", ".dds", ".pcx" };
+    static constexpr std::array<std::string_view, 6> kExts = { ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx" };
     for (const auto ext : kExts) {
         const std::string cand = std::string(dir) + std::string(target_stem) + std::string(ext);
         if (vfs.Exists(cand)) {
@@ -143,6 +166,78 @@ std::string FindTextureByStemInDir(
         }
     }
     return {};
+}
+
+// Собирает diffuse-скины непосредственно в папке dir (без подпапок), отбрасывая _glow/_norm/_bump и т.д.
+std::map<std::string, std::string> CollectDiffuseTexturesInDir(
+    const vfs::VirtualFileSystem& vfs,
+    std::string_view dir,
+    bool allow_weapon_stems) {
+    std::map<std::string, std::string> by_stem;
+    if (dir.empty()) {
+        return by_stem;
+    }
+
+    static constexpr std::array<std::string_view, 6> kExts = { ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx" };
+    for (const auto ext : kExts) {
+        for (const auto& entry : vfs.FindInDirectory(dir, ext, false)) {
+            const std::string stem = util::ToLowerAscii(util::FileStem(entry.virtual_path));
+            if (stem.empty() || IsAuxiliarySkinTextureStem(stem, allow_weapon_stems)) {
+                continue;
+            }
+            const auto it = by_stem.find(stem);
+            if (it == by_stem.end() ||
+                TextureFormatPriority(entry.virtual_path) > TextureFormatPriority(it->second)) {
+                by_stem[stem] = entry.virtual_path;
+            }
+        }
+    }
+    return by_stem;
+}
+
+std::string PickBestDiffuseFromMap(
+    const std::map<std::string, std::string>& by_stem,
+    const std::vector<std::string>& preferred_stems) {
+    if (by_stem.empty()) {
+        return {};
+    }
+
+    for (const auto& pref : preferred_stems) {
+        if (pref.empty()) continue;
+        if (const auto it = by_stem.find(pref); it != by_stem.end()) {
+            return it->second;
+        }
+    }
+
+    std::string best_path;
+    int best_score = -100000;
+    for (const auto& [stem, vpath] : by_stem) {
+        int score = TextureFormatPriority(vpath) * 10;
+        if (stem == "skin") {
+            score += 500;
+        } else if (stem == "skin1" || stem == "skin0") {
+            score += 450;
+        } else if (stem == "i_skin") {
+            score += 420;
+        } else if (stem.starts_with("skin")) {
+            score += 350;
+        } else if (stem == "tris") {
+            score += 200;
+        }
+
+        if (stem.find("pain") != std::string::npos ||
+            stem.find("dmg") != std::string::npos ||
+            stem.find("damage") != std::string::npos ||
+            stem.find("dead") != std::string::npos) {
+            score -= 250;
+        }
+
+        if (score > best_score || (score == best_score && vpath < best_path)) {
+            best_score = score;
+            best_path = vpath;
+        }
+    }
+    return best_path;
 }
 
 glm::vec3 SampleVecKeys(const std::vector<VecKey>& keys, double t) noexcept {
@@ -315,6 +410,7 @@ void ApplyQ2RemasterMd5Fixups(
     }
 
     const std::string stem = util::FileStem(norm);
+    const bool is_weapon = (stem == "weapon" || stem.starts_with("w_") || stem.starts_with("a_"));
     const std::string prefix = options.base_prefix.empty()
                                    ? vfs.FindMountPrefix(norm)
                                    : util::EnsureTrailingSlash(options.base_prefix);
@@ -339,46 +435,91 @@ void ApplyQ2RemasterMd5Fixups(
         } catch (...) {}
     }
 
-    std::string fallback_skin;
+    std::string companion_skin_raw;
+    std::string companion_skin_stem;
     if (companion_md2 && !companion_md2->materials.empty() &&
         !companion_md2->materials[0].diffuse_texture_path.empty()) {
-        fallback_skin = companion_md2->materials[0].diffuse_texture_path;
+        companion_skin_raw = companion_md2->materials[0].diffuse_texture_path;
+        companion_skin_stem = util::ToLowerAscii(util::FileStem(companion_skin_raw));
     }
 
-    if (fallback_skin.empty()) {
-        const bool is_weapon = (stem == "weapon" || stem.starts_with("w_") || stem.starts_with("a_"));
-        if (is_weapon) {
-            fallback_skin = FindTextureByStemInDir(vfs, parent_dir, stem);
-            if (fallback_skin.empty()) {
-                fallback_skin = FindTextureByStemInDir(vfs, parent_dir, "weapon");
+    // 1. В Quake II Remastered переработанные MD5-монстры хранят свои переразвёрнутые .png
+    // прямо в папке .../md5/ (напр. boss1/md5/skin.png 512x1024). Они ВСЕГДА имеют приоритет
+    // над старыми .pcx из родительской папки ../!
+    const auto local_md5_skins = CollectDiffuseTexturesInDir(vfs, dir, is_weapon);
+    const bool has_local_md5_skins = !local_md5_skins.empty();
+
+    std::string parent_fallback_skin;
+    if (!has_local_md5_skins) {
+        if (!companion_skin_stem.empty()) {
+            parent_fallback_skin = FindTextureByStemInDir(vfs, parent_dir, companion_skin_stem);
+        }
+        if (parent_fallback_skin.empty() && !companion_skin_raw.empty()) {
+            parent_fallback_skin = companion_skin_raw;
+        }
+        if (parent_fallback_skin.empty()) {
+            if (is_weapon) {
+                parent_fallback_skin = FindTextureByStemInDir(vfs, parent_dir, stem);
+                if (parent_fallback_skin.empty()) {
+                    parent_fallback_skin = FindTextureByStemInDir(vfs, parent_dir, "weapon");
+                }
+            }
+            if (parent_fallback_skin.empty()) {
+                parent_fallback_skin = PlayerModelCatalog::FindSkinTexturePath(vfs, parent_dir + "tris.md2");
             }
         }
-        if (fallback_skin.empty()) {
-            fallback_skin = PlayerModelCatalog::FindSkinTexturePath(vfs, parent_dir + "tris.md2");
-        }
     }
 
-    if (!fallback_skin.empty()) {
-        for (auto& mat : asset.materials) {
-            const std::string lower_name = util::ToLowerAscii(mat.name);
-            const std::string lower_tex = util::ToLowerAscii(mat.diffuse_texture_path);
-            if (textures::Q4MaterialTable::IsKnownInvisibleName(lower_name) ||
-                textures::Q4MaterialTable::IsKnownInvisibleName(lower_tex)) {
+    for (auto& mat : asset.materials) {
+        const std::string lower_name = util::ToLowerAscii(mat.name);
+        const std::string lower_tex = util::ToLowerAscii(mat.diffuse_texture_path);
+        if (textures::Q4MaterialTable::IsKnownInvisibleName(lower_name) ||
+            textures::Q4MaterialTable::IsKnownInvisibleName(lower_tex)) {
+            continue;
+        }
+
+        const std::string stem_from_tex = CleanMd5MaterialStem(mat.diffuse_texture_path);
+        const std::string stem_from_name = CleanMd5MaterialStem(mat.name);
+
+        // Приоритет А: точное совпадение в самой папке .../md5/
+        if (const std::string hit_dir = FindTextureByStemInDir(vfs, dir, stem_from_tex); !hit_dir.empty()) {
+            mat.diffuse_texture_path = hit_dir;
+            continue;
+        }
+        if (stem_from_name != stem_from_tex) {
+            if (const std::string hit_dir = FindTextureByStemInDir(vfs, dir, stem_from_name); !hit_dir.empty()) {
+                mat.diffuse_texture_path = hit_dir;
                 continue;
             }
-            if (HasDirectTextureInVfs(vfs, prefix, dir, mat.diffuse_texture_path)) {
+        }
+
+        // Приоритет Б: в .../md5/ есть собственные текстуры (напр. skin.png при shader "skin_1.msh")
+        if (has_local_md5_skins) {
+            const std::string best_local = PickBestDiffuseFromMap(
+                local_md5_skins, { stem_from_tex, stem_from_name, companion_skin_stem, stem });
+            if (!best_local.empty()) {
+                mat.diffuse_texture_path = best_local;
                 continue;
             }
+        }
 
-            std::string stem_try = util::ToLowerAscii(util::FileStem(mat.diffuse_texture_path));
-            if (stem_try.size() > 2U && stem_try.ends_with("_d")) {
-                stem_try.resize(stem_try.size() - 2U);
-            }
-            const std::string direct_hit = FindTextureByStemInDir(vfs, parent_dir, stem_try);
-            mat.diffuse_texture_path = !direct_hit.empty() ? direct_hit : fallback_skin;
+        // Приоритет В: собственных текстур в md5/ нет (напр. players/male/md5/) — берём из ../
+        if (HasDirectTextureInVfs(vfs, prefix, dir, mat.diffuse_texture_path)) {
+            continue;
+        }
+
+        std::string hit_parent = FindTextureByStemInDir(vfs, parent_dir, stem_from_tex);
+        if (hit_parent.empty() && stem_from_name != stem_from_tex) {
+            hit_parent = FindTextureByStemInDir(vfs, parent_dir, stem_from_name);
+        }
+        if (!hit_parent.empty()) {
+            mat.diffuse_texture_path = hit_parent;
+        } else if (!parent_fallback_skin.empty()) {
+            mat.diffuse_texture_path = parent_fallback_skin;
         }
     }
 
+    // 2. Автоматическая нарезка единого .md5anim на именованные клипы по парному .md2
     if (!options.md5anim_override_path.empty() || asset.animations.size() != 1U) {
         return;
     }
@@ -577,18 +718,6 @@ std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
     const bool is_weapon_model = (fname == "weapon.md2" || fname.starts_with("w_") || fname.starts_with("a_"));
     const std::string dir = util::ParentDir(norm);
 
-    std::vector<std::string> scan_dirs;
-    if (!dir.empty()) {
-        scan_dirs.push_back(dir);
-    }
-
-    if (asset.format == ModelFormat::Md5 && (dir == "md5/" || dir.ends_with("/md5/"))) {
-        const std::string parent = ParentDirectoryOfDir(dir);
-        if (!parent.empty()) {
-            scan_dirs.push_back(parent);
-        }
-    }
-
     std::map<std::string, Q3SkinOption> by_stem;
 
     auto offer_texture = [&](const std::string& tex_vpath, bool from_builtin) {
@@ -611,12 +740,28 @@ std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
         }
     };
 
-    static constexpr std::array<std::string_view, 5> kExts = { ".png", ".tga", ".jpg", ".dds", ".pcx" };
-    for (const auto& sdir : scan_dirs) {
+    auto scan_dir_into_map = [&](const std::string& sdir) {
+        static constexpr std::array<std::string_view, 6> kExts = { ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx" };
         for (const auto ext : kExts) {
             for (const auto& entry : vfs.FindInDirectory(sdir, ext, false)) {
                 offer_texture(entry.virtual_path, false);
             }
+        }
+    };
+
+    if (!dir.empty()) {
+        scan_dir_into_map(dir);
+    }
+
+    // Если это MD5 в подпапке .../md5/, но собственных текстур там нет (как у players/male/md5/),
+    // подтягиваем скины из родительской папки ../.
+    // Если же в .../md5/ есть свои переразвёрнутые .png (boss1, tank и т.д.), старые .pcx из ../ не подмешиваем.
+    if (asset.format == ModelFormat::Md5 &&
+        (dir == "md5/" || dir.ends_with("/md5/")) &&
+        by_stem.empty()) {
+        const std::string parent = ParentDirectoryOfDir(dir);
+        if (!parent.empty()) {
+            scan_dir_into_map(parent);
         }
     }
 

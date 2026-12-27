@@ -433,6 +433,8 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
         }
     };
 
+    const bool in_md5_dir = (dir_norm == "md5/" || dir_norm.ends_with("/md5/"));
+
     auto expand_one_stem = [&](const std::string& raw_stem) {
         const std::string collapsed = CollapseDotSegments(raw_stem);
         if (collapsed.empty()) {
@@ -441,7 +443,22 @@ std::optional<RgbaImage> TextureLoader::LoadAssetTexture(
 
         const std::string fname = FileNameOnly(collapsed);
 
-        if (prefer_hd) {
+        if (in_md5_dir) {
+            // Для моделей в .../md5/ приоритет у собственных текстур рядом с .md5mesh,
+            // чтобы HD-паки для классических .md2 не подменяли переразвёрнутую текстуру MD5
+            if (collapsed.starts_with(dir_norm)) {
+                push_stem(collapsed);
+            }
+            push_stem(dir_norm + fname);
+            push_stem(dir_norm + raw_stem);
+            push_stem(collapsed);
+            if (!mod_root.empty() && !collapsed.starts_with(mod_root)) {
+                push_stem(mod_root + collapsed);
+            }
+            if (!prefix_.empty() && !collapsed.starts_with(prefix_)) {
+                push_stem(prefix_ + collapsed);
+            }
+        } else if (prefer_hd) {
             push_stem(collapsed);
             if (!dir_norm.empty()) {
                 push_stem(dir_norm + fname);
