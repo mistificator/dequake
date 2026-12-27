@@ -196,7 +196,12 @@ void ApplyDialogueEffects(int player_idx, int npc_idx, const DequakeDialogueEffe
         }
         if (ne.has_skinnum) {
             slot.skinnum = ne.skinnum;
-            if (s.ops.set_edict_model) s.ops.set_edict_model(target_idx, 0, 0, 1, ne.skinnum, 0, 0);
+            if (slot.player_skin[0] == '\0') {
+                slot.locked_skinnum = ne.skinnum;
+                if (s.ops.set_edict_model) {
+                    s.ops.set_edict_model(target_idx, 0, 0, 1, ne.skinnum, 0, 0);
+                }
+            }
         }
         if (ne.has_next_node) {
             CopyTruncated(slot.dialogue_node, sizeof(slot.dialogue_node), ne.next_node);

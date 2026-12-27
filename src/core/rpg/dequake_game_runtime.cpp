@@ -37,20 +37,21 @@ bool HasPicAssetOnDisk(const std::vector<std::filesystem::path>& dirs, std::stri
     return false;
 }
 
-void ApplyPlayerSkinToEdict(int idx, const char* player_skin) {
-    auto& s = State();
-    if (!player_skin || player_skin[0] == '\0' || !s.ops.set_edict_model) return;
+int ApplyPlayerSkinToEdict(int idx, const char* player_skin) {
+    auto& st = State();
+    if (!player_skin || player_skin[0] == '\0' || !st.ops.set_edict_model) return -1;
     int cs_idx = 0;
-    char cs_val[DEQ_CONFIGSTRING_BUF_SIZE]{};
+    char cs_val[160]{};
     int is_new = 0;
     const int skin_slot = dequake_skin_pool_acquire(
-        &s.skin_pool, player_skin, &cs_idx, cs_val, sizeof(cs_val), &is_new);
+        &st.skin_pool, player_skin, &cs_idx, cs_val, sizeof(cs_val), &is_new);
     if (skin_slot >= 0) {
-        if (is_new && s.ops.set_configstring) {
-            s.ops.set_configstring(cs_idx, cs_val);
+        if (is_new && st.ops.set_configstring) {
+            st.ops.set_configstring(cs_idx, cs_val);
         }
-        s.ops.set_edict_model(idx, 1, DEQ_PLAYER_MODEL_INDEX, 1, skin_slot, 0, 0);
+        st.ops.set_edict_model(idx, 1, 255, 1, skin_slot, 0, 0);
     }
+    return skin_slot;
 }
 
 bool TryWalkmoveAngles(int idx, float move_yaw, float move_dist, bool wide_search) {
@@ -347,23 +348,33 @@ void RefreshNpcDisplayName(NpcRuntimeSlot& slot) {
 }
 
 void ApplyVisualsToSlot(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info) {
-    auto& ops = State().ops;
-    if (slot.custom_model[0] != '\0' && ops.modelindex && ops.set_edict_model) {
-        const int midx = ops.modelindex(slot.custom_model);
+    auto& st = State();
+    slot.locked_modelindex = 0;
+    slot.locked_skinnum = -1;
+
+    if (slot.custom_model[0] != '\0' && st.ops.modelindex && st.ops.set_edict_model) {
+        const int midx = st.ops.modelindex(slot.custom_model);
         if (midx > 0) {
-            ops.set_edict_model(idx, 1, midx, 1, slot.skinnum, 0, 0);
+            st.ops.set_edict_model(idx, 1, midx, 1, slot.skinnum, 0, 0);
+            slot.locked_modelindex = midx;
+            slot.locked_skinnum = slot.skinnum;
         }
     } else if (slot.player_skin[0] != '\0') {
-        ApplyPlayerSkinToEdict(idx, slot.player_skin);
-    } else if (slot.skinnum > 0 && ops.set_edict_model) {
-        ops.set_edict_model(idx, 0, 0, 1, slot.skinnum, 0, 0);
+        const int skin_slot = ApplyPlayerSkinToEdict(idx, slot.player_skin);
+        if (skin_slot >= 0) {
+            slot.locked_modelindex = 255;
+            slot.locked_skinnum = skin_slot;
+        }
+    } else if (slot.skinnum > 0 && st.ops.set_edict_model) {
+        st.ops.set_edict_model(idx, 0, 0, 1, slot.skinnum, 0, 0);
+        slot.locked_skinnum = slot.skinnum;
     }
 
-    if (slot.model2[0] != '\0' && ops.modelindex && ops.set_edict_model) {
-        const int m2 = ops.modelindex(slot.model2);
-        ops.set_edict_model(idx, 0, 0, 0, 0, 1, m2);
-    } else if (slot.has_anim_layout && ops.set_edict_model) {
-        ops.set_edict_model(idx, 0, 0, 0, 0, 1, 0);
+    if (slot.model2[0] != '\0' && st.ops.modelindex && st.ops.set_edict_model) {
+        const int m2 = st.ops.modelindex(slot.model2);
+        st.ops.set_edict_model(idx, 0, 0, 0, 0, 1, m2);
+    } else if (slot.has_anim_layout && st.ops.set_edict_model) {
+        st.ops.set_edict_model(idx, 0, 0, 0, 0, 1, 0);
     }
 
     if (slot.has_anim_layout) {
@@ -374,7 +385,7 @@ void ApplyVisualsToSlot(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& i
             &slot.anim, static_cast<uint32_t>(idx), info.frame, info.health, info.origin);
     }
 
-    if (ops.linkentity) ops.linkentity(idx);
+    if (st.ops.linkentity) st.ops.linkentity(idx);
 }
 
 void ApplyDispositionToEdict(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info) {
@@ -1035,6 +1046,18 @@ void dequake_rt_on_run_frame_post(int main_loop) {
         if (!s.ops.get_edict_info || !s.ops.get_edict_info(i, &info) || !info.inuse) {
             slot.active = false;
             continue;
+        }
+
+        // Защита от actor_setskin / actor_pain / actor_die:
+        // движок сбрасывает s.skinnum в 0 или 1 при получении урона, что ломает CS_PLAYERSKINS и мультискины
+        const bool fix_model = (slot.locked_modelindex > 0 && info.modelindex != slot.locked_modelindex);
+        const bool fix_skin  = (slot.locked_skinnum >= 0 && info.skinnum != slot.locked_skinnum);
+        if ((fix_model || fix_skin) && s.ops.set_edict_model) {
+            s.ops.set_edict_model(
+                i,
+                fix_model ? 1 : 0, slot.locked_modelindex,
+                fix_skin  ? 1 : 0, slot.locked_skinnum,
+                0, 0);
         }
 
         if (info.dead && !slot.ai.downed) {

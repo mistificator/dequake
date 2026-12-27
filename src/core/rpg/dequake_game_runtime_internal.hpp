@@ -39,6 +39,9 @@ struct NpcRuntimeSlot {
     char model2[128]{};
     int32_t skinnum = 0;
 
+    int locked_modelindex = 0; // > 0: удерживать s.modelindex (255 для players/* или midx запечённой модели)
+    int locked_skinnum = -1;   // >= 0: удерживать s.skinnum (слот CS_PLAYERSKINS или индекс скина .md2)
+
     DequakeActorAnimLayout anim_layout{};
     bool has_anim_layout = false;
     DequakeActorAnim anim{};
