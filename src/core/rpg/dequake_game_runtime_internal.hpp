@@ -84,6 +84,7 @@ struct RuntimeState {
     std::vector<NpcRuntimeSlot> npc_slots;
     std::vector<BanterZoneRuntime> banter_zones;
     std::array<PlayerUiState, DEQ_MAX_DIALOGUE_CLIENTS> player_ui{};
+    rpg::PlayerBreadcrumbTrail player_trail;
     rpg::HeroCreatorUi hero_ui;
     rpg::HudProfileManager hud_mgr;
     rpg::DebugSocketServer debug_server;

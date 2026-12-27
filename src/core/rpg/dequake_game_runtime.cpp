@@ -38,112 +38,163 @@ bool HasPicAssetOnDisk(const std::vector<std::filesystem::path>& dirs, std::stri
 }
 
 int ApplyPlayerSkinToEdict(int idx, const char* player_skin) {
-    auto& st = State();
-    if (!player_skin || player_skin[0] == '\0' || !st.ops.set_edict_model) return -1;
+    auto& s = State();
+    if (!player_skin || player_skin[0] == '\0' || !s.ops.set_edict_model) return -1;
     int cs_idx = 0;
-    char cs_val[160]{};
+    char cs_val[DEQ_CONFIGSTRING_BUF_SIZE]{};
     int is_new = 0;
     const int skin_slot = dequake_skin_pool_acquire(
-        &st.skin_pool, player_skin, &cs_idx, cs_val, sizeof(cs_val), &is_new);
+        &s.skin_pool, player_skin, &cs_idx, cs_val, sizeof(cs_val), &is_new);
     if (skin_slot >= 0) {
-        if (is_new && st.ops.set_configstring) {
-            st.ops.set_configstring(cs_idx, cs_val);
+        if (is_new && s.ops.set_configstring) {
+            s.ops.set_configstring(cs_idx, cs_val);
         }
-        st.ops.set_edict_model(idx, 1, 255, 1, skin_slot, 0, 0);
+        s.ops.set_edict_model(idx, 1, DEQ_PLAYER_MODEL_INDEX, 1, skin_slot, 0, 0);
     }
     return skin_slot;
 }
 
-bool TryWalkmoveAngles(int idx, float move_yaw, float move_dist, bool wide_search) {
-    auto& ops = State().ops;
+bool BridgeCanWalkDirect(int npc_idx, const float target[3], int crouched) {
+    const auto& ops = State().ops;
+    return (ops.can_walk_direct && target) ? (ops.can_walk_direct(npc_idx, target, crouched) != 0) : true;
+}
+
+bool BridgeIsStepClear(int npc_idx, float yaw_deg, float dist, int crouched) {
+    const auto& ops = State().ops;
+    return ops.is_step_clear ? (ops.is_step_clear(npc_idx, yaw_deg, dist, crouched) != 0) : true;
+}
+
+void ApplyTurnTowardsYaw(int idx, float target_yaw, float max_turn_deg) {
+    const auto& ops = State().ops;
+    if (ops.set_edict_yaw) {
+        ops.set_edict_yaw(idx, target_yaw, max_turn_deg);
+    } else if (ops.face_yaw) {
+        ops.face_yaw(idx, target_yaw);
+    }
+}
+
+bool TryWalkmoveAngles(int idx, float move_yaw, float move_dist, bool wide_search, float& out_used_yaw) {
+    const auto& ops = State().ops;
     if (!ops.walkmove_edict) return false;
     if (ops.walkmove_edict(idx, move_yaw, move_dist)) {
+        out_used_yaw = move_yaw;
         return true;
     }
-    if (ops.walkmove_edict(idx, move_yaw + 35.0f, move_dist) ||
-        ops.walkmove_edict(idx, move_yaw - 35.0f, move_dist)) {
+    if (ops.walkmove_edict(idx, move_yaw + 30.0f, move_dist)) {
+        out_used_yaw = move_yaw + 30.0f;
+        return true;
+    }
+    if (ops.walkmove_edict(idx, move_yaw - 30.0f, move_dist)) {
+        out_used_yaw = move_yaw - 30.0f;
         return true;
     }
     if (wide_search) {
-        if (ops.walkmove_edict(idx, move_yaw + 70.0f, move_dist) ||
-            ops.walkmove_edict(idx, move_yaw - 70.0f, move_dist)) {
+        if (ops.walkmove_edict(idx, move_yaw + 65.0f, move_dist)) {
+            out_used_yaw = move_yaw + 65.0f;
+            return true;
+        }
+        if (ops.walkmove_edict(idx, move_yaw - 65.0f, move_dist)) {
+            out_used_yaw = move_yaw - 65.0f;
             return true;
         }
     }
     return false;
 }
 
-// Навигация напарника: обход препятствий, приседание под низкими проходами и прыжок через уступы/ямы
-void ExecuteCompanionMoveStep(
+// Выполняет шаг напарника без слепых приседаний/прыжков (ими явно управляет CompanionAi)
+bool ExecuteCompanionMoveStep(
     int idx,
     NpcRuntimeSlot& slot,
     const DequakeEdictInfo& info,
     const rpg::CompanionTickActions& act,
-    bool player_crouching,
-    float dist_to_player) {
-    auto& ops = State().ops;
+    bool /*player_crouching*/,
+    float /*dist_to_player*/,
+    float& out_used_yaw) {
+    (void)info;
+    out_used_yaw = act.move_yaw;
+    const bool moved = TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true, out_used_yaw);
+    if (moved && slot.ai.crouching) {
+        slot.crouch_moving_ticks = 4;
+    }
+    return moved;
+}
 
-    if (!act.allow_crouch_jump) {
-        TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true);
-        return;
+// Проверяет, загораживает ли напарник линию огня в бою или путь бегущего игрока в дверном проёме
+bool IsBlockingPlayer(
+    const DequakeEdictInfo& pinfo,
+    const DequakeEdictInfo& ninfo,
+    bool in_combat) noexcept {
+    const float dx = ninfo.origin[0] - pinfo.origin[0];
+    const float dy = ninfo.origin[1] - pinfo.origin[1];
+    const float dz = std::abs(ninfo.origin[2] - pinfo.origin[2]);
+    if (dz > 56.0f) return false;
+
+    const float dist = std::hypot(dx, dy);
+    if (dist < 14.0f) return false;
+
+    const float rad = pinfo.v_angle[1] * kDegToRad;
+    const float fx = std::cos(rad);
+    const float fy = std::sin(rad);
+    const float dot = (dx * fx + dy * fy) / dist;
+
+    if (in_combat) {
+        return (dist < 200.0f) && (dot > 0.90f);
     }
 
-    // 1. Если напарник уже присел — двигаемся в приседе (и не встаём, пока над головой низкий потолок)
-    if (slot.ai.crouching) {
-        if (TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true)) {
-            slot.crouch_moving_ticks = 4;
-            return;
+    // Вне боя уступаем дорогу только если игрок активно идёт прямо на напарника
+    const float approach_speed = (pinfo.velocity[0] * dx + pinfo.velocity[1] * dy) / dist;
+    return (approach_speed > 85.0f) && (dist < 76.0f) && (dot > 0.82f);
+}
+
+// Вычисляет мягкий вектор разведения, чтобы напарники не слипались друг с другом и с игроком
+bool ComputeSeparationVector(
+    int self_idx,
+    const DequakeEdictInfo& self_info,
+    bool has_player,
+    const DequakeEdictInfo& p1_info,
+    int limit,
+    float out_sep[2]) noexcept {
+    auto& s = State();
+    float sx = 0.0f;
+    float sy = 0.0f;
+
+    auto push_away = [&](const float other[3], float radius, float weight) {
+        const float dx = self_info.origin[0] - other[0];
+        const float dy = self_info.origin[1] - other[1];
+        const float dz = std::abs(self_info.origin[2] - other[2]);
+        if (dz > 64.0f) return;
+        const float d = std::hypot(dx, dy);
+        if (d > 1.0f && d < radius) {
+            const float strength = ((radius - d) / radius) * weight;
+            sx += (dx / d) * strength;
+            sy += (dy / d) * strength;
         }
-        // Застрял в приседе — пробуем встать (если позволяет потолок) и перепрыгнуть уступ
-        if (info.on_ground && slot.ai.jump_cooldown_ms <= 0 && ops.jump_edict) {
-            if (!ops.set_edict_crouch || ops.set_edict_crouch(idx, 0)) {
-                slot.ai.crouching = false;
-                const float dz = act.move_target_z - info.origin[2];
-                const float up_spd = (dz > 20.0f) ? 310.0f : 275.0f;
-                if (ops.jump_edict(idx, act.move_yaw, 195.0f, up_spd)) {
-                    slot.ai.jump_cooldown_ms = 900;
-                }
-            }
-        }
-        return;
+    };
+
+    if (has_player) {
+        push_away(p1_info.origin, 48.0f, 0.9f);
     }
 
-    // 2. Если игрок присел рядом (входит в лаз/грот) — приседаем синхронно
-    if (player_crouching && dist_to_player < 260.0f && ops.set_edict_crouch && ops.set_edict_crouch(idx, 1)) {
-        slot.ai.crouching = true;
-        slot.crouch_hold_ticks = 8;
-        if (TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true)) {
-            slot.crouch_moving_ticks = 4;
-            return;
+    for (int e = 2; e < limit; ++e) {
+        if (e == self_idx) continue;
+        const auto& other_slot = s.npc_slots[static_cast<std::size_t>(e)];
+        if (!other_slot.active || other_slot.ai.downed) continue;
+        DequakeEdictInfo oinfo{};
+        if (s.ops.get_edict_info && s.ops.get_edict_info(e, &oinfo) && oinfo.inuse && !oinfo.dead) {
+            push_away(oinfo.origin, 46.0f, 1.0f);
         }
     }
 
-    // 3. Обычный шаг стоя с обходом углов
-    if (TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true)) {
-        return;
+    const float len = std::hypot(sx, sy);
+    if (len < 0.05f) {
+        out_sep[0] = 0.0f;
+        out_sep[1] = 0.0f;
+        return false;
     }
-
-    // 4. Шаг стоя упёрся — пробуем пригнуться (низкий проход / пролом / грот)
-    if (ops.set_edict_crouch && ops.set_edict_crouch(idx, 1)) {
-        if (TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, false)) {
-            slot.ai.crouching = true;
-            slot.crouch_hold_ticks = 8;
-            slot.crouch_moving_ticks = 4;
-            return;
-        }
-        // Приседание не помогло — возвращаемся в стойку
-        ops.set_edict_crouch(idx, 0);
-    }
-
-    // 5. Всё ещё заблокированы (высокая ступенька / ящик / яма) — выполняем прыжок
-    if (info.on_ground && slot.ai.jump_cooldown_ms <= 0 && ops.jump_edict) {
-        const float dz = act.move_target_z - info.origin[2];
-        const float up_spd = (dz > 20.0f) ? 310.0f : 280.0f;
-        const float fwd_spd = (dist_to_player > 240.0f) ? 215.0f : 185.0f;
-        if (ops.jump_edict(idx, act.move_yaw, fwd_spd, up_spd)) {
-            slot.ai.jump_cooldown_ms = 900;
-        }
-    }
+    const float clamp_scale = (len > 1.0f) ? (1.0f / len) : 1.0f;
+    out_sep[0] = sx * clamp_scale;
+    out_sep[1] = sy * clamp_scale;
+    return true;
 }
 
 void UpdateBanterZones() {
@@ -348,33 +399,33 @@ void RefreshNpcDisplayName(NpcRuntimeSlot& slot) {
 }
 
 void ApplyVisualsToSlot(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info) {
-    auto& st = State();
+    auto& ops = State().ops;
     slot.locked_modelindex = 0;
     slot.locked_skinnum = -1;
 
-    if (slot.custom_model[0] != '\0' && st.ops.modelindex && st.ops.set_edict_model) {
-        const int midx = st.ops.modelindex(slot.custom_model);
+    if (slot.custom_model[0] != '\0' && ops.modelindex && ops.set_edict_model) {
+        const int midx = ops.modelindex(slot.custom_model);
         if (midx > 0) {
-            st.ops.set_edict_model(idx, 1, midx, 1, slot.skinnum, 0, 0);
+            ops.set_edict_model(idx, 1, midx, 1, slot.skinnum, 0, 0);
             slot.locked_modelindex = midx;
             slot.locked_skinnum = slot.skinnum;
         }
     } else if (slot.player_skin[0] != '\0') {
         const int skin_slot = ApplyPlayerSkinToEdict(idx, slot.player_skin);
         if (skin_slot >= 0) {
-            slot.locked_modelindex = 255;
+            slot.locked_modelindex = DEQ_PLAYER_MODEL_INDEX;
             slot.locked_skinnum = skin_slot;
         }
-    } else if (slot.skinnum > 0 && st.ops.set_edict_model) {
-        st.ops.set_edict_model(idx, 0, 0, 1, slot.skinnum, 0, 0);
+    } else if (slot.skinnum > 0 && ops.set_edict_model) {
+        ops.set_edict_model(idx, 0, 0, 1, slot.skinnum, 0, 0);
         slot.locked_skinnum = slot.skinnum;
     }
 
-    if (slot.model2[0] != '\0' && st.ops.modelindex && st.ops.set_edict_model) {
-        const int m2 = st.ops.modelindex(slot.model2);
-        st.ops.set_edict_model(idx, 0, 0, 0, 0, 1, m2);
-    } else if (slot.has_anim_layout && st.ops.set_edict_model) {
-        st.ops.set_edict_model(idx, 0, 0, 0, 0, 1, 0);
+    if (slot.model2[0] != '\0' && ops.modelindex && ops.set_edict_model) {
+        const int m2 = ops.modelindex(slot.model2);
+        ops.set_edict_model(idx, 0, 0, 0, 0, 1, m2);
+    } else if (slot.has_anim_layout && ops.set_edict_model) {
+        ops.set_edict_model(idx, 0, 0, 0, 0, 1, 0);
     }
 
     if (slot.has_anim_layout) {
@@ -385,7 +436,7 @@ void ApplyVisualsToSlot(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& i
             &slot.anim, static_cast<uint32_t>(idx), info.frame, info.health, info.origin);
     }
 
-    if (st.ops.linkentity) st.ops.linkentity(idx);
+    if (ops.linkentity) ops.linkentity(idx);
 }
 
 void ApplyDispositionToEdict(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info) {
@@ -501,6 +552,7 @@ void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot, const char* preferred_i
     slot.ai.ai_flags |= DEQ_AI_FLAG_COMPANION_PRESET;
     slot.ai.in_squad = true;
     slot.ai.squad_order = DEQUAKE_SQUAD_FOLLOW;
+    slot.ai.trail_cursor_seq = 0;
 
     DequakeEdictInfo info{};
     if (ops.get_edict_info && ops.get_edict_info(idx, &info) && info.inuse) {
@@ -631,6 +683,7 @@ void dequake_rt_on_init(void) {
     s.npc_slots.clear();
     s.banter_zones.clear();
     s.player_ui = {};
+    s.player_trail.Clear();
     s.hero_ui.Close();
     s.hud_mgr.Reset();
     s.world_frozen = false;
@@ -658,6 +711,7 @@ void dequake_rt_on_shutdown(void) {
     s.debug_server.Stop();
     s.npc_slots.clear();
     s.banter_zones.clear();
+    s.player_trail.Clear();
     s.hero_ui.Close();
     dequake_dlg_reset_all();
     s.world_frozen = false;
@@ -681,6 +735,7 @@ int dequake_rt_prepare_spawn(const char* mapname, const char* entstring, Dequake
     s.npc_slots.clear();
     s.banter_zones.clear();
     s.player_ui = {};
+    s.player_trail.Clear();
     s.hero_ui.Close();
     s.world_frozen = false;
     s.squad_spawned_this_map = false;
@@ -858,6 +913,7 @@ void dequake_rt_on_read_level_post(int loaded) {
     auto& s = State();
     if (!s.attached) return;
     s.npc_slots.clear();
+    s.player_trail.Clear();
     s.world_frozen = false;
     s.squad_spawned_this_map = true;
     dequake_dlg_reset_all();
@@ -1008,12 +1064,12 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                         ++slot.anim.frame;
                     }
                 }
-                if (has_p1_frozen && s.ops.face_yaw) {
+                if (has_p1_frozen) {
                     DequakeEdictInfo ninfo{};
                     if (s.ops.get_edict_info(i, &ninfo) && ninfo.inuse && !ninfo.dead) {
                         const float yaw = std::atan2(p1.origin[1] - ninfo.origin[1],
                                                      p1.origin[0] - ninfo.origin[0]) * kRadToDeg;
-                        s.ops.face_yaw(i, yaw);
+                        ApplyTurnTowardsYaw(i, yaw, 24.0f);
                     }
                 }
             }
@@ -1028,6 +1084,17 @@ void dequake_rt_on_run_frame_post(int main_loop) {
     DequakeEdictInfo p1_info{};
     const bool has_p1 = s.ops.get_edict_info && s.ops.get_edict_info(1, &p1_info) && p1_info.inuse && !p1_info.dead;
 
+    // Записываем маршрут игрока (точки, прыжки Takeoff->Land, приседания, телепорты)
+    if (has_p1) {
+        s.player_trail.RecordSample(
+            p1_info.origin,
+            p1_info.v_angle[1],
+            p1_info.velocity,
+            p1_info.on_ground != 0,
+            p1_info.player_crouching != 0,
+            p1_info.in_water != 0);
+    }
+
     // Считаем живых участников отряда на карте для разведения строя (2+ напарника)
     int squad_total = 0;
     for (int i = 1; i < limit; ++i) {
@@ -1037,6 +1104,9 @@ void dequake_rt_on_run_frame_post(int main_loop) {
         }
     }
     int squad_slot_cursor = 0;
+
+    const int tick_ms = (s.ops.tick_ms > 0) ? s.ops.tick_ms : DEQ_RERELEASE_TICK_MS;
+    const float max_turn_per_tick = 320.0f * (static_cast<float>(tick_ms) * 0.001f);
 
     for (int i = 1; i < limit; ++i) {
         auto& slot = s.npc_slots[static_cast<std::size_t>(i)];
@@ -1136,7 +1206,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 }
 
                 dequake::rpg::CompanionTickInput cin{};
-                cin.tick_ms = s.ops.tick_ms > 0 ? s.ops.tick_ms : DEQ_RERELEASE_TICK_MS;
+                cin.tick_ms = tick_ms;
                 cin.npc_idx = i;
                 cin.player_idx = 1;
                 cin.squad_total = std::max(1, squad_total);
@@ -1147,11 +1217,17 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 cin.engine_hp = info.health;
                 cin.npc_on_ground = (info.on_ground != 0);
 
+                cin.player_trail = &s.player_trail;
+                cin.can_walk_direct = s.ops.can_walk_direct ? &BridgeCanWalkDirect : nullptr;
+                cin.is_step_clear = s.ops.is_step_clear ? &BridgeIsStepClear : nullptr;
+                cin.preferred_combat_range = dequake::rpg::CompanionAi::PreferredCombatRangeForWeapon(slot.model2);
+
                 if (info.enemy_idx > 0) {
                     DequakeEdictInfo einfo{};
                     if (s.ops.get_edict_info(info.enemy_idx, &einfo) && einfo.inuse && !einfo.dead) {
                         cin.has_enemy = true;
                         std::memcpy(cin.enemy_origin, einfo.origin, sizeof(cin.enemy_origin));
+                        cin.enemy_visible = (!s.ops.is_visible || s.ops.is_visible(i, info.enemy_idx) != 0);
                     }
                 }
 
@@ -1164,7 +1240,11 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     cin.player_low_ammo = (p1_info.player_low_ammo != 0);
                     cin.player_crouching = (p1_info.player_crouching != 0);
                     cin.visible_to_player = (!s.ops.is_visible || s.ops.is_visible(1, i) != 0);
+                    cin.in_player_line_of_fire = IsBlockingPlayer(p1_info, info, cin.has_enemy);
                 }
+
+                cin.has_separation = ComputeSeparationVector(
+                    i, info, has_p1, p1_info, limit, cin.separation_vec);
 
                 if (slot.ai.downed && s.ops.has_hostiles_nearby) {
                     cin.hostiles_nearby = (s.ops.has_hostiles_nearby(i, 768.0f) != 0);
@@ -1200,26 +1280,53 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 if (act.consume_pickup_edict > 0 && s.ops.consume_pickup) {
                     s.ops.consume_pickup(act.consume_pickup_edict, i);
                 }
+
+                // Явное переключение приседания (упреждающее перед лазом или вставание после него)
+                if (act.request_crouch && s.ops.set_edict_crouch) {
+                    if (s.ops.set_edict_crouch(i, act.want_crouch ? 1 : 0)) {
+                        slot.ai.crouching = act.want_crouch;
+                        if (act.want_crouch) {
+                            slot.crouch_hold_ticks = 6;
+                        }
+                    }
+                }
+
                 if (act.request_teleport_to_player && has_p1 && s.ops.teleport_edict_near) {
                     if (slot.ai.crouching && s.ops.set_edict_crouch) {
                         s.ops.set_edict_crouch(i, 0);
                         slot.ai.crouching = false;
                     }
                     s.ops.teleport_edict_near(i, p1_info.origin, p1_info.v_angle[1]);
-                } else if (act.request_move_step) {
-                    const float d_pl = has_p1 ? Dist3D(info.origin, p1_info.origin) : 200.0f;
-                    ExecuteCompanionMoveStep(i, slot, info, act, cin.player_crouching, d_pl);
-                } else if (slot.ai.crouching && step_10hz && slot.crouch_hold_ticks <= 0 &&
-                           (!has_p1 || !p1_info.player_crouching)) {
-                    if (s.ops.set_edict_crouch && s.ops.set_edict_crouch(i, 0)) {
+                } else if (act.request_jump && s.ops.jump_edict) {
+                    if (slot.ai.crouching && s.ops.set_edict_crouch && s.ops.set_edict_crouch(i, 0)) {
                         slot.ai.crouching = false;
                     }
+                    if (s.ops.jump_edict(i, act.jump_yaw, act.jump_fwd_speed, act.jump_up_speed)) {
+                        ApplyTurnTowardsYaw(i, act.jump_yaw, 0.0f);
+                    }
+                } else if (act.request_move_step) {
+                    const float d_pl = has_p1 ? Dist3D(info.origin, p1_info.origin) : 200.0f;
+                    float used_yaw = act.move_yaw;
+                    const bool moved = ExecuteCompanionMoveStep(
+                        i, slot, info, act, cin.player_crouching, d_pl, used_yaw);
+                    const float face_yaw = moved ? used_yaw : act.target_yaw;
+                    ApplyTurnTowardsYaw(i, face_yaw, act.lock_facing_to_movement ? max_turn_per_tick : (max_turn_per_tick * 0.75f));
+                } else {
+                    if (slot.ai.crouching && step_10hz && slot.crouch_hold_ticks <= 0 &&
+                        (!has_p1 || !p1_info.player_crouching) && !act.want_crouch) {
+                        if (s.ops.set_edict_crouch && s.ops.set_edict_crouch(i, 0)) {
+                            slot.ai.crouching = false;
+                        }
+                    }
+                    if (act.request_face_yaw) {
+                        ApplyTurnTowardsYaw(i, act.target_yaw, max_turn_per_tick * 0.65f);
+                    } else if (act.request_face_point) {
+                        const float yaw = std::atan2(act.face_point[1] - info.origin[1],
+                                                     act.face_point[0] - info.origin[0]) * kRadToDeg;
+                        ApplyTurnTowardsYaw(i, yaw, max_turn_per_tick);
+                    }
                 }
-                if (act.request_face_point && s.ops.face_yaw) {
-                    const float yaw = std::atan2(act.face_point[1] - info.origin[1],
-                                                 act.face_point[0] - info.origin[0]) * kRadToDeg;
-                    s.ops.face_yaw(i, yaw);
-                }
+
                 if (act.hud_notice[0] != '\0') {
                     PrintClient(1, act.hud_notice);
                 }
@@ -1247,7 +1354,6 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             int32_t final_frame = aout.new_frame;
             if (!info.dead && !slot.anim.layout.is_custom) {
                 if (!info.on_ground) {
-                    // Визуальная анимация прыжка
                     if (slot.anim.frame < DEQ_PF_JUMP_FIRST || slot.anim.frame > DEQ_PF_JUMP_LAST) {
                         final_frame = DEQ_PF_JUMP_FIRST;
                     } else if (step_10hz && slot.anim.frame < DEQ_PF_JUMP_LAST) {
@@ -1257,7 +1363,6 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     }
                     slot.anim.frame = final_frame;
                 } else if (slot.ai.crouching) {
-                    // Визуальная анимация приседания (ходьба или стойка)
                     const int32_t first = (slot.crouch_moving_ticks > 0) ? DEQ_PF_CRWALK_FIRST : DEQ_PF_CRSTAND_FIRST;
                     const int32_t last = (slot.crouch_moving_ticks > 0) ? DEQ_PF_CRWALK_LAST : DEQ_PF_CRSTAND_LAST;
                     if (slot.anim.frame < first || slot.anim.frame > last) {

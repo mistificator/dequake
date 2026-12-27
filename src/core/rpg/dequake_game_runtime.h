@@ -20,6 +20,7 @@ typedef struct DequakeEdictInfo {
     int is_hold_frame;
     int dead;
     int on_ground;
+    int in_water;
     int32_t health;
     int32_t max_health;
     float viewheight;
@@ -105,9 +106,9 @@ typedef struct DequakeEngineOps {
     void (*fire_target)(const char* targetname, int activator_idx);
     void (*give_q2_item)(int player_idx, const char* item_name, int32_t count);
 
-    /* Операции для напарников (Спринт C) */
+    /* Операции для напарников (Спринт C + AI-1) */
     int  (*walkmove_edict)(int idx, float yaw, float dist);
-    int  (*set_edict_crouch)(int idx, int crouch); /* Возвращает 1 при успехе (при вставании проверяет потолок) */
+    int  (*set_edict_crouch)(int idx, int crouch);
     int  (*jump_edict)(int idx, float yaw, float fwd_speed, float up_speed);
     void (*set_edict_downed)(int idx, int downed, int32_t anim_frame);
     int  (*teleport_edict_near)(int idx, const float ref_origin[3], float ref_yaw);
@@ -115,6 +116,9 @@ typedef struct DequakeEngineOps {
     int  (*find_nearby_pickup)(int npc_idx, int player_idx, int desired_mask, float radius, DequakePickupInfo* out_pickup);
     void (*consume_pickup)(int item_edict, int npc_idx);
     int  (*has_hostiles_nearby)(int npc_idx, float radius);
+    int  (*can_walk_direct)(int npc_idx, const float target[3], int crouched);
+    int  (*is_step_clear)(int npc_idx, float yaw_deg, float dist, int crouched);
+    void (*set_edict_yaw)(int idx, float yaw_deg, float max_turn_deg);
 
     /* Игрок, модальные окна, герой, диспетчер и HUD */
     int  (*get_player_weapon_id)(int player_idx);
