@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SoundPreviewPlayer.hpp"
+#include "panels/ResourceBrowserWidget.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
 #include <filesystem>
@@ -11,8 +12,6 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QLabel>
-#include <QLineEdit>
-#include <QListWidget>
 #include <QPushButton>
 
 namespace dequake::app {
@@ -41,10 +40,15 @@ private:
     void PopulateList();
     std::string SelectedVirtualPath() const;
     void UpdateSelectionInfo();
+    void PlayPath(const std::string& vpath);
     void PlaySelected();
+    void CopyPathKey(const std::string& vpath);
     void CopySelectedPath();
+    void CopyPathToMod(const std::string& vpath);
     void CopySelectedToMod();
+    void EmitAssignDialogueFor(const std::string& vpath);
     void EmitAssignDialogue();
+    void EmitAssignEntityFor(const std::string& vpath);
     void EmitAssignEntity();
 
     const vfs::VirtualFileSystem* vfs_ = nullptr;
@@ -54,9 +58,7 @@ private:
 
     QComboBox* source_combo_ = nullptr;
     QComboBox* ext_combo_ = nullptr;
-    QLineEdit* filter_edit_ = nullptr;
-    QLabel* count_label_ = nullptr;
-    QListWidget* sound_list_ = nullptr;
+    ResourceBrowserWidget* sound_browser_ = nullptr;
     QLabel* details_label_ = nullptr;
 
     QPushButton* play_btn_ = nullptr;

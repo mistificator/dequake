@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bsp/BspTypes.hpp"
+#include "panels/ResourceBrowserWidget.hpp"
 #include "patches/TexturePatchSet.hpp"
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
@@ -87,6 +88,7 @@ private:
     void RefreshSelectedSurfaceUi();
     void RefreshPreviewPixmaps();
     void UpdateButtonsEnabled();
+    void UpdateBrowserPreview(std::string_view tex_key);
 
     void OnPickTintColor();
     void OnResetGrade();
@@ -123,6 +125,7 @@ private:
 
     std::vector<VfsTextureItem> vfs_textures_;
     std::vector<MapTextureEntry> map_textures_;
+    std::unordered_map<std::string, int> map_tex_first_face_;
 
     // Верхняя строка режима
     QPushButton* pick_face_btn_ = nullptr;
@@ -159,17 +162,14 @@ private:
     // Нижние вкладки
     QTabWidget* tabs_ = nullptr;
 
-    // Вкладка 1: VFS Texture Browser
+    // Вкладка 1: VFS Texture Browser (общий ResourceBrowserWidget)
     QComboBox* vfs_source_combo_ = nullptr;
-    QLineEdit* vfs_filter_edit_ = nullptr;
-    QLabel* vfs_count_label_ = nullptr;
-    QListWidget* vfs_tex_list_ = nullptr;
+    ResourceBrowserWidget* vfs_tex_browser_ = nullptr;
     QLabel* browser_preview_label_ = nullptr;
     QPushButton* use_selected_tex_btn_ = nullptr;
 
-    // Вкладка 2: Map Textures
-    QLineEdit* map_tex_filter_edit_ = nullptr;
-    QListWidget* map_tex_list_ = nullptr;
+    // Вкладка 2: Map Textures (общий ResourceBrowserWidget)
+    ResourceBrowserWidget* map_tex_browser_ = nullptr;
 
     // Вкладка 3: Active Overrides
     QLabel* overrides_summary_label_ = nullptr;

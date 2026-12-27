@@ -7,9 +7,11 @@
 #include <set>
 #include <unordered_set>
 
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QHBoxLayout>
+#include <QMenu>
 #include <QMessageBox>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
@@ -21,6 +23,12 @@ namespace {
 
 QString PathToQString(const std::filesystem::path& p) {
     return QString::fromStdU16String(p.u16string());
+}
+
+std::filesystem::path Utf8ToPath(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
 }
 
 } // namespace
@@ -43,6 +51,7 @@ void SoundBrowserDock::BuildUi() {
     lay->setSpacing(4);
 
     auto* filter_row = new QHBoxLayout();
+    filter_row->setSpacing(4);
     source_combo_ = new QComboBox(body);
     source_combo_->addItem("All Sources", QString{});
     filter_row->addWidget(source_combo_, 2);
@@ -54,18 +63,15 @@ void SoundBrowserDock::BuildUi() {
     filter_row->addWidget(ext_combo_, 1);
     lay->addLayout(filter_row);
 
-    filter_edit_ = new QLineEdit(body);
-    filter_edit_->setPlaceholderText("Filter sounds (e.g. talk, voice, door, alarm)...");
-    filter_edit_->setClearButtonEnabled(true);
-    lay->addWidget(filter_edit_);
-
-    count_label_ = new QLabel("Sounds: 0", body);
-    count_label_->setStyleSheet("color: #9aa4b2; font-size: 11px;");
-    lay->addWidget(count_label_);
-
-    sound_list_ = new QListWidget(body);
-    sound_list_->setToolTip("Double-click to preview .wav sound directly from VFS");
-    lay->addWidget(sound_list_, 1);
+    sound_browser_ = new ResourceBrowserWidget(body);
+    ResourceBrowserCapabilities caps;
+    caps.allow_reveal_in_explorer = true;
+    caps.show_source_badge = true;
+    caps.file_noun = "Sound";
+    caps.count_prefix = "Sounds";
+    sound_browser_->SetCapabilities(caps);
+    sound_browser_->SetFilterPlaceholder("Filter sounds (e.g. talk, voice, door, alarm)...");
+    lay->addWidget(sound_browser_, 1);
 
     details_label_ = new QLabel("Select a sound to inspect / preview", body);
     details_label_->setWordWrap(true);
@@ -97,13 +103,33 @@ void SoundBrowserDock::BuildUi() {
 
     connect(source_combo_, &QComboBox::currentIndexChanged, this, &SoundBrowserDock::PopulateList);
     connect(ext_combo_, &QComboBox::currentIndexChanged, this, &SoundBrowserDock::PopulateList);
-    connect(filter_edit_, &QLineEdit::textChanged, this, &SoundBrowserDock::PopulateList);
-    connect(sound_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem*, QListWidgetItem*) {
-        UpdateSelectionInfo();
-    });
-    connect(sound_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
-        PlaySelected();
-    });
+
+    connect(sound_browser_, &ResourceBrowserWidget::selectionChanged,
+            this, [this](const QString&, bool) { UpdateSelectionInfo(); });
+    connect(sound_browser_, &ResourceBrowserWidget::itemActivated,
+            this, [this](const QString& vpath) { PlayPath(vpath.toStdString()); });
+    connect(sound_browser_, &ResourceBrowserWidget::customContextMenuRequested,
+            this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
+                if (is_empty || is_folder || id.isEmpty()) return;
+                const std::string vpath = id.toStdString();
+                menu->addSeparator();
+
+                QAction* play_act = menu->addAction("Play Preview");
+                connect(play_act, &QAction::triggered, this, [this, vpath]() { PlayPath(vpath); });
+
+                QAction* copy_key_act = menu->addAction("Copy Q2 Sound Key");
+                connect(copy_key_act, &QAction::triggered, this, [this, vpath]() { CopyPathKey(vpath); });
+
+                QAction* copy_mod_act = menu->addAction("Copy to Mod (sound/)");
+                connect(copy_mod_act, &QAction::triggered, this, [this, vpath]() { CopyPathToMod(vpath); });
+
+                menu->addSeparator();
+                QAction* dlg_act = menu->addAction("Assign to Dialogue Node");
+                connect(dlg_act, &QAction::triggered, this, [this, vpath]() { EmitAssignDialogueFor(vpath); });
+
+                QAction* ent_act = menu->addAction("Assign to Map Entity (noise)");
+                connect(ent_act, &QAction::triggered, this, [this, vpath]() { EmitAssignEntityFor(vpath); });
+            });
 
     connect(play_btn_, &QPushButton::clicked, this, &SoundBrowserDock::PlaySelected);
     connect(stop_btn_, &QPushButton::clicked, this, &SoundBrowserDock::StopPlayback);
@@ -121,6 +147,9 @@ void SoundBrowserDock::SetVfs(
     player_.Stop();
     vfs_ = vfs;
     workspace_output_dir_ = std::move(workspace_output_dir);
+    if (sound_browser_) {
+        sound_browser_->SetActiveId({});
+    }
     RefreshCatalog();
 }
 
@@ -162,6 +191,9 @@ void SoundBrowserDock::RefreshCatalog() {
 
 void SoundBrowserDock::StopPlayback() {
     player_.Stop();
+    if (sound_browser_) {
+        sound_browser_->SetActiveId({});
+    }
 }
 
 std::string SoundBrowserDock::ToQuake2SoundKey(
@@ -182,54 +214,53 @@ std::string SoundBrowserDock::ToQuake2SoundKey(
 }
 
 void SoundBrowserDock::PopulateList() {
-    QSignalBlocker b(sound_list_);
-    sound_list_->clear();
+    if (!sound_browser_) return;
 
-    const QString src_filter = source_combo_->currentData().toString();
-    const QString ext_filter = ext_combo_->currentData().toString();
-    const QString needle = filter_edit_->text().trimmed();
+    const std::string src_filter = source_combo_->currentData().toString().toStdString();
+    const std::string ext_filter = ext_combo_->currentData().toString().toStdString();
+    const std::filesystem::path ws_root = workspace_output_dir_.empty()
+                                              ? (std::filesystem::current_path() / "overrides")
+                                              : workspace_output_dir_;
 
-    constexpr int kMaxShown = 1500;
-    int matched = 0;
-    int shown = 0;
+    std::vector<ResourceBrowserItem> items;
+    items.reserve(all_sounds_.size());
 
     for (const auto& e : all_sounds_) {
-        if (!src_filter.isEmpty() && e.source_id != src_filter.toStdString()) {
+        if (!src_filter.empty() && e.source_id != src_filter) {
             continue;
         }
-        if (!ext_filter.isEmpty() &&
-            !util::ToLowerAscii(e.virtual_path).ends_with(ext_filter.toStdString())) {
+        if (!ext_filter.empty() && !util::ToLowerAscii(e.virtual_path).ends_with(ext_filter)) {
             continue;
         }
-        const QString qpath = QString::fromStdString(e.virtual_path);
-        if (!needle.isEmpty() && !qpath.contains(needle, Qt::CaseInsensitive)) {
-            continue;
+
+        ResourceBrowserItem item;
+        item.id = e.virtual_path;
+        item.tree_path = e.virtual_path;
+        item.source_badge = e.source_id;
+        item.editable = false;
+
+        const std::string q2_key = ToQuake2SoundKey(vfs_, e.virtual_path);
+        item.tooltip = "Q2 Key: " + q2_key + "\nVFS: " + e.virtual_path + "\nSource: " + e.source_id;
+
+        const auto local_exact = ws_root / Utf8ToPath(e.virtual_path);
+        if (util::IsExistingRegularFile(local_exact)) {
+            item.disk_path = local_exact;
+        } else {
+            const auto local_mod = ws_root / "sound" / Utf8ToPath(q2_key);
+            if (util::IsExistingRegularFile(local_mod)) {
+                item.disk_path = local_mod;
+            }
         }
-        ++matched;
-        if (shown < kMaxShown) {
-            auto* item = new QListWidgetItem(
-                QString("%1  [%2]").arg(qpath, QString::fromStdString(e.source_id)),
-                sound_list_);
-            item->setData(Qt::UserRole, qpath);
-            ++shown;
-        }
+
+        items.push_back(std::move(item));
     }
 
-    if (matched > kMaxShown) {
-        count_label_->setText(
-            QString("Sounds: %1 shown of %2 matched (%3 total — refine filter)")
-                .arg(shown).arg(matched).arg(all_sounds_.size()));
-    } else {
-        count_label_->setText(QString("Sounds: %1 / %2").arg(matched).arg(all_sounds_.size()));
-    }
+    sound_browser_->SetResources(std::move(items));
     UpdateSelectionInfo();
 }
 
 std::string SoundBrowserDock::SelectedVirtualPath() const {
-    if (const QListWidgetItem* item = sound_list_->currentItem()) {
-        return item->data(Qt::UserRole).toString().toStdString();
-    }
-    return {};
+    return sound_browser_ ? sound_browser_->SelectedItemId() : std::string{};
 }
 
 void SoundBrowserDock::UpdateSelectionInfo() {
@@ -254,10 +285,10 @@ void SoundBrowserDock::UpdateSelectionInfo() {
         if (const auto bytes = vfs_->ReadBytes(vpath)) {
             if (const auto wav = SoundPreviewPlayer::InspectWav(*bytes)) {
                 info += QString("  |  %1 Hz, %2 ch, %3-bit, %4 s")
-                            .arg(wav->sample_rate)
-                            .arg(wav->channels)
-                            .arg(wav->bits_per_sample)
-                            .arg(wav->duration_sec, 0, 'f', 2);
+                .arg(wav->sample_rate)
+                    .arg(wav->channels)
+                    .arg(wav->bits_per_sample)
+                    .arg(wav->duration_sec, 0, 'f', 2);
             }
         }
     } else {
@@ -267,21 +298,23 @@ void SoundBrowserDock::UpdateSelectionInfo() {
     details_label_->setText(info);
 }
 
-void SoundBrowserDock::PlaySelected() {
-    if (!vfs_) return;
-    const std::string vpath = SelectedVirtualPath();
-    if (vpath.empty()) return;
+void SoundBrowserDock::PlayPath(const std::string& vpath) {
+    if (!vfs_ || vpath.empty()) return;
 
     std::string err;
     if (!player_.PlayFromVfs(*vfs_, vpath, &err)) {
         emit statusMessageRequested(QString::fromStdString(err), 4000);
     } else {
+        sound_browser_->SetActiveId(vpath);
         emit statusMessageRequested("Playing: " + QString::fromStdString(vpath), 2500);
     }
 }
 
-void SoundBrowserDock::CopySelectedPath() {
-    const std::string vpath = SelectedVirtualPath();
+void SoundBrowserDock::PlaySelected() {
+    PlayPath(SelectedVirtualPath());
+}
+
+void SoundBrowserDock::CopyPathKey(const std::string& vpath) {
     if (vpath.empty()) return;
     const QString key = QString::fromStdString(ToQuake2SoundKey(vfs_, vpath));
     if (auto* cb = QApplication::clipboard()) {
@@ -290,10 +323,12 @@ void SoundBrowserDock::CopySelectedPath() {
     emit statusMessageRequested("Copied sound path: " + key, 3000);
 }
 
-void SoundBrowserDock::CopySelectedToMod() {
-    if (!vfs_) return;
-    const std::string vpath = SelectedVirtualPath();
-    if (vpath.empty()) return;
+void SoundBrowserDock::CopySelectedPath() {
+    CopyPathKey(SelectedVirtualPath());
+}
+
+void SoundBrowserDock::CopyPathToMod(const std::string& vpath) {
+    if (!vfs_ || vpath.empty()) return;
 
     const auto bytes = vfs_->ReadBytes(vpath);
     if (!bytes || bytes->empty()) {
@@ -303,10 +338,9 @@ void SoundBrowserDock::CopySelectedToMod() {
 
     const std::string q2_key = ToQuake2SoundKey(vfs_, vpath);
     const std::filesystem::path out_root = workspace_output_dir_.empty()
-        ? (std::filesystem::current_path() / "overrides")
-        : workspace_output_dir_;
-    const std::filesystem::path dst = out_root / "sound" / std::filesystem::path(
-        std::u8string_view(reinterpret_cast<const char8_t*>(q2_key.data()), q2_key.size()));
+                                               ? (std::filesystem::current_path() / "overrides")
+                                               : workspace_output_dir_;
+    const std::filesystem::path dst = out_root / "sound" / Utf8ToPath(q2_key);
 
     std::error_code ec;
     std::filesystem::create_directories(dst.parent_path(), ec);
@@ -320,26 +354,36 @@ void SoundBrowserDock::CopySelectedToMod() {
     emit statusMessageRequested("Copied sound to mod: " + PathToQString(dst), 4500);
 }
 
-void SoundBrowserDock::EmitAssignDialogue() {
-    const std::string vpath = SelectedVirtualPath();
+void SoundBrowserDock::CopySelectedToMod() {
+    CopyPathToMod(SelectedVirtualPath());
+}
+
+void SoundBrowserDock::EmitAssignDialogueFor(const std::string& vpath) {
     if (vpath.empty()) return;
 
     // Если звук из внешнего архива (q3/, rtcw/, q4/), автоматически копируем его в sound/ мода,
     // чтобы Quake II гарантированно нашёл этот .wav при воспроизведении
     if (vfs_ && !vfs_->FindMountPrefix(vpath).empty()) {
-        CopySelectedToMod();
+        CopyPathToMod(vpath);
     }
     emit assignToDialogueNodeRequested(QString::fromStdString(ToQuake2SoundKey(vfs_, vpath)));
 }
 
-void SoundBrowserDock::EmitAssignEntity() {
-    const std::string vpath = SelectedVirtualPath();
+void SoundBrowserDock::EmitAssignDialogue() {
+    EmitAssignDialogueFor(SelectedVirtualPath());
+}
+
+void SoundBrowserDock::EmitAssignEntityFor(const std::string& vpath) {
     if (vpath.empty()) return;
 
     if (vfs_ && !vfs_->FindMountPrefix(vpath).empty()) {
-        CopySelectedToMod();
+        CopyPathToMod(vpath);
     }
     emit assignToSelectedEntityRequested(QString::fromStdString(ToQuake2SoundKey(vfs_, vpath)));
+}
+
+void SoundBrowserDock::EmitAssignEntity() {
+    EmitAssignEntityFor(SelectedVirtualPath());
 }
 
 } // namespace dequake::app

@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 
+#include <QAction>
 #include <QColor>
 #include <QColorDialog>
 #include <QFormLayout>
@@ -15,6 +16,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QMenu>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QVBoxLayout>
@@ -190,7 +192,7 @@ void TexturePatchDock::BuildUi() {
     prev_row->addLayout(target_col, 1);
     surf_lay->addLayout(prev_row);
 
-    // Цветокоррекция (2 строки: R/G/B и Sat + кнопки, чтобы поля не сжимались в Windows 11 стиле)
+    // Цветокоррекция (2 строки: R/G/B и Sat + кнопки)
     auto* grade_grid = new QGridLayout();
     grade_grid->setHorizontalSpacing(4);
     grade_grid->setVerticalSpacing(4);
@@ -297,23 +299,23 @@ void TexturePatchDock::BuildUi() {
     vfs_lay->setContentsMargins(4, 4, 4, 4);
     vfs_lay->setSpacing(4);
 
-    auto* vfs_top = new QHBoxLayout();
+    auto* vfs_src_row = new QHBoxLayout();
+    vfs_src_row->setSpacing(4);
+    vfs_src_row->addWidget(new QLabel("Source:", vfs_tab));
     vfs_source_combo_ = new QComboBox(vfs_tab);
     vfs_source_combo_->addItem("All Sources", QString{});
-    vfs_filter_edit_ = new QLineEdit(vfs_tab);
-    vfs_filter_edit_->setPlaceholderText("Filter textures (e.g. metal, brick, q3)...");
-    vfs_filter_edit_->setClearButtonEnabled(true);
-    vfs_top->addWidget(vfs_source_combo_, 2);
-    vfs_top->addWidget(vfs_filter_edit_, 3);
-    vfs_lay->addLayout(vfs_top);
+    vfs_src_row->addWidget(vfs_source_combo_, 1);
+    vfs_lay->addLayout(vfs_src_row);
 
-    vfs_count_label_ = new QLabel("Textures: 0", vfs_tab);
-    vfs_count_label_->setStyleSheet("color: #9aa4b2; font-size: 11px;");
-    vfs_lay->addWidget(vfs_count_label_);
-
-    vfs_tex_list_ = new QListWidget(vfs_tab);
-    vfs_tex_list_->setToolTip("Double-click a texture to copy it into Target field");
-    vfs_lay->addWidget(vfs_tex_list_, 1);
+    vfs_tex_browser_ = new ResourceBrowserWidget(vfs_tab);
+    ResourceBrowserCapabilities vfs_caps;
+    vfs_caps.allow_reveal_in_explorer = false;
+    vfs_caps.show_source_badge = true;
+    vfs_caps.file_noun = "Texture";
+    vfs_caps.count_prefix = "Textures";
+    vfs_tex_browser_->SetCapabilities(vfs_caps);
+    vfs_tex_browser_->SetFilterPlaceholder("Filter textures (e.g. metal, brick, q3)...");
+    vfs_lay->addWidget(vfs_tex_browser_, 1);
 
     auto* bprev_row = new QHBoxLayout();
     browser_preview_label_ = new QLabel("Preview", vfs_tab);
@@ -323,6 +325,7 @@ void TexturePatchDock::BuildUi() {
         "QLabel { background: #0f172a; color: #64748b; border: 1px solid #334155; font-size: 10px; }");
     bprev_row->addWidget(browser_preview_label_);
     use_selected_tex_btn_ = new QPushButton("Use as Target Texture", vfs_tab);
+    use_selected_tex_btn_->setEnabled(false);
     bprev_row->addWidget(use_selected_tex_btn_, 1);
     vfs_lay->addLayout(bprev_row);
     tabs_->addTab(vfs_tab, "VFS Textures");
@@ -333,14 +336,15 @@ void TexturePatchDock::BuildUi() {
     map_lay->setContentsMargins(4, 4, 4, 4);
     map_lay->setSpacing(4);
 
-    map_tex_filter_edit_ = new QLineEdit(map_tab);
-    map_tex_filter_edit_->setPlaceholderText("Filter textures used on this map...");
-    map_tex_filter_edit_->setClearButtonEnabled(true);
-    map_lay->addWidget(map_tex_filter_edit_);
-
-    map_tex_list_ = new QListWidget(map_tab);
-    map_tex_list_->setToolTip("Click to inspect & remap this texture across the map or globally");
-    map_lay->addWidget(map_tex_list_, 1);
+    map_tex_browser_ = new ResourceBrowserWidget(map_tab);
+    ResourceBrowserCapabilities map_caps;
+    map_caps.allow_reveal_in_explorer = false;
+    map_caps.show_source_badge = true;
+    map_caps.file_noun = "Map Texture";
+    map_caps.count_prefix = "Map Textures";
+    map_tex_browser_->SetCapabilities(map_caps);
+    map_tex_browser_->SetFilterPlaceholder("Filter textures used on this map...");
+    map_lay->addWidget(map_tex_browser_, 1);
     tabs_->addTab(map_tab, "Map Textures");
 
     // Вкладка 3: Active Overrides
@@ -403,45 +407,113 @@ void TexturePatchDock::BuildUi() {
     connect(revert_map_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertMapRule);
     connect(revert_global_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertGlobalRule);
 
+    // Вкладка 1: VFS Texture Browser
     connect(vfs_source_combo_, &QComboBox::currentIndexChanged, this, &TexturePatchDock::PopulateVfsTextureList);
-    connect(vfs_filter_edit_, &QLineEdit::textChanged, this, &TexturePatchDock::PopulateVfsTextureList);
-    connect(vfs_tex_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* cur, QListWidgetItem*) {
-        if (!cur) {
-            browser_preview_label_->setPixmap(QPixmap{});
-            browser_preview_label_->setText("Preview");
-            return;
-        }
-        const std::string key = cur->data(Qt::UserRole).toString().toStdString();
-        const QPixmap pm = RenderTexturePreview(key, 54);
-        if (!pm.isNull()) {
-            browser_preview_label_->setPixmap(pm);
-        } else {
-            browser_preview_label_->setPixmap(QPixmap{});
-            browser_preview_label_->setText("N/A");
-        }
-    });
-    connect(vfs_tex_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
-        if (!item) return;
-        target_tex_edit_->setText(item->data(Qt::UserRole).toString());
-        RefreshPreviewPixmaps();
-    });
+    connect(vfs_tex_browser_, &ResourceBrowserWidget::selectionChanged,
+            this, [this](const QString& id, bool is_folder) {
+                const bool has_tex = !is_folder && !id.isEmpty();
+                use_selected_tex_btn_->setEnabled(has_tex);
+                UpdateBrowserPreview(has_tex ? id.toStdString() : std::string{});
+            });
+    connect(vfs_tex_browser_, &ResourceBrowserWidget::itemActivated,
+            this, [this](const QString& key) {
+                if (key.isEmpty()) return;
+                target_tex_edit_->setText(key);
+                RefreshPreviewPixmaps();
+            });
+    connect(vfs_tex_browser_, &ResourceBrowserWidget::customContextMenuRequested,
+            this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
+                if (is_empty || is_folder || id.isEmpty()) return;
+                menu->addSeparator();
+
+                QAction* use_act = menu->addAction("Use as Target Texture");
+                connect(use_act, &QAction::triggered, this, [this, id]() {
+                    target_tex_edit_->setText(id);
+                    RefreshPreviewPixmaps();
+                });
+
+                const bool editable = (map_ != nullptr) && !read_only_;
+                const bool has_orig = !CurrentOriginalTexture().empty();
+
+                QAction* face_act = menu->addAction("Apply to Selected Face");
+                face_act->setEnabled(editable && selected_face_index_ >= 0);
+                connect(face_act, &QAction::triggered, this, [this, id]() {
+                    target_tex_edit_->setText(id);
+                    RefreshPreviewPixmaps();
+                    OnApplyToFace();
+                });
+
+                QAction* map_act = menu->addAction("Replace Surface Texture on Map");
+                map_act->setEnabled(editable && has_orig);
+                connect(map_act, &QAction::triggered, this, [this, id]() {
+                    target_tex_edit_->setText(id);
+                    RefreshPreviewPixmaps();
+                    OnApplyToMap();
+                });
+
+                QAction* glob_act = menu->addAction("Set as Global Remap");
+                glob_act->setEnabled(editable && has_orig);
+                connect(glob_act, &QAction::triggered, this, [this, id]() {
+                    target_tex_edit_->setText(id);
+                    RefreshPreviewPixmaps();
+                    OnApplyGlobal();
+                });
+            });
     connect(use_selected_tex_btn_, &QPushButton::clicked, this, [this]() {
-        if (auto* item = vfs_tex_list_->currentItem()) {
-            target_tex_edit_->setText(item->data(Qt::UserRole).toString());
+        const std::string key = vfs_tex_browser_->SelectedItemId();
+        if (!key.empty()) {
+            target_tex_edit_->setText(QString::fromStdString(key));
             RefreshPreviewPixmaps();
         }
     });
 
-    connect(map_tex_filter_edit_, &QLineEdit::textChanged, this, &TexturePatchDock::PopulateMapTextureList);
-    connect(map_tex_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* cur, QListWidgetItem*) {
-        if (!cur) return;
-        selected_map_texture_ = cur->data(Qt::UserRole).toString().toStdString();
-        const int first_face = cur->data(Qt::UserRole + 1).toInt();
+    // Вкладка 2: Map Textures
+    auto select_map_tex = [this](const QString& tex_name) {
+        if (tex_name.isEmpty()) return;
+        selected_map_texture_ = tex_name.toStdString();
+        int first_face = -1;
+        if (const auto it = map_tex_first_face_.find(selected_map_texture_); it != map_tex_first_face_.end()) {
+            first_face = it->second;
+        }
         selected_face_index_ = first_face;
         emit faceSelectedFromUi(first_face);
         RefreshSelectedSurfaceUi();
-    });
+    };
 
+    connect(map_tex_browser_, &ResourceBrowserWidget::selectionChanged,
+            this, [select_map_tex](const QString& id, bool is_folder) {
+                if (!is_folder && !id.isEmpty()) {
+                    select_map_tex(id);
+                }
+            });
+    connect(map_tex_browser_, &ResourceBrowserWidget::itemActivated,
+            this, [select_map_tex](const QString& id) {
+                select_map_tex(id);
+            });
+    connect(map_tex_browser_, &ResourceBrowserWidget::customContextMenuRequested,
+            this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
+                if (is_empty || is_folder || id.isEmpty() || read_only_) return;
+                const std::string orig = id.toStdString();
+                const bool has_map_ov = map_patch_ && (map_patch_->FindMapRemap(orig) != nullptr);
+                const bool has_glob_ov = global_rules_ && (global_rules_->FindRule(orig) != nullptr);
+                if (!has_map_ov && !has_glob_ov) return;
+
+                menu->addSeparator();
+                if (has_map_ov) {
+                    QAction* rm_map = menu->addAction("Revert Map Remap");
+                    connect(rm_map, &QAction::triggered, this, [this, id]() {
+                        emit mapRemapRemoved(id);
+                    });
+                }
+                if (has_glob_ov) {
+                    QAction* rm_glob = menu->addAction("Revert Global Remap");
+                    connect(rm_glob, &QAction::triggered, this, [this, id]() {
+                        emit globalRemapRemoved(id);
+                    });
+                }
+            });
+
+    // Вкладка 3: Active Overrides
     connect(overrides_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString kind = item->data(Qt::UserRole).toString();
@@ -563,6 +635,7 @@ void TexturePatchDock::SetMapContext(
     selected_map_texture_.clear();
 
     map_textures_.clear();
+    map_tex_first_face_.clear();
     if (map_) {
         std::map<std::string, MapTextureEntry> by_name;
         for (int f = 0; f < static_cast<int>(map_->faces.size()); ++f) {
@@ -587,6 +660,7 @@ void TexturePatchDock::SetMapContext(
         }
         map_textures_.reserve(by_name.size());
         for (auto& [_, e] : by_name) {
+            map_tex_first_face_[e.texture_name] = e.first_face_index;
             map_textures_.push_back(std::move(e));
         }
     }
@@ -640,7 +714,10 @@ void TexturePatchDock::Clear() {
     selected_face_index_ = -1;
     selected_map_texture_.clear();
     map_textures_.clear();
-    map_tex_list_->clear();
+    map_tex_first_face_.clear();
+    if (map_tex_browser_) {
+        map_tex_browser_->Clear();
+    }
     overrides_list_->clear();
     RefreshSelectedSurfaceUi();
 }
@@ -657,72 +734,75 @@ std::string TexturePatchDock::CurrentOriginalTexture() const {
     return selected_map_texture_;
 }
 
-void TexturePatchDock::PopulateVfsTextureList() {
-    QSignalBlocker b(vfs_tex_list_);
-    vfs_tex_list_->clear();
-
-    const QString src_filter = vfs_source_combo_->currentData().toString();
-    const QString needle = vfs_filter_edit_->text().trimmed();
-
-    constexpr int kMaxShown = 1200;
-    int matched = 0;
-    int shown = 0;
-
-    for (const auto& t : vfs_textures_) {
-        if (!src_filter.isEmpty() && t.source_id != src_filter.toStdString()) {
-            continue;
-        }
-        const QString qkey = QString::fromStdString(t.key);
-        if (!needle.isEmpty() && !qkey.contains(needle, Qt::CaseInsensitive)) {
-            continue;
-        }
-        ++matched;
-        if (shown < kMaxShown) {
-            auto* item = new QListWidgetItem(
-                QString("%1  [%2]").arg(qkey, QString::fromStdString(t.source_id)),
-                vfs_tex_list_);
-            item->setData(Qt::UserRole, qkey);
-            ++shown;
-        }
+void TexturePatchDock::UpdateBrowserPreview(std::string_view tex_key) {
+    if (tex_key.empty()) {
+        browser_preview_label_->setPixmap(QPixmap{});
+        browser_preview_label_->setText("Preview");
+        return;
     }
-
-    if (matched > kMaxShown) {
-        vfs_count_label_->setText(
-            QString("Textures: %1 shown of %2 matched (%3 total — refine filter)")
-                .arg(shown).arg(matched).arg(vfs_textures_.size()));
+    const QPixmap pm = RenderTexturePreview(tex_key, 54);
+    if (!pm.isNull()) {
+        browser_preview_label_->setPixmap(pm);
     } else {
-        vfs_count_label_->setText(QString("Textures: %1 / %2").arg(matched).arg(vfs_textures_.size()));
+        browser_preview_label_->setPixmap(QPixmap{});
+        browser_preview_label_->setText("N/A");
     }
 }
 
-void TexturePatchDock::PopulateMapTextureList() {
-    QSignalBlocker b(map_tex_list_);
-    map_tex_list_->clear();
+void TexturePatchDock::PopulateVfsTextureList() {
+    if (!vfs_tex_browser_) return;
 
-    const QString needle = map_tex_filter_edit_->text().trimmed();
-    for (const auto& e : map_textures_) {
-        const QString qname = QString::fromStdString(e.texture_name);
-        if (!needle.isEmpty() && !qname.contains(needle, Qt::CaseInsensitive)) {
+    const std::string src_filter = vfs_source_combo_->currentData().toString().toStdString();
+
+    std::vector<ResourceBrowserItem> items;
+    items.reserve(vfs_textures_.size());
+
+    for (const auto& t : vfs_textures_) {
+        if (!src_filter.empty() && t.source_id != src_filter) {
             continue;
         }
+        ResourceBrowserItem item;
+        item.id = t.key;
+        item.tree_path = t.key;
+        item.source_badge = t.source_id;
+        item.tooltip = t.key + "\nVFS: " + t.vfs_path + "\nSource: " + t.source_id;
+        item.editable = false;
+        items.push_back(std::move(item));
+    }
 
-        QString badge;
+    vfs_tex_browser_->SetResources(std::move(items));
+
+    const std::string sel = vfs_tex_browser_->SelectedItemId();
+    use_selected_tex_btn_->setEnabled(!sel.empty());
+    UpdateBrowserPreview(sel);
+}
+
+void TexturePatchDock::PopulateMapTextureList() {
+    if (!map_tex_browser_) return;
+
+    std::vector<ResourceBrowserItem> items;
+    items.reserve(map_textures_.size());
+
+    for (const auto& e : map_textures_) {
+        std::string badge = std::to_string(e.face_count) + "f";
         if (map_patch_ && map_patch_->FindMapRemap(e.texture_name)) {
-            badge += " [Map]";
+            badge += " | Map";
         }
         if (global_rules_ && global_rules_->FindRule(e.texture_name)) {
-            badge += " [Global]";
+            badge += " | Global";
         }
 
-        auto* item = new QListWidgetItem(
-            QString("%1  (%2 faces)%3").arg(qname).arg(e.face_count).arg(badge),
-            map_tex_list_);
-        item->setData(Qt::UserRole, qname);
-        item->setData(Qt::UserRole + 1, e.first_face_index);
-        if (!badge.isEmpty()) {
-            item->setForeground(QColor(110, 231, 135));
-        }
+        ResourceBrowserItem item;
+        item.id = e.texture_name;
+        item.tree_path = e.texture_name;
+        item.source_badge = std::move(badge);
+        item.tooltip = e.texture_name + " (" + std::to_string(e.face_count) + " faces)";
+        item.editable = false;
+        items.push_back(std::move(item));
     }
+
+    map_tex_browser_->SetResources(std::move(items));
+    map_tex_browser_->SetActiveId(CurrentOriginalTexture());
 }
 
 void TexturePatchDock::PopulateOverridesList() {
@@ -781,6 +861,10 @@ void TexturePatchDock::PopulateOverridesList() {
 
 void TexturePatchDock::RefreshSelectedSurfaceUi() {
     const std::string orig = CurrentOriginalTexture();
+    if (map_tex_browser_) {
+        map_tex_browser_->SetActiveId(orig);
+    }
+
     if (orig.empty()) {
         surface_info_label_->setText("Click a wall (Alt+LMB or Pick Walls) or pick from Map Textures tab");
         orig_preview_label_->setPixmap(QPixmap{});
