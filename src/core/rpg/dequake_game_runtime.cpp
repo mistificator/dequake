@@ -54,14 +54,14 @@ int ApplyPlayerSkinToEdict(int idx, const char* player_skin) {
     return skin_slot;
 }
 
-bool BridgeCanWalkDirect(int npc_idx, const float target[3], int crouched) {
+bool BridgeCanWalkDirect(int npc_idx, const float target[3], int move_flags) {
     const auto& ops = State().ops;
-    return (ops.can_walk_direct && target) ? (ops.can_walk_direct(npc_idx, target, crouched) != 0) : true;
+    return (ops.can_walk_direct && target) ? (ops.can_walk_direct(npc_idx, target, move_flags) != 0) : true;
 }
 
-bool BridgeIsStepClear(int npc_idx, float yaw_deg, float dist, int crouched) {
+bool BridgeIsStepClear(int npc_idx, float yaw_deg, float dist, int move_flags) {
     const auto& ops = State().ops;
-    return ops.is_step_clear ? (ops.is_step_clear(npc_idx, yaw_deg, dist, crouched) != 0) : true;
+    return ops.is_step_clear ? (ops.is_step_clear(npc_idx, yaw_deg, dist, move_flags) != 0) : true;
 }
 
 void ApplyTurnTowardsYaw(int idx, float target_yaw, float max_turn_deg) {
@@ -101,16 +101,13 @@ bool TryWalkmoveAngles(int idx, float move_yaw, float move_dist, bool wide_searc
     return false;
 }
 
-// Выполняет шаг напарника без слепых приседаний/прыжков (ими явно управляет CompanionAi)
+// Выполняет шаг напарника без слепых приседаний и прыжков (ими явно управляет CompanionAi)
 bool ExecuteCompanionMoveStep(
     int idx,
     NpcRuntimeSlot& slot,
-    const DequakeEdictInfo& info,
+    const DequakeEdictInfo& /*info*/,
     const rpg::CompanionTickActions& act,
-    bool /*player_crouching*/,
-    float /*dist_to_player*/,
     float& out_used_yaw) {
-    (void)info;
     out_used_yaw = act.move_yaw;
     const bool moved = TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true, out_used_yaw);
     if (moved && slot.ai.crouching) {
@@ -119,7 +116,6 @@ bool ExecuteCompanionMoveStep(
     return moved;
 }
 
-// Проверяет, загораживает ли напарник линию огня в бою или путь бегущего игрока в дверном проёме
 bool IsBlockingPlayer(
     const DequakeEdictInfo& pinfo,
     const DequakeEdictInfo& ninfo,
@@ -146,7 +142,6 @@ bool IsBlockingPlayer(
     return (approach_speed > 85.0f) && (dist < 76.0f) && (dot > 0.82f);
 }
 
-// Вычисляет мягкий вектор разведения, чтобы напарники не слипались друг с другом и с игроком
 bool ComputeSeparationVector(
     int self_idx,
     const DequakeEdictInfo& self_info,
@@ -1084,7 +1079,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
     DequakeEdictInfo p1_info{};
     const bool has_p1 = s.ops.get_edict_info && s.ops.get_edict_info(1, &p1_info) && p1_info.inuse && !p1_info.dead;
 
-    // Записываем маршрут игрока (точки, прыжки Takeoff->Land, приседания, телепорты)
+    // Записываем маршрут игрока (точки, прыжки, срывы в люки, приседания, глубокая вода >= 2)
     if (has_p1) {
         s.player_trail.RecordSample(
             p1_info.origin,
@@ -1092,10 +1087,9 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             p1_info.velocity,
             p1_info.on_ground != 0,
             p1_info.player_crouching != 0,
-            p1_info.in_water != 0);
+            p1_info.in_water >= 2);
     }
 
-    // Считаем живых участников отряда на карте для разведения строя (2+ напарника)
     int squad_total = 0;
     for (int i = 1; i < limit; ++i) {
         const auto& sl = s.npc_slots[static_cast<std::size_t>(i)];
@@ -1118,8 +1112,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             continue;
         }
 
-        // Защита от actor_setskin / actor_pain / actor_die:
-        // движок сбрасывает s.skinnum в 0 или 1 при получении урона, что ломает CS_PLAYERSKINS и мультискины
+        // Защита от actor_setskin / actor_pain / actor_die (сохраняет женскую модель и мультискины)
         const bool fix_model = (slot.locked_modelindex > 0 && info.modelindex != slot.locked_modelindex);
         const bool fix_skin  = (slot.locked_skinnum >= 0 && info.skinnum != slot.locked_skinnum);
         if ((fix_model || fix_skin) && s.ops.set_edict_model) {
@@ -1154,7 +1147,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     info.enemy_idx = 0;
                 }
             } else if (slot.disposition == DEQUAKE_DISP_FRIENDLY && !slot.ai.downed) {
-                // Защита от дружественного огня: сбрасываем врага, если это игрок или другой союзный/мирный NPC
+                // Защита от дружественного огня: сбрасываем игрока и союзников из целей
                 if (info.enemy_idx > 0) {
                     bool invalid_enemy = (info.enemy_idx == 1);
                     if (!invalid_enemy && static_cast<std::size_t>(info.enemy_idx) < s.npc_slots.size()) {
@@ -1179,7 +1172,11 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     }
                 }
 
-                if (step_10hz && info.enemy_idx <= 0 && s.ops.set_monster_enemy) {
+                // Переключение на видимого врага: если цели нет ИЛИ текущая цель скрылась за стеной
+                const bool cur_enemy_visible = (info.enemy_idx > 0) &&
+                                               (!s.ops.is_visible || s.ops.is_visible(i, info.enemy_idx) != 0);
+
+                if (step_10hz && (info.enemy_idx <= 0 || !cur_enemy_visible) && s.ops.set_monster_enemy) {
                     int best_enemy = 0;
                     float best_dist = DEQ_FRIENDLY_SEARCH_RANGE;
                     for (int e = 2; e < num_edicts; ++e) {
@@ -1193,8 +1190,9 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                             best_enemy = e;
                         }
                     }
-                    if (best_enemy > 0) {
+                    if (best_enemy > 0 && best_enemy != info.enemy_idx) {
                         s.ops.set_monster_enemy(i, best_enemy, 1);
+                        info.enemy_idx = best_enemy;
                     }
                 }
             }
@@ -1216,6 +1214,8 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 cin.npc_yaw = info.yaw;
                 cin.engine_hp = info.health;
                 cin.npc_on_ground = (info.on_ground != 0);
+                cin.npc_waterlevel = info.in_water;
+                cin.standing_on_ally = (info.standing_on_ally != 0);
 
                 cin.player_trail = &s.player_trail;
                 cin.can_walk_direct = s.ops.can_walk_direct ? &BridgeCanWalkDirect : nullptr;
@@ -1239,6 +1239,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     cin.player_armor = p1_info.player_armor;
                     cin.player_low_ammo = (p1_info.player_low_ammo != 0);
                     cin.player_crouching = (p1_info.player_crouching != 0);
+                    cin.player_waterlevel = p1_info.in_water;
                     cin.visible_to_player = (!s.ops.is_visible || s.ops.is_visible(1, i) != 0);
                     cin.in_player_line_of_fire = IsBlockingPlayer(p1_info, info, cin.has_enemy);
                 }
@@ -1277,11 +1278,19 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 } else if (act.exit_downed && s.ops.set_edict_downed) {
                     s.ops.set_edict_downed(i, 0, StandPoseFrame(slot));
                 }
+                if (act.request_drop_enemy && s.ops.calm_monster) {
+                    s.ops.calm_monster(i);
+                    info.enemy_idx = 0;
+                }
                 if (act.consume_pickup_edict > 0 && s.ops.consume_pickup) {
                     s.ops.consume_pickup(act.consume_pickup_edict, i);
                 }
 
-                // Явное переключение приседания (упреждающее перед лазом или вставание после него)
+                // Не даём напарникам задохнуться под водой даже вне режима плавания
+                if (act.refresh_air && !act.request_swim && info.in_water >= 2 && s.ops.swim_edict) {
+                    s.ops.swim_edict(i, nullptr, 0.0f, 1);
+                }
+
                 if (act.request_crouch && s.ops.set_edict_crouch) {
                     if (s.ops.set_edict_crouch(i, act.want_crouch ? 1 : 0)) {
                         slot.ai.crouching = act.want_crouch;
@@ -1297,6 +1306,11 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                         slot.ai.crouching = false;
                     }
                     s.ops.teleport_edict_near(i, p1_info.origin, p1_info.v_angle[1]);
+                } else if (act.request_swim && s.ops.swim_edict) {
+                    s.ops.swim_edict(i, act.swim_target, act.swim_speed, act.refresh_air ? 1 : 0);
+                    if (act.request_face_yaw) {
+                        ApplyTurnTowardsYaw(i, act.target_yaw, max_turn_per_tick);
+                    }
                 } else if (act.request_jump && s.ops.jump_edict) {
                     if (slot.ai.crouching && s.ops.set_edict_crouch && s.ops.set_edict_crouch(i, 0)) {
                         slot.ai.crouching = false;
@@ -1304,13 +1318,23 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     if (s.ops.jump_edict(i, act.jump_yaw, act.jump_fwd_speed, act.jump_up_speed)) {
                         ApplyTurnTowardsYaw(i, act.jump_yaw, 0.0f);
                     }
+                } else if (act.request_air_steer && s.ops.set_edict_velocity_xy) {
+                    const float rad = act.air_steer_yaw * kDegToRad;
+                    const float cur_spd_xy = std::hypot(info.velocity[0], info.velocity[1]);
+                    if (cur_spd_xy < act.air_steer_speed * 0.85f) {
+                        s.ops.set_edict_velocity_xy(
+                            i,
+                            std::cos(rad) * act.air_steer_speed,
+                            std::sin(rad) * act.air_steer_speed);
+                    }
+                    ApplyTurnTowardsYaw(i, act.air_steer_yaw, max_turn_per_tick);
                 } else if (act.request_move_step) {
-                    const float d_pl = has_p1 ? Dist3D(info.origin, p1_info.origin) : 200.0f;
                     float used_yaw = act.move_yaw;
-                    const bool moved = ExecuteCompanionMoveStep(
-                        i, slot, info, act, cin.player_crouching, d_pl, used_yaw);
+                    const bool moved = ExecuteCompanionMoveStep(i, slot, info, act, used_yaw);
                     const float face_yaw = moved ? used_yaw : act.target_yaw;
-                    ApplyTurnTowardsYaw(i, face_yaw, act.lock_facing_to_movement ? max_turn_per_tick : (max_turn_per_tick * 0.75f));
+                    ApplyTurnTowardsYaw(
+                        i, face_yaw,
+                        act.lock_facing_to_movement ? max_turn_per_tick : (max_turn_per_tick * 0.75f));
                 } else {
                     if (slot.ai.crouching && step_10hz && slot.crouch_hold_ticks <= 0 &&
                         (!has_p1 || !p1_info.player_crouching) && !act.want_crouch) {
@@ -1341,7 +1365,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             ain.main_loop = 1;
             ain.step_10hz = step_10hz;
             ain.dead = info.dead;
-            ain.on_ground = info.on_ground;
+            ain.on_ground = (info.on_ground != 0 || info.in_water >= 2) ? 1 : 0;
             ain.hold_frame_flag = info.is_hold_frame;
             ain.health = info.health;
             ain.engine_frame = info.frame;
@@ -1353,7 +1377,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
 
             int32_t final_frame = aout.new_frame;
             if (!info.dead && !slot.anim.layout.is_custom) {
-                if (!info.on_ground) {
+                if (!info.on_ground && info.in_water < 2) {
                     if (slot.anim.frame < DEQ_PF_JUMP_FIRST || slot.anim.frame > DEQ_PF_JUMP_LAST) {
                         final_frame = DEQ_PF_JUMP_FIRST;
                     } else if (step_10hz && slot.anim.frame < DEQ_PF_JUMP_LAST) {

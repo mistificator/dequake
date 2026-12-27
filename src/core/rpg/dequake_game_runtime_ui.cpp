@@ -1,5 +1,6 @@
 #include "rpg/dequake_game_runtime_internal.hpp"
 #include "patches/PatchKeys.h"
+#include "patches/dequake_runtime_config.h"
 #include "rpg/RpgStateStore.hpp"
 #include "util/ParseUtil.hpp"
 #include "util/StringUtil.hpp"
@@ -163,7 +164,7 @@ void ApplyDialogueEffects(int player_idx, int npc_idx, const DequakeDialogueEffe
     for (int i = 0; i < eff.npc_effect_count; ++i) {
         const auto& ne = eff.npc_effects[i];
         int target_idx = npc_idx;
-        if (ne.target_npc_id[0] != '\0') {
+        if (ne.target_npc_id[0] != '\0' && !EqualsIgnoreCase(ne.target_npc_id, "self")) {
             int found_idx = 0;
             for (int e = 1; e < limit; ++e) {
                 const auto& cand = s.npc_slots[static_cast<std::size_t>(e)];
@@ -290,6 +291,123 @@ bool OpenDialogueWithNpc(int player_idx, int npc_idx, const char* override_dialo
     return true;
 }
 
+int WarpSquadToPlayer(int player_idx) {
+    auto& s = State();
+    if (!s.ops.get_edict_info || !s.ops.teleport_edict_near) return 0;
+    DequakeEdictInfo pinfo{};
+    if (!s.ops.get_edict_info(player_idx, &pinfo) || !pinfo.inuse) return 0;
+
+    const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
+    const int limit = std::min(num_edicts, static_cast<int>(s.npc_slots.size()));
+    int warped = 0;
+
+    for (int i = 2; i < limit; ++i) {
+        auto& slot = s.npc_slots[static_cast<std::size_t>(i)];
+        if (!slot.active || !slot.ai_initialized || !slot.ai.in_squad) continue;
+
+        DequakeEdictInfo ninfo{};
+        if (!s.ops.get_edict_info(i, &ninfo) || !ninfo.inuse) continue;
+
+        if (slot.ai.crouching && s.ops.set_edict_crouch) {
+            s.ops.set_edict_crouch(i, 0);
+            slot.ai.crouching = false;
+        }
+        if (slot.ai.downed && s.ops.set_edict_downed) {
+            slot.ai.downed = false;
+            slot.ai.downed_clear_ms = 0;
+            slot.ai.real_hp = std::max<int32_t>(1, slot.ai.real_hp);
+            s.ops.set_edict_downed(i, 0, StandPoseFrame(slot));
+        }
+        if (s.ops.teleport_edict_near(i, pinfo.origin, pinfo.v_angle[1])) {
+            slot.ai.stuck_ms = 0;
+            slot.ai.is_following = false;
+            slot.ai.air_steer_ms = 0;
+            slot.ai.trail_cursor_seq = s.player_trail.LatestSeq();
+            ++warped;
+        }
+    }
+    return warped;
+}
+
+std::string FormatCompanionAiDebugReport() {
+    auto& s = State();
+    std::ostringstream ss;
+
+    DequakeEdictInfo pinfo{};
+    const bool has_p1 = s.ops.get_edict_info && s.ops.get_edict_info(1, &pinfo) && pinfo.inuse;
+    ss << "=== Dequake Companion AI Debug ===\n";
+    ss << "Trail: " << s.player_trail.Count() << " nodes (seq "
+       << s.player_trail.OldestSeq() << ".." << s.player_trail.LatestSeq() << ")";
+    if (has_p1) {
+        ss << " | Player: xyz(" << static_cast<int>(pinfo.origin[0]) << ","
+           << static_cast<int>(pinfo.origin[1]) << "," << static_cast<int>(pinfo.origin[2])
+           << ") gnd=" << pinfo.on_ground << " wl=" << pinfo.in_water
+           << " cr=" << pinfo.player_crouching;
+    }
+    ss << "\n";
+
+    const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
+    const int limit = std::min(num_edicts, static_cast<int>(s.npc_slots.size()));
+    int shown = 0;
+
+    for (int i = 2; i < limit; ++i) {
+        const auto& slot = s.npc_slots[static_cast<std::size_t>(i)];
+        if (!slot.active || (!slot.ai_initialized && !slot.ai.in_squad)) continue;
+
+        DequakeEdictInfo ninfo{};
+        if (!s.ops.get_edict_info || !s.ops.get_edict_info(i, &ninfo) || !ninfo.inuse) continue;
+
+        const float d_pl = has_p1 ? std::hypot(ninfo.origin[0] - pinfo.origin[0],
+                                               ninfo.origin[1] - pinfo.origin[1]) : 0.0f;
+        const float dz_pl = has_p1 ? (pinfo.origin[2] - ninfo.origin[2]) : 0.0f;
+        const int vis_pl = (has_p1 && s.ops.is_visible) ? s.ops.is_visible(1, i) : 1;
+        const int vis_en = (ninfo.enemy_idx > 0 && s.ops.is_visible) ? s.ops.is_visible(i, ninfo.enemy_idx) : 0;
+
+        char line[384]{};
+        std::snprintf(
+            line, sizeof(line),
+            "#%d %-14s [%s/%s] hp=%d/%d arm=%d wl=%d gnd=%d cr=%d onAlly=%d | "
+            "dPl=%.0f dz=%.0f vis=%d | en=#%d(v=%d) | seq=%llu/%llu stuck=%dms steer=%.0f\n",
+            i,
+            slot.display_name[0] ? slot.display_name : slot.npc_id,
+            slot.ai.debug_state ? slot.ai.debug_state : "?",
+            slot.ai.squad_order == DEQUAKE_SQUAD_HOLD ? "HOLD" : "FLW",
+            slot.ai.real_hp, slot.ai.max_hp, slot.ai.armor,
+            ninfo.in_water, ninfo.on_ground, slot.ai.crouching ? 1 : 0, ninfo.standing_on_ally,
+            d_pl, dz_pl, vis_pl,
+            ninfo.enemy_idx, vis_en,
+            static_cast<unsigned long long>(slot.ai.trail_cursor_seq),
+            static_cast<unsigned long long>(s.player_trail.LatestSeq()),
+            slot.ai.stuck_ms, slot.ai.steer_offset_deg);
+        ss << line;
+        ++shown;
+    }
+
+    if (shown == 0) {
+        ss << "(no active companion AI slots on this map)\n";
+    }
+    return ss.str();
+}
+
+void PrintReportLines(int player_idx, const std::string& report) {
+    std::size_t pos = 0;
+    while (pos < report.size()) {
+        const std::size_t nl = report.find('\n', pos);
+        const std::string line = (nl == std::string::npos)
+                                     ? report.substr(pos)
+                                     : report.substr(pos, nl - pos);
+        if (!line.empty()) {
+            if (player_idx > 0) PrintClient(player_idx, line.c_str());
+            else {
+                const std::string with_nl = line + "\n";
+                PrintLog(with_nl.c_str());
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1U;
+    }
+}
+
 bool HandleRpgConsoleArgs(int player_idx, int arg_offset) {
     auto& ops = State().ops;
     if (!ops.argc || !ops.argv) return false;
@@ -298,17 +416,14 @@ bool HandleRpgConsoleArgs(int player_idx, int arg_offset) {
 
     if (argc <= arg_offset) {
         const std::string rep = store.FormatStatusReport();
-        PrintLog(rep.c_str());
-        if (player_idx > 0) PrintClient(player_idx, "[Dequake RPG] Status printed to console.");
+        PrintReportLines(player_idx, rep);
         return true;
     }
 
     const std::string sub = ToLowerTrimmed(SafeView(ops.argv(arg_offset)));
 
     if (sub == "status") {
-        const std::string rep = store.FormatStatusReport();
-        PrintLog(rep.c_str());
-        if (player_idx > 0) PrintClient(player_idx, rep.c_str());
+        PrintReportLines(player_idx, store.FormatStatusReport());
         return true;
     }
     if (sub == "setflag" && argc > arg_offset + 2) {
@@ -366,8 +481,21 @@ bool HandleSquadConsoleArgs(int player_idx, int arg_offset) {
     if (!s.ops.argc || !s.ops.argv) return false;
     const int argc = s.ops.argc();
     const std::string sub = (argc > arg_offset)
-        ? ToLowerTrimmed(SafeView(s.ops.argv(arg_offset)))
-        : std::string("status");
+                                ? ToLowerTrimmed(SafeView(s.ops.argv(arg_offset)))
+                                : std::string("status");
+
+    if (sub == "debug" || sub == "ai") {
+        PrintReportLines(player_idx, FormatCompanionAiDebugReport());
+        return true;
+    }
+    if (sub == "warp" || sub == "tp") {
+        const int n = WarpSquadToPlayer(player_idx > 0 ? player_idx : 1);
+        char msg[96]{};
+        std::snprintf(msg, sizeof(msg), "[Squad] Warped %d companion(s) to player.\n", n);
+        PrintLog(msg);
+        if (player_idx > 0) PrintClient(player_idx, msg);
+        return true;
+    }
 
     auto& store = rpg::RpgStateStore::Global();
     if (sub == "follow" || sub == "hold") {
@@ -376,17 +504,22 @@ bool HandleSquadConsoleArgs(int player_idx, int arg_offset) {
         for (auto& sl : s.npc_slots) {
             if (sl.active && sl.ai.in_squad) {
                 sl.ai.squad_order = static_cast<int>(ord);
+                sl.ai.is_following = false;
             }
         }
         const char* msg = (sub == "hold") ? "[Squad] Holding position." : "[Squad] Following you.";
-        if (player_idx > 0) PrintClient(player_idx, msg);
+        if (player_idx > 0) {
+            PrintClient(player_idx, msg);
+            PrintCenter(player_idx, msg);
+        }
         PrintLog(msg);
         return true;
     }
 
     SyncSquadMembersToStore();
     char buf[256]{};
-    std::snprintf(buf, sizeof(buf), "[Squad] Active companions: %zu\n", store.SquadMembers().size());
+    std::snprintf(buf, sizeof(buf), "[Squad] Active companions: %zu (use: dq_squad follow|hold|debug|warp)\n",
+                  store.SquadMembers().size());
     PrintLog(buf);
     if (player_idx > 0) PrintClient(player_idx, buf);
     return true;
@@ -398,8 +531,8 @@ bool AnyPlayerModalOpen() noexcept {
     const auto& s = State();
     if (s.hero_ui.IsOpen()) return true;
     const int maxcl = (s.attached && s.ops.get_maxclients)
-        ? std::min(s.ops.get_maxclients(), DEQ_MAX_DIALOGUE_CLIENTS)
-        : 1;
+                          ? std::min(s.ops.get_maxclients(), DEQ_MAX_DIALOGUE_CLIENTS)
+                          : 1;
     for (int i = 0; i < maxcl; ++i) {
         if (dequake_dlg_is_open(i) || s.player_ui[static_cast<std::size_t>(i)].journal_open) {
             return true;
@@ -468,7 +601,7 @@ int FindNpcUnderCrosshair(int player_idx) {
 
         const float dx = ninfo.origin[0] - eye[0];
         const float dy = ninfo.origin[1] - eye[1];
-        const float dz = (ninfo.origin[2] + 16.0f) - eye[2];
+        const float dz = (ninfo.origin[2] + (slot.ai.downed ? -10.0f : 16.0f)) - eye[2];
         const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (dist < 8.0f || dist > kTalkRange) continue;
 
@@ -491,10 +624,12 @@ std::string HandleDebugCommand(std::string_view line) {
     const std::size_t sp = trimmed.find(' ');
     const std::string verb = ToLowerAscii(sp == std::string_view::npos ? trimmed : trimmed.substr(0, sp));
     const std::string_view rest = (sp == std::string_view::npos)
-        ? std::string_view{}
-        : TrimAscii(trimmed.substr(sp + 1U));
+                                      ? std::string_view{}
+                                      : TrimAscii(trimmed.substr(sp + 1U));
 
     if (verb == "ping") return "OK PONG";
+    if (verb == "ai_debug") return "OK\n" + FormatCompanionAiDebugReport();
+    if (verb == "squad_warp") return "OK warped " + std::to_string(WarpSquadToPlayer(1));
 
     if (verb == "status") {
         nlohmann::json j;
@@ -505,6 +640,7 @@ std::string HandleDebugCommand(std::string_view line) {
         for (const auto& sl : s.npc_slots) if (sl.active) ++npc_cnt;
         j["npcs"] = npc_cnt;
         j["squad"] = rpg::RpgStateStore::Global().SquadMembers().size();
+        j["trail"] = s.player_trail.Count();
 
         DequakeEdictInfo pinfo{};
         if (s.ops.get_edict_info && s.ops.get_edict_info(1, &pinfo) && pinfo.inuse) {
@@ -617,6 +753,7 @@ void dequake_rt_on_client_begin(int player_idx) {
     if (!ValidPlayerIdx(player_idx)) return;
     auto& store = dequake::rpg::RpgStateStore::Global();
 
+    // Мягкий старт без всплывающего окна: подхватываем ник и скин игрока из Quake II
     if (!store.IsHeroCreated() && player_idx == 1) {
         char nick[48]{};
         char skin[96]{};
@@ -625,16 +762,16 @@ void dequake_rt_on_client_begin(int player_idx) {
 
         const std::string low_skin = ToLowerTrimmed(SafeView(skin));
         const auto gender = low_skin.starts_with("female/")
-            ? dequake::rpg::RpgHeroGender::Female
-            : dequake::rpg::RpgHeroGender::Male;
+                                ? dequake::rpg::RpgHeroGender::Female
+                                : dequake::rpg::RpgHeroGender::Male;
         const std::string_view raw_nick = TrimAscii(SafeView(nick));
         const std::string_view fallback_name = (gender == dequake::rpg::RpgHeroGender::Female)
-            ? std::string_view("Kira")
-            : std::string_view("Bitterman");
+                                                   ? std::string_view("Kira")
+                                                   : std::string_view("Bitterman");
         const std::string_view final_name = IsPlaceholderHeroName(raw_nick) ? fallback_name : raw_nick;
         const std::string_view final_skin = low_skin.empty()
-            ? std::string_view("male/grunt")
-            : std::string_view(low_skin);
+                                                ? std::string_view("male/grunt")
+                                                : std::string_view(low_skin);
 
         store.SetHeroProfile(gender, final_name, final_skin, true);
     } else if (store.IsHeroCreated() && player_idx == 1 && s.ops.set_player_skin) {
@@ -708,6 +845,24 @@ int dequake_rt_on_client_command(int player_idx) {
     PlayerUiState* ui = UiForPlayer(player_idx);
     const std::string cmd = ToLowerTrimmed(SafeView(s.ops.argv(0)));
     if (cmd.empty()) return 0;
+
+    // Диагностические и консольные команды доступны всегда
+    if (cmd == "dq_ai") {
+        const std::string arg1 = (s.ops.argc && s.ops.argc() > 1)
+        ? ToLowerTrimmed(SafeView(s.ops.argv(1)))
+        : std::string{};
+        if (arg1 == "warp" || arg1 == "tp") {
+            const int n = WarpSquadToPlayer(player_idx);
+            char msg[96]{};
+            std::snprintf(msg, sizeof(msg), "[Squad] Warped %d companion(s) to player.", n);
+            PrintClient(player_idx, msg);
+        } else {
+            PrintReportLines(player_idx, FormatCompanionAiDebugReport());
+        }
+        return 1;
+    }
+    if (cmd == "dq_squad") return HandleSquadConsoleArgs(player_idx, 1) ? 1 : 0;
+    if (cmd == "dq_rpg")   return HandleRpgConsoleArgs(player_idx, 1) ? 1 : 0;
 
     const bool hero_open = (player_idx == 1 && s.hero_ui.IsOpen());
     const bool dlg_open = (dequake_dlg_is_open(player_idx - 1) != 0);
@@ -886,8 +1041,6 @@ int dequake_rt_on_client_command(int player_idx) {
         return 1;
     }
 
-    if (cmd == "dq_rpg")   return HandleRpgConsoleArgs(player_idx, 1) ? 1 : 0;
-    if (cmd == "dq_squad") return HandleSquadConsoleArgs(player_idx, 1) ? 1 : 0;
     if (cmd == "dq_hud" && s.ops.argc && s.ops.argc() >= 2) {
         ApplyHudProfileNow(s.ops.argv(1));
         return 1;
@@ -900,6 +1053,18 @@ int dequake_rt_on_server_command(void) {
     auto& s = State();
     if (!s.attached || !s.ops.argc || !s.ops.argv || s.ops.argc() < 2) return 0;
     const std::string sub = ToLowerTrimmed(SafeView(s.ops.argv(1)));
+    if (sub == "dq_ai") {
+        const std::string arg2 = (s.ops.argc() >= 3) ? ToLowerTrimmed(SafeView(s.ops.argv(2))) : std::string{};
+        if (arg2 == "warp" || arg2 == "tp") {
+            const int n = WarpSquadToPlayer(1);
+            char msg[96]{};
+            std::snprintf(msg, sizeof(msg), "[Squad] Warped %d companion(s) to player.\n", n);
+            PrintLog(msg);
+        } else {
+            PrintReportLines(0, FormatCompanionAiDebugReport());
+        }
+        return 1;
+    }
     if (sub == "dq_rpg")   return HandleRpgConsoleArgs(0, 2) ? 1 : 0;
     if (sub == "dq_squad") return HandleSquadConsoleArgs(0, 2) ? 1 : 0;
     if (sub == "dq_hud" && s.ops.argc() >= 3) {

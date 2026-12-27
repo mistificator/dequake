@@ -31,7 +31,14 @@ enum PlayerTrailFlags : std::uint32_t {
     kTrailJumpTakeoff = 1u << 1,
     kTrailJumpLand    = 1u << 2,
     kTrailInWater     = 1u << 3,
-    kTrailTeleportGap = 1u << 4
+    kTrailTeleportGap = 1u << 4,
+    kTrailDropOff     = 1u << 5 // Спуск / спрыгивание в люк или с уступа вниз
+};
+
+// Флаги проверок прохода для is_step_clear / can_walk_direct
+enum StepProbeFlags : int {
+    kProbeCrouched     = 1 << 0,
+    kProbeAllowDropoff = 1 << 1
 };
 
 struct PlayerTrailNode {
@@ -40,10 +47,9 @@ struct PlayerTrailNode {
     float yaw = 0.0f;
     float velocity[3]{};
     std::uint32_t flags = kTrailNone;
-    std::uint64_t paired_land_seq = 0; // Для kTrailJumpTakeoff: seq узла приземления
+    std::uint64_t paired_land_seq = 0; // Для JumpTakeoff и DropOff: seq точки приземления
 };
 
-// Кольцевой буфер маршрута игрока с записью прыжков, приседаний и телепортов
 class PlayerBreadcrumbTrail {
 public:
     static constexpr std::size_t kCapacity = 256;
@@ -83,6 +89,7 @@ private:
     float prev_yaw_ = 0.0f;
     bool prev_on_ground_ = true;
     bool prev_crouching_ = false;
+    bool prev_in_water_ = false;
     std::uint64_t pending_takeoff_seq_ = 0;
 };
 
@@ -111,26 +118,31 @@ struct CompanionAiState {
     bool hp_buffer_applied = false;
     std::int32_t prev_engine_hp = 100;
 
-    // Состояние навигации AI-1 (след игрока, обход препятствий, тактический ритм боя)
     std::uint64_t trail_cursor_seq = 0;
     int repath_timer_ms = 0;
     int stuck_escape_sign = 1;
     int stuck_escape_cooldown_ms = 0;
-    int combat_burst_ms = 0;      // > 0: стоим и ведём прицельный огонь по врагу
-    int combat_reposition_ms = 0; // > 0: короткая перебежка корпусом вперёд
+    int combat_burst_ms = 0;
+    int combat_reposition_ms = 0;
     float combat_move_yaw = 0.0f;
+    int unseen_enemy_ms = 0;
     int progress_check_ms = 0;
 
-    bool is_following = false;    // Гистерезис: false = спокойно стоит, true = догоняет игрока
-    float steer_offset_deg = 0.0f; // Запомненный угол обхода препятствия
-    int steer_hold_ms = 0;         // Удержание угла обхода (убирает дёрганье влево-вправо)
+    bool is_following = false;
+    float steer_offset_deg = 0.0f;
+    int steer_hold_ms = 0;
+
+    float air_move_yaw = 0.0f;
+    int air_steer_ms = 0;
+
+    const char* debug_state = "IDLE";
 };
 
 struct CompanionTickInput {
     int tick_ms = 25;
     int npc_idx = 0;
     int player_idx = 1;
-    int squad_slot_index = 0; // 0, 1, 2... — разведение строя для 2+ напарников
+    int squad_slot_index = 0;
     int squad_total = 1;
     const char* display_name = "Companion";
 
@@ -138,6 +150,8 @@ struct CompanionTickInput {
     float npc_yaw = 0.0f;
     std::int32_t engine_hp = 100;
     bool npc_on_ground = true;
+    int npc_waterlevel = 0;       // 0..3
+    bool standing_on_ally = false;
 
     bool has_enemy = false;
     float enemy_origin[3]{};
@@ -149,15 +163,15 @@ struct CompanionTickInput {
     std::int32_t player_armor = 0;
     bool player_low_ammo = false;
     bool player_crouching = false;
+    int player_waterlevel = 0;
     bool visible_to_player = true;
 
     bool hostiles_nearby = false;
     CompanionPickupCandidate nearest_pickup{};
 
-    // Расширения AI-1 (все опциональны — значения по умолчанию сохраняют обратную совместимость)
     const PlayerBreadcrumbTrail* player_trail = nullptr;
-    bool (*can_walk_direct)(int npc_idx, const float target[3], int crouched) = nullptr;
-    bool (*is_step_clear)(int npc_idx, float yaw_deg, float dist, int crouched) = nullptr;
+    bool (*can_walk_direct)(int npc_idx, const float target[3], int move_flags) = nullptr;
+    bool (*is_step_clear)(int npc_idx, float yaw_deg, float dist, int move_flags) = nullptr;
 
     bool enemy_visible = true;
     bool in_player_line_of_fire = false;
@@ -188,7 +202,6 @@ struct CompanionTickActions {
 
     char hud_notice[160]{};
 
-    // Расширенные команды AI-1 (приседание, точный прыжок, принудительный разворот по курсу)
     bool request_crouch = false;
     bool want_crouch = false;
 
@@ -196,6 +209,17 @@ struct CompanionTickActions {
     float jump_yaw = 0.0f;
     float jump_fwd_speed = 0.0f;
     float jump_up_speed = 0.0f;
+
+    bool request_air_steer = false;
+    float air_steer_yaw = 0.0f;
+    float air_steer_speed = 0.0f;
+
+    bool request_swim = false;
+    float swim_target[3]{};
+    float swim_speed = 0.0f;
+    bool refresh_air = false;
+
+    bool request_drop_enemy = false;
 
     bool request_face_yaw = false;
     float target_yaw = 0.0f;

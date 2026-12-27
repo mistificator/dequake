@@ -68,6 +68,14 @@ inline std::string ToLowerAscii(std::string_view sv) {
     return out;
 }
 
+inline std::string ToUpperAscii(std::string_view sv) {
+    std::string out(sv.size(), '\0');
+    std::transform(sv.begin(), sv.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return out;
+}
+
 inline std::string ToLowerTrimmed(std::string_view sv) {
     return ToLowerAscii(TrimAscii(sv));
 }

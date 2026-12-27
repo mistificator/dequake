@@ -73,24 +73,31 @@ void ComputeJumpImpulse(
 
     out_yaw = (horiz > 1e-3f) ? WrapAngle360(std::atan2(dy, dx) * kRadToDeg) : 0.0f;
 
-    const float apex = std::clamp(std::max(dz + 28.0f, 44.0f), 44.0f, 96.0f);
-    const float up_v = std::clamp(std::sqrt(2.0f * kGravity * apex), 270.0f, 360.0f);
+    // Спрыгивание вниз (в дырку в полу или с уступа) — короткий контролируемый шаг-подскок
+    if (dz < -28.0f) {
+        out_up_speed = 140.0f;
+        out_fwd_speed = std::clamp(horiz * 2.0f + 45.0f, 105.0f, 220.0f);
+        return;
+    }
+
+    const float apex = std::clamp(std::max(dz + 30.0f, 46.0f), 46.0f, 102.0f);
+    const float up_v = std::clamp(std::sqrt(2.0f * kGravity * apex), 275.0f, 365.0f);
 
     const float disc = std::max(0.0f, up_v * up_v - 2.0f * kGravity * dz);
     const float flight_t = std::max(0.24f, (up_v + std::sqrt(disc)) / kGravity);
-    const float fwd_v = std::clamp((horiz + 22.0f) / flight_t, 125.0f, 340.0f);
+    const float fwd_v = std::clamp((horiz + 26.0f) / flight_t, 130.0f, 340.0f);
 
     out_up_speed = up_v;
     out_fwd_speed = fwd_v;
 }
 
-// 9-лучевое руление с памятью угла обхода (убирает дёрганье влево-вправо у препятствий)
+// 9-лучевое руление с памятью угла обхода
 float PickSteeredYaw(
     CompanionAiState& st,
     const CompanionTickInput& in,
     float desired_yaw,
     float probe_dist,
-    bool crouched,
+    int probe_flags,
     bool& out_all_blocked) noexcept {
     float base_yaw = WrapAngle360(desired_yaw);
     if (in.has_separation) {
@@ -107,20 +114,17 @@ float PickSteeredYaw(
         return base_yaw;
     }
 
-    const float check_dist = std::clamp(probe_dist, 18.0f, 40.0f);
-    const int cr = crouched ? 1 : 0;
+    const float check_dist = std::clamp(probe_dist, 16.0f, 36.0f);
 
-    // Если прямой путь свободен — постепенно сбрасываем смещение обхода
-    if (st.steer_hold_ms <= 0 && in.is_step_clear(in.npc_idx, base_yaw, check_dist, cr)) {
+    if (st.steer_hold_ms <= 0 && in.is_step_clear(in.npc_idx, base_yaw, check_dist, probe_flags)) {
         st.steer_offset_deg = 0.0f;
         out_all_blocked = false;
         return base_yaw;
     }
 
-    // Удерживаем ранее выбранный рабочий угол обхода, чтобы корпус не вибрировал
     if (st.steer_hold_ms > 0) {
         const float held = WrapAngle360(base_yaw + st.steer_offset_deg);
-        if (in.is_step_clear(in.npc_idx, held, check_dist, cr)) {
+        if (in.is_step_clear(in.npc_idx, held, check_dist, probe_flags)) {
             out_all_blocked = false;
             return held;
         }
@@ -137,7 +141,7 @@ float PickSteeredYaw(
 
     for (float off : offsets) {
         const float cand = WrapAngle360(base_yaw + off);
-        if (in.is_step_clear(in.npc_idx, cand, check_dist, cr)) {
+        if (in.is_step_clear(in.npc_idx, cand, check_dist, probe_flags)) {
             st.steer_offset_deg = off;
             st.steer_hold_ms = (std::abs(off) > 1.0f) ? 350 : 0;
             out_all_blocked = false;
@@ -149,40 +153,44 @@ float PickSteeredYaw(
     return base_yaw;
 }
 
-void EmitMoveAction(
+bool EmitMoveAction(
     CompanionAiState& st,
     const CompanionTickInput& in,
     float desired_yaw,
     float speed_u_per_sec,
     float target_z,
     bool want_crouch,
+    bool allow_dropoff,
     CompanionTickActions& out) noexcept {
     const float dt = static_cast<float>(std::clamp(in.tick_ms, 10, 100)) * 0.001f;
     const float eff_speed = want_crouch ? std::min(speed_u_per_sec, 150.0f) : speed_u_per_sec;
     const float step_dist = std::clamp(eff_speed * dt, 2.0f, 20.0f);
 
+    int probe_flags = 0;
+    if (want_crouch)   probe_flags |= kProbeCrouched;
+    if (allow_dropoff) probe_flags |= kProbeAllowDropoff;
+
     bool blocked = false;
     const float steered_yaw = PickSteeredYaw(
-        st, in, desired_yaw, std::max(step_dist * 2.2f, 22.0f), want_crouch, blocked);
+        st, in, desired_yaw, std::max(step_dist * 2.0f, 20.0f), probe_flags, blocked);
 
     if (blocked && st.stuck_escape_cooldown_ms <= 0) {
         st.stuck_escape_sign = -st.stuck_escape_sign;
-        st.stuck_escape_cooldown_ms = 750;
+        st.stuck_escape_cooldown_ms = 700;
     }
 
     out.request_move_step = true;
     out.move_yaw = steered_yaw;
     out.move_dist = step_dist;
     out.move_target_z = target_z;
-    out.allow_crouch_jump = false; // Прыжки и приседания управляются явно, без слепого спама
+    out.allow_crouch_jump = false;
 
     out.request_face_yaw = true;
     out.target_yaw = steered_yaw;
     out.lock_facing_to_movement = true;
+    return !blocked;
 }
 
-// Стабильная точка подхода около игрока: НЕ зависит от поворота камеры игрока (player_yaw),
-// поэтому при повороте мыши напарники не бегают вокруг вас по кругу
 void ComputeStableApproachTarget(
     const CompanionTickInput& in,
     float desired_standoff,
@@ -195,11 +203,9 @@ void ComputeStableApproachTarget(
                         ? WrapAngle360(std::atan2(dy, dx) * kRadToDeg)
                         : WrapAngle360(in.player_yaw + 180.0f);
 
-    // Разводим 2+ напарников веером на +-24° от линии подхода, чтобы не толкались в одной точке
     if (in.squad_total > 1) {
         const float fan_sign = (in.squad_slot_index % 2 == 0) ? 1.0f : -1.0f;
-        const float fan_deg = 22.0f * fan_sign;
-        dir_yaw = WrapAngle360(dir_yaw + fan_deg);
+        dir_yaw = WrapAngle360(dir_yaw + 22.0f * fan_sign);
     }
 
     const float rad = dir_yaw * kDegToRad;
@@ -221,6 +227,7 @@ void PlayerBreadcrumbTrail::Clear() noexcept {
     has_prev_ = false;
     prev_on_ground_ = true;
     prev_crouching_ = false;
+    prev_in_water_ = false;
     pending_takeoff_seq_ = 0;
 }
 
@@ -276,6 +283,7 @@ void PlayerBreadcrumbTrail::RecordSample(
         prev_yaw_ = yaw;
         prev_on_ground_ = on_ground;
         prev_crouching_ = crouching;
+        prev_in_water_ = in_water;
         has_prev_ = true;
         return;
     }
@@ -289,25 +297,28 @@ void PlayerBreadcrumbTrail::RecordSample(
         prev_yaw_ = yaw;
         prev_on_ground_ = on_ground;
         prev_crouching_ = crouching;
+        prev_in_water_ = in_water;
         return;
     }
 
-    // 1. Момент отрыва при прыжке игрока
-    if (prev_on_ground_ && !on_ground && velocity && velocity[2] > 95.0f) {
-        const PlayerTrailNode& takeoff = PushNode(
-            prev_origin_, prev_yaw_, velocity, base_flags | kTrailJumpTakeoff);
+    // 1. Отрыв от земли: либо прыжок (vz > 90), либо шаг в люк / с уступа вниз (kTrailDropOff)
+    if (prev_on_ground_ && !on_ground && !in_water) {
+        const bool is_upward_jump = (velocity && velocity[2] > 90.0f);
+        const std::uint32_t tk_flag = is_upward_jump ? kTrailJumpTakeoff : kTrailDropOff;
+        const PlayerTrailNode& takeoff = PushNode(prev_origin_, prev_yaw_, velocity, base_flags | tk_flag);
         pending_takeoff_seq_ = takeoff.seq;
     }
-    // 2. Момент приземления (привязываем пару только если прыжок реально сместил игрока)
-    else if (!prev_on_ground_ && on_ground) {
-        const PlayerTrailNode& land = PushNode(
-            origin, yaw, velocity, base_flags | kTrailJumpLand);
+    // 2. Приземление на землю ИЛИ падение в воду — связываем пару Takeoff/DropOff -> Land
+    else if ((!prev_on_ground_ && on_ground) || (!prev_in_water_ && in_water)) {
+        const PlayerTrailNode& land = PushNode(origin, yaw, velocity, base_flags | kTrailJumpLand);
         if (pending_takeoff_seq_ != 0) {
             if (const PlayerTrailNode* tk_const = FindBySeq(pending_takeoff_seq_)) {
                 const float h_dist = Dist2D(tk_const->origin, land.origin);
                 const float dz = land.origin[2] - tk_const->origin[2];
-                // Игнорируем «прыжок на месте» (подпрыгнул и приземлился там же)
-                if (h_dist >= 32.0f || dz >= 18.0f) {
+                const bool is_drop = (tk_const->flags & kTrailDropOff) != 0u;
+                // Сохраняем пару, если реально перепрыгнули препятствие или спустились вниз (> 26u)
+                if ((!is_drop && (h_dist >= 32.0f || dz >= 18.0f)) ||
+                    (is_drop && (dz <= -26.0f || in_water))) {
                     const_cast<PlayerTrailNode*>(tk_const)->paired_land_seq = land.seq;
                 }
             }
@@ -318,7 +329,7 @@ void PlayerBreadcrumbTrail::RecordSample(
     else if (on_ground && crouching != prev_crouching_) {
         PushNode(origin, yaw, velocity, base_flags);
     }
-    // 4. Регулярные узлы маршрута
+    // 4. Регулярные узлы маршрута (на земле и в воде)
     else if (on_ground || in_water) {
         const PlayerTrailNode* last = FindBySeq(LatestSeq());
         const bool far_enough = !last ||
@@ -333,6 +344,7 @@ void PlayerBreadcrumbTrail::RecordSample(
     prev_yaw_ = yaw;
     prev_on_ground_ = on_ground;
     prev_crouching_ = crouching;
+    prev_in_water_ = in_water;
 }
 
 const PlayerTrailNode* PlayerBreadcrumbTrail::FindBySeq(std::uint64_t seq) const noexcept {
@@ -360,7 +372,7 @@ const PlayerTrailNode* PlayerBreadcrumbTrail::FindNearest(
         const PlayerTrailNode& n = nodes_[(oldest_idx + i) % kCapacity];
         const float dxy = Dist2D(pos, n.origin);
         const float dz = std::abs(pos[2] - n.origin[2]);
-        if (dxy > max_dist_xy || dz > 140.0f) continue;
+        if (dxy > max_dist_xy || dz > 160.0f) continue;
 
         const float score = dxy + dz * 2.0f - static_cast<float>(i) * 0.25f;
         if (score < best_score) {
@@ -408,11 +420,15 @@ void CompanionAi::InitState(
     st.combat_burst_ms = 750;
     st.combat_reposition_ms = 0;
     st.combat_move_yaw = 0.0f;
+    st.unseen_enemy_ms = 0;
     st.progress_check_ms = 0;
 
     st.is_following = false;
     st.steer_offset_deg = 0.0f;
     st.steer_hold_ms = 0;
+    st.air_move_yaw = 0.0f;
+    st.air_steer_ms = 0;
+    st.debug_state = "IDLE";
 }
 
 int CompanionAi::ComputeDesiredPickupMask(const CompanionAiState& st) noexcept {
@@ -477,17 +493,15 @@ bool CompanionAi::ReviveManually(
     st.downed = false;
     st.downed_clear_ms = 0;
     st.real_hp = std::max<std::int32_t>(20, st.max_hp / 4);
+    st.debug_state = "IDLE";
 
     out.exit_downed = true;
-    if ((st.ai_flags & DEQ_AI_FLAG_ESSENTIAL_DOWNED) != 0) {
-        out.set_engine_hp = true;
-        out.new_engine_hp = kEssentialHpBuffer + st.real_hp;
-        st.prev_engine_hp = out.new_engine_hp;
-    } else {
-        out.set_engine_hp = true;
-        out.new_engine_hp = st.real_hp;
-        st.prev_engine_hp = out.new_engine_hp;
-    }
+    out.refresh_air = true;
+    out.set_engine_hp = true;
+    out.new_engine_hp = ((st.ai_flags & DEQ_AI_FLAG_ESSENTIAL_DOWNED) != 0)
+                            ? (kEssentialHpBuffer + st.real_hp)
+                            : st.real_hp;
+    st.prev_engine_hp = out.new_engine_hp;
 
     const char* who = (display_name && display_name[0] != '\0') ? display_name : "Companion";
     std::snprintf(out.hud_notice, sizeof(out.hud_notice), "[Squad] %s is back on their feet!", who);
@@ -520,9 +534,15 @@ void CompanionAi::Tick(
     st.repath_timer_ms = std::max(0, st.repath_timer_ms - dt);
     st.stuck_escape_cooldown_ms = std::max(0, st.stuck_escape_cooldown_ms - dt);
     st.steer_hold_ms = std::max(0, st.steer_hold_ms - dt);
+    st.air_steer_ms = std::max(0, st.air_steer_ms - dt);
+
+    // Напарники в отряде не задыхаются под водой (исключает бесконечный цикл утопления на дне)
+    if (st.in_squad) {
+        out.refresh_air = true;
+    }
 
     // ------------------------------------------------------------------------
-    // 1. Essential Downed (HP-буфер +1000, поглощение бронёй, нокдаун и подъём с 1 HP)
+    // 1. Essential Downed (HP-буфер +1000, броня, нокдаун и безопасный подъём)
     // ------------------------------------------------------------------------
     const bool essential = (st.ai_flags & DEQ_AI_FLAG_ESSENTIAL_DOWNED) != 0;
     if (essential) {
@@ -552,6 +572,7 @@ void CompanionAi::Tick(
                 st.crouching = false;
                 st.is_following = false;
                 st.combat_reposition_ms = 0;
+                st.debug_state = "DOWNED";
                 out.enter_downed = true;
                 out.set_engine_hp = true;
                 out.new_engine_hp = kEssentialHpBuffer + 100;
@@ -573,6 +594,7 @@ void CompanionAi::Tick(
     }
 
     if (st.downed) {
+        st.debug_state = "DOWNED";
         if (!in.hostiles_nearby) {
             st.downed_clear_ms += dt;
             if (st.downed_clear_ms >= 3000) {
@@ -583,6 +605,12 @@ void CompanionAi::Tick(
                 out.set_engine_hp = true;
                 out.new_engine_hp = essential ? (kEssentialHpBuffer + 1) : 1;
                 st.prev_engine_hp = out.new_engine_hp;
+                // Если напарник очнулся в воде, пока игрок уже на суше или далеко — сразу вытаскиваем к отряду
+                if (in.has_player &&
+                    ((in.npc_waterlevel >= 2 && in.player_waterlevel < 2) ||
+                     (Dist2D(in.npc_origin, in.player_origin) > 600.0f && !in.visible_to_player))) {
+                    out.request_teleport_to_player = true;
+                }
                 std::snprintf(out.hud_notice, sizeof(out.hud_notice), "[Squad] %s recovered (1 HP).", who);
             }
         } else {
@@ -592,11 +620,45 @@ void CompanionAi::Tick(
     }
 
     // ------------------------------------------------------------------------
-    // 2. Вежливый подбор ресурсов (HP / броня / патроны)
+    // 1.5. Сход с головы союзника/игрока (чтобы Вэнс не бегал по голове Джины)
     // ------------------------------------------------------------------------
-    if (IsPickupAllowedForCompanion(st, in, in.nearest_pickup)) {
+    if (in.standing_on_ally && st.jump_cooldown_ms <= 0) {
+        st.debug_state = "UNSTACK";
+        float escape_yaw = WrapAngle360(in.npc_yaw + 90.0f * static_cast<float>(st.stuck_escape_sign));
+        if (in.has_separation && std::hypot(in.separation_vec[0], in.separation_vec[1]) > 0.1f) {
+            escape_yaw = WrapAngle360(std::atan2(in.separation_vec[1], in.separation_vec[0]) * kRadToDeg);
+        }
+        out.request_jump = true;
+        out.jump_yaw = escape_yaw;
+        out.jump_fwd_speed = 165.0f;
+        out.jump_up_speed = 120.0f;
+        out.request_face_yaw = true;
+        out.target_yaw = escape_yaw;
+        st.jump_cooldown_ms = 400;
+        st.air_move_yaw = out.jump_yaw;
+        st.air_steer_ms = 650;
+        return;
+    }
+
+    // 1.6. Подруливание в воздухе после прыжка/освобождения с рампы (чтобы не падать обратно в нишу)
+    if (!in.npc_on_ground && in.npc_waterlevel < 2 && st.air_steer_ms > 0) {
+        st.debug_state = "AIR_STEER";
+        out.request_air_steer = true;
+        out.air_steer_yaw = st.air_move_yaw;
+        out.air_steer_speed = 195.0f;
+        out.request_face_yaw = true;
+        out.target_yaw = st.air_move_yaw;
+        out.lock_facing_to_movement = true;
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Вежливый подбор ресурсов (только на суше / мелководье)
+    // ------------------------------------------------------------------------
+    if (in.npc_waterlevel < 2 && IsPickupAllowedForCompanion(st, in, in.nearest_pickup)) {
         const auto& pk = in.nearest_pickup;
         if (pk.dist_to_npc <= 54.0f) {
+            st.debug_state = "LOOT";
             out.consume_pickup_edict = pk.item_edict;
             if (pk.kind == CompanionPickupKind::Health) {
                 st.real_hp = std::min(st.max_hp, st.real_hp + std::max(10, pk.amount));
@@ -612,21 +674,21 @@ void CompanionAi::Tick(
             }
             return;
         } else if (!in.has_enemy || (pk.kind == CompanionPickupKind::Health && st.real_hp <= st.max_hp / 3)) {
+            st.debug_state = "LOOT";
             const float pk_yaw = YawToPoint(in.npc_origin, pk.origin);
-            EmitMoveAction(st, in, pk_yaw, 235.0f, pk.origin[2], false, out);
+            EmitMoveAction(st, in, pk_yaw, 230.0f, pk.origin[2], false, false, out);
             return;
         }
     }
 
     // ------------------------------------------------------------------------
-    // 3. Тактический бой
+    // 3. Тактический бой (без зависания лицом в стену)
     // ------------------------------------------------------------------------
     const bool is_follow_squad = st.in_squad && (st.squad_order == 0) && in.has_player;
     const float dist_to_player = in.has_player ? Dist2D(in.npc_origin, in.player_origin) : 0.0f;
-    const bool must_catch_up_first = is_follow_squad && (dist_to_player > 540.0f) && !in.visible_to_player;
+    const bool must_catch_up_first = is_follow_squad && (dist_to_player > 520.0f) && !in.visible_to_player;
 
-    if (in.has_enemy && !must_catch_up_first) {
-        st.stuck_ms = 0;
+    if (in.has_enemy && !must_catch_up_first && in.npc_waterlevel < 2) {
         st.is_following = false;
 
         if (st.crouching && !in.player_crouching) {
@@ -638,6 +700,21 @@ void CompanionAi::Tick(
         const float enemy_yaw = YawToPoint(in.npc_origin, in.enemy_origin);
         const float pref_range = std::clamp(in.preferred_combat_range, 110.0f, 380.0f);
 
+        if (in.enemy_visible) {
+            st.unseen_enemy_ms = 0;
+            st.stuck_ms = 0;
+        } else {
+            st.unseen_enemy_ms += dt;
+            // Если враг за стеной > 2.2 сек — сбрасываем его, чтобы не упираться в стену
+            if (st.unseen_enemy_ms >= 2200) {
+                st.unseen_enemy_ms = 0;
+                st.combat_reposition_ms = 0;
+                out.request_drop_enemy = true;
+                st.debug_state = "DROP_ENEMY";
+                return;
+            }
+        }
+
         if (in.in_player_line_of_fire && st.combat_reposition_ms <= 0) {
             st.dodge_dir = -st.dodge_dir;
             st.combat_move_yaw = WrapAngle360(enemy_yaw + 85.0f * static_cast<float>(st.dodge_dir));
@@ -646,8 +723,20 @@ void CompanionAi::Tick(
         }
 
         if (st.combat_reposition_ms > 0) {
+            st.debug_state = "COMBAT_MOVE";
             st.combat_reposition_ms = std::max(0, st.combat_reposition_ms - dt);
-            EmitMoveAction(st, in, st.combat_move_yaw, 240.0f, in.enemy_origin[2], false, out);
+            const bool clear = EmitMoveAction(
+                st, in, st.combat_move_yaw, 235.0f, in.enemy_origin[2], false, false, out);
+            if (!clear) {
+                // Путь перебежки упёрся в стену — прерываем перебежку и сразу поворачиваемся к врагу
+                st.combat_reposition_ms = 0;
+                st.combat_burst_ms = 900;
+                out.request_move_step = false;
+                out.request_face_yaw = false;
+                out.request_face_point = true;
+                std::memcpy(out.face_point, in.enemy_origin, sizeof(out.face_point));
+                return;
+            }
             if (st.combat_reposition_ms == 0) {
                 st.combat_burst_ms = 1100;
                 st.dodge_cooldown_ms = 1300;
@@ -656,12 +745,22 @@ void CompanionAi::Tick(
         }
 
         if (!in.enemy_visible && enemy_dist > 110.0f) {
-            EmitMoveAction(st, in, enemy_yaw, 240.0f, in.enemy_origin[2], false, out);
+            st.debug_state = "COMBAT_CHASE";
+            const bool clear = EmitMoveAction(
+                st, in, enemy_yaw, 235.0f, in.enemy_origin[2], false, false, out);
+            if (!clear) {
+                // Заблокировано стеной — не смотрим в стену, сбрасываем недосягаемую цель быстрее
+                st.unseen_enemy_ms += dt * 3;
+                out.request_move_step = false;
+                out.request_face_yaw = true;
+                out.target_yaw = in.has_player ? YawToPoint(in.npc_origin, in.player_origin) : enemy_yaw;
+            }
             return;
         }
 
         const bool can_dodge = (st.ai_flags & DEQ_AI_FLAG_TACTICAL_DODGE) != 0;
         if (st.combat_burst_ms > 0) {
+            st.debug_state = "COMBAT_FIRE";
             st.combat_burst_ms = std::max(0, st.combat_burst_ms - dt);
             out.request_face_point = true;
             std::memcpy(out.face_point, in.enemy_origin, sizeof(out.face_point));
@@ -669,32 +768,44 @@ void CompanionAi::Tick(
         }
 
         if (can_dodge && st.dodge_cooldown_ms <= 0) {
+            st.debug_state = "COMBAT_MOVE";
             st.dodge_dir = -st.dodge_dir;
             const float sgn = static_cast<float>(st.dodge_dir);
             if (enemy_dist < pref_range * 0.60f) {
                 st.combat_move_yaw = WrapAngle360(enemy_yaw + 135.0f * sgn);
-                st.combat_reposition_ms = 380;
+                st.combat_reposition_ms = 360;
             } else if (enemy_dist > pref_range * 1.50f) {
                 st.combat_move_yaw = WrapAngle360(enemy_yaw + 26.0f * sgn);
-                st.combat_reposition_ms = 440;
+                st.combat_reposition_ms = 420;
             } else {
                 st.combat_move_yaw = WrapAngle360(enemy_yaw + 75.0f * sgn);
-                st.combat_reposition_ms = 320;
+                st.combat_reposition_ms = 300;
             }
-            EmitMoveAction(st, in, st.combat_move_yaw, 240.0f, in.enemy_origin[2], false, out);
+            if (!EmitMoveAction(st, in, st.combat_move_yaw, 235.0f, in.enemy_origin[2], false, false, out)) {
+                st.combat_reposition_ms = 0;
+                st.combat_burst_ms = 900;
+                out.request_move_step = false;
+                out.request_face_yaw = false;
+                out.request_face_point = true;
+                std::memcpy(out.face_point, in.enemy_origin, sizeof(out.face_point));
+            }
             return;
         }
 
+        st.debug_state = "COMBAT_FIRE";
         out.request_face_point = true;
         std::memcpy(out.face_point, in.enemy_origin, sizeof(out.face_point));
         return;
     }
 
+    st.unseen_enemy_ms = 0;
+
     // ------------------------------------------------------------------------
-    // 4. Спокойное следование за игроком (гистерезис + Breadcrumb Trail + Jump/Crouch)
+    // 4. Режим Hold (ожидание на месте)
     // ------------------------------------------------------------------------
     if (!is_follow_squad) {
         st.is_following = false;
+        st.debug_state = "HOLD";
         if (st.crouching) {
             out.request_crouch = true;
             out.want_crouch = false;
@@ -703,16 +814,118 @@ void CompanionAi::Tick(
     }
 
     const float dz_player = in.player_origin[2] - in.npc_origin[2];
+
+    // ------------------------------------------------------------------------
+    // 5. 3D-плавание в воде (waterlevel >= 2)
+    // ------------------------------------------------------------------------
+    if (in.npc_waterlevel >= 2) {
+        st.debug_state = "SWIM";
+        st.is_following = true;
+
+        if (st.crouching) {
+            out.request_crouch = true;
+            out.want_crouch = false;
+        }
+
+        // Контроль застревания в воде
+        st.progress_check_ms += dt;
+        if (st.progress_check_ms >= 250) {
+            const float moved = Dist3D(in.npc_origin, st.last_follow_origin);
+            std::memcpy(st.last_follow_origin, in.npc_origin, sizeof(st.last_follow_origin));
+            st.progress_check_ms = 0;
+            if (dist_to_player > 110.0f && moved < 8.0f) {
+                st.stuck_ms += 250;
+            } else {
+                st.stuck_ms = std::max(0, st.stuck_ms - 350);
+            }
+        }
+
+        // Если застрял в воде или игрок ушёл далеко и не видит — вытаскиваем телепортом
+        if ((dist_to_player > 850.0f && !in.visible_to_player) ||
+            (st.stuck_ms >= 2800 && !in.visible_to_player)) {
+            out.request_teleport_to_player = true;
+            st.stuck_ms = 0;
+            st.trail_cursor_seq = in.player_trail ? in.player_trail->LatestSeq() : 0;
+            return;
+        }
+
+        // Цель плавания: либо актуальная крошка следа, либо позиция игрока
+        float swim_goal[3] = {
+            in.player_origin[0],
+            in.player_origin[1],
+            in.player_origin[2] + (in.player_waterlevel < 2 ? 24.0f : 6.0f)
+        };
+
+        if (in.player_trail && !in.player_trail->Empty()) {
+            const std::uint64_t oldest = in.player_trail->OldestSeq();
+            const std::uint64_t latest = in.player_trail->LatestSeq();
+            if (st.trail_cursor_seq == 0 || st.trail_cursor_seq < oldest || st.trail_cursor_seq > latest) {
+                if (const PlayerTrailNode* near_n = in.player_trail->FindNearest(in.npc_origin, 420.0f)) {
+                    st.trail_cursor_seq = near_n->seq;
+                } else {
+                    st.trail_cursor_seq = latest;
+                }
+            }
+            for (int adv = 0; adv < 4 && st.trail_cursor_seq < latest; ++adv) {
+                const PlayerTrailNode* cur = in.player_trail->FindBySeq(st.trail_cursor_seq);
+                if (!cur) break;
+                if (Dist3D(in.npc_origin, cur->origin) < 52.0f) {
+                    ++st.trail_cursor_seq;
+                } else {
+                    break;
+                }
+            }
+            if (st.trail_cursor_seq < latest && !in.visible_to_player) {
+                if (const PlayerTrailNode* cur = in.player_trail->FindBySeq(st.trail_cursor_seq)) {
+                    swim_goal[0] = cur->origin[0];
+                    swim_goal[1] = cur->origin[1];
+                    swim_goal[2] = cur->origin[2] + 8.0f;
+                }
+            }
+        }
+
+        // Применяем разведение в воде, чтобы напарники не слипались в один комок
+        if (in.has_separation) {
+            swim_goal[0] += in.separation_vec[0] * 42.0f;
+            swim_goal[1] += in.separation_vec[1] * 42.0f;
+        }
+
+        const float d_goal_xy = Dist2D(in.npc_origin, swim_goal);
+        const float dz_goal = swim_goal[2] - in.npc_origin[2];
+
+        // Выпрыгивание из воды на берег/бортик, когда цель уже выше поверхности воды рядом
+        if (in.player_waterlevel < 2 && dz_goal > 14.0f && d_goal_xy < 96.0f && st.jump_cooldown_ms <= 0) {
+            out.request_jump = true;
+            out.jump_yaw = YawToPoint(in.npc_origin, swim_goal);
+            out.jump_fwd_speed = 210.0f;
+            out.jump_up_speed = 335.0f;
+            out.request_face_yaw = true;
+            out.target_yaw = out.jump_yaw;
+            st.jump_cooldown_ms = 700;
+            st.air_move_yaw = out.jump_yaw;
+            st.air_steer_ms = 650;
+            return;
+        }
+
+        out.request_swim = true;
+        std::memcpy(out.swim_target, swim_goal, sizeof(out.swim_target));
+        out.swim_speed = (dist_to_player > 130.0f) ? 215.0f : 110.0f;
+        out.request_face_yaw = true;
+        out.target_yaw = (d_goal_xy > 20.0f) ? YawToPoint(in.npc_origin, swim_goal) : in.player_yaw;
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Следование на суше (гистерезис + Breadcrumb Trail + DropOff / Jump / Crouch)
+    // ------------------------------------------------------------------------
     const float slot_extra = 24.0f * static_cast<float>(std::max(0, in.squad_slot_index));
     const float stop_follow_dist = 110.0f + slot_extra;
     const float start_follow_dist = 185.0f + slot_extra;
 
-    // Гистерезис состояния покоя / движения:
-    // пока игрок рядом и в прямой видимости, напарник НЕ срывается с места от поворотов мыши
     if (!st.is_following) {
         if (dist_to_player > start_follow_dist ||
             (!in.visible_to_player && dist_to_player > 125.0f) ||
-            (std::abs(dz_player) > 64.0f && dist_to_player > 95.0f)) {
+            std::abs(dz_player) > 36.0f) {
             st.is_following = true;
             st.stuck_ms = 0;
             st.progress_check_ms = 0;
@@ -721,7 +934,7 @@ void CompanionAi::Tick(
     } else {
         if (dist_to_player <= stop_follow_dist &&
             in.visible_to_player &&
-            std::abs(dz_player) <= 44.0f) {
+            std::abs(dz_player) <= 28.0f) {
             st.is_following = false;
             st.stuck_ms = 0;
             st.steer_offset_deg = 0.0f;
@@ -732,25 +945,24 @@ void CompanionAi::Tick(
         }
     }
 
-    // Режим покоя: стоим на месте, приседаем только синхронно с игроком, уступаем дорогу при столкновении
     if (!st.is_following) {
+        st.debug_state = "IDLE";
         const bool want_crouch = in.player_crouching && (dist_to_player < 200.0f);
         if (want_crouch != st.crouching) {
             out.request_crouch = true;
             out.want_crouch = want_crouch;
         }
 
-        // Уступаем дорогу только если игрок буквально наступает на напарника
         if (in.in_player_line_of_fire || dist_to_player < 44.0f) {
+            st.debug_state = "YIELD";
             const float side_sign = (in.squad_slot_index % 2 == 0) ? 1.0f : -1.0f;
             const float step_yaw = in.in_player_line_of_fire
                                        ? WrapAngle360(in.player_yaw + 90.0f * side_sign)
                                        : YawToPoint(in.player_origin, in.npc_origin);
-            EmitMoveAction(st, in, step_yaw, 170.0f, in.npc_origin[2], want_crouch, out);
+            EmitMoveAction(st, in, step_yaw, 170.0f, in.npc_origin[2], want_crouch, false, out);
             return;
         }
 
-        // Спокойно смотрим в сторону игрока (с мёртвой зоной 22°, чтобы корпус не подёргивался)
         const float yaw_to_pl = YawToPoint(in.npc_origin, in.player_origin);
         if (std::abs(AngleDiffDeg(in.npc_yaw, yaw_to_pl)) > 22.0f) {
             out.request_face_yaw = true;
@@ -759,7 +971,7 @@ void CompanionAi::Tick(
         return;
     }
 
-    // Контроль прогресса движения (только когда реально идём)
+    // Контроль прогресса движения (для детекции застреваний на рампах/лифтах/уступах)
     st.progress_check_ms += dt;
     if (st.progress_check_ms >= 250) {
         const float moved = Dist3D(in.npc_origin, st.last_follow_origin);
@@ -773,11 +985,12 @@ void CompanionAi::Tick(
         }
     }
 
-    // Безопасный телепорт-страховка вне поля зрения игрока
-    const bool far_unseen = (dist_to_player > 1100.0f) && !in.visible_to_player;
-    const bool stuck_unseen = (st.stuck_ms >= 3200) && (dist_to_player > 280.0f) && !in.visible_to_player;
-    const bool vertical_lost = (std::abs(dz_player) > 180.0f) && (st.stuck_ms >= 2000) && !in.visible_to_player;
-    if (far_unseen || stuck_unseen || vertical_lost) {
+    const bool far_unseen = (dist_to_player > 1050.0f) && !in.visible_to_player;
+    const bool stuck_unseen = (st.stuck_ms >= 2200) && (dist_to_player > 180.0f) && !in.visible_to_player;
+    const bool vertical_lost = (std::abs(dz_player) > 150.0f) && (st.stuck_ms >= 1800) && !in.visible_to_player;
+    const bool hard_wedged = (st.stuck_ms >= 4200);
+    if (far_unseen || stuck_unseen || vertical_lost || hard_wedged) {
+        st.debug_state = "WARP";
         out.request_teleport_to_player = true;
         st.stuck_ms = 0;
         st.is_following = false;
@@ -802,7 +1015,6 @@ void CompanionAi::Tick(
             }
         }
 
-        // String Pulling: срезаем углы до самой дальней напрямую проходимой крошки
         if (st.repath_timer_ms <= 0 && in.can_walk_direct) {
             st.repath_timer_ms = 120;
             const std::uint64_t max_look = std::min<std::uint64_t>(latest, st.trail_cursor_seq + 28ULL);
@@ -810,6 +1022,11 @@ void CompanionAi::Tick(
             std::uint64_t scan_limit = max_look;
             for (std::uint64_t q = st.trail_cursor_seq + 1ULL; q <= max_look; ++q) {
                 if (const PlayerTrailNode* qn = trail->FindBySeq(q)) {
+                    if ((qn->flags & (kTrailTeleportGap | kTrailJumpTakeoff | kTrailDropOff)) != 0u &&
+                        qn->paired_land_seq != 0) {
+                        scan_limit = q;
+                        break;
+                    }
                     if ((qn->flags & kTrailTeleportGap) != 0u) {
                         scan_limit = q - 1ULL;
                         break;
@@ -820,9 +1037,9 @@ void CompanionAi::Tick(
             for (std::uint64_t q = scan_limit; q > st.trail_cursor_seq; --q) {
                 const PlayerTrailNode* cand = trail->FindBySeq(q);
                 if (!cand) continue;
-                if (std::abs(cand->origin[2] - in.npc_origin[2]) > 28.0f) continue;
-                const bool cand_crouch = (cand->flags & kTrailCrouching) != 0u;
-                if (in.can_walk_direct(in.npc_idx, cand->origin, cand_crouch ? 1 : 0)) {
+                if (std::abs(cand->origin[2] - in.npc_origin[2]) > 32.0f) continue;
+                const int pflags = ((cand->flags & kTrailCrouching) != 0u) ? kProbeCrouched : 0;
+                if (in.can_walk_direct(in.npc_idx, cand->origin, pflags)) {
                     st.trail_cursor_seq = q;
                     break;
                 }
@@ -832,10 +1049,11 @@ void CompanionAi::Tick(
         for (int adv = 0; adv < 4 && st.trail_cursor_seq < latest; ++adv) {
             const PlayerTrailNode* cur = trail->FindBySeq(st.trail_cursor_seq);
             if (!cur) break;
-            const bool is_jump_takeoff = (cur->flags & kTrailJumpTakeoff) != 0u && cur->paired_land_seq != 0;
+            const bool is_leap_node =
+                ((cur->flags & (kTrailJumpTakeoff | kTrailDropOff)) != 0u) && cur->paired_land_seq != 0;
             const float dxy = Dist2D(in.npc_origin, cur->origin);
             const float dz = std::abs(in.npc_origin[2] - cur->origin[2]);
-            if (!is_jump_takeoff && dxy < 40.0f && dz < 36.0f) {
+            if (!is_leap_node && dxy < 40.0f && dz < 36.0f) {
                 ++st.trail_cursor_seq;
             } else {
                 break;
@@ -851,14 +1069,17 @@ void CompanionAi::Tick(
                 }
             }
 
-            // Точный повтор прыжка игрока: Takeoff -> Land
-            if ((cur->flags & kTrailJumpTakeoff) != 0u && cur->paired_land_seq != 0) {
+            // Повтор прыжка ИЛИ спрыгивания в люк/яму по паре (Takeoff/DropOff -> Land)
+            const bool is_leap = ((cur->flags & (kTrailJumpTakeoff | kTrailDropOff)) != 0u) &&
+                                 cur->paired_land_seq != 0;
+            if (is_leap) {
                 if (const PlayerTrailNode* land = trail->FindBySeq(cur->paired_land_seq)) {
                     const float d_to_takeoff = Dist2D(in.npc_origin, cur->origin);
                     const float dz_to_takeoff = std::abs(in.npc_origin[2] - cur->origin[2]);
 
-                    if (d_to_takeoff <= 44.0f && dz_to_takeoff <= 32.0f &&
+                    if (d_to_takeoff <= 52.0f && dz_to_takeoff <= 40.0f &&
                         in.npc_on_ground && st.jump_cooldown_ms <= 0) {
+                        st.debug_state = ((cur->flags & kTrailDropOff) != 0u) ? "DROP" : "JUMP";
                         ComputeJumpImpulse(
                             in.npc_origin, land->origin,
                             out.jump_yaw, out.jump_fwd_speed, out.jump_up_speed);
@@ -866,14 +1087,16 @@ void CompanionAi::Tick(
                         out.request_face_yaw = true;
                         out.target_yaw = out.jump_yaw;
                         out.lock_facing_to_movement = true;
-                        st.jump_cooldown_ms = 800;
+                        st.jump_cooldown_ms = 750;
                         st.trail_cursor_seq = land->seq;
                         st.stuck_ms = 0;
+                        st.air_move_yaw = out.jump_yaw;
+                        st.air_steer_ms = 650;
                         return;
                     }
 
-                    if (Dist2D(in.npc_origin, land->origin) < 48.0f &&
-                        std::abs(in.npc_origin[2] - land->origin[2]) < 32.0f) {
+                    if (Dist2D(in.npc_origin, land->origin) < 52.0f &&
+                        std::abs(in.npc_origin[2] - land->origin[2]) < 36.0f) {
                         st.trail_cursor_seq = land->seq;
                     } else {
                         std::memcpy(target_pos, cur->origin, sizeof(target_pos));
@@ -887,7 +1110,8 @@ void CompanionAi::Tick(
                     in.visible_to_player &&
                     dist_to_player < 260.0f &&
                     std::abs(dz_player) < 32.0f &&
-                    (!in.can_walk_direct || in.can_walk_direct(in.npc_idx, in.player_origin, want_crouch ? 1 : 0));
+                    (!in.can_walk_direct ||
+                     in.can_walk_direct(in.npc_idx, in.player_origin, want_crouch ? kProbeCrouched : 0));
 
                 if (!direct_to_player) {
                     std::memcpy(target_pos, cur->origin, sizeof(target_pos));
@@ -911,22 +1135,51 @@ void CompanionAi::Tick(
     const float dist_to_target = Dist2D(in.npc_origin, target_pos);
     const float dz_target = target_pos[2] - in.npc_origin[2];
 
-    // Резервный прыжок ТОЛЬКО при реальном застревании (>= 900 мс) перед высоким уступом (> 22u)
-    if (in.npc_on_ground && st.jump_cooldown_ms <= 0 && st.stuck_ms >= 900 &&
-        dist_to_player > 140.0f && dz_target > 22.0f && dz_target < 72.0f && dist_to_target < 140.0f) {
+    // Прямое спрыгивание в дырку в полу / вниз к игроку, если напарник уже стоит на краю
+    if (in.npc_on_ground && st.jump_cooldown_ms <= 0 &&
+        dz_player < -44.0f && dist_to_player < 150.0f && st.stuck_ms >= 350) {
+        st.debug_state = "DROP";
         ComputeJumpImpulse(
-            in.npc_origin, target_pos,
+            in.npc_origin, in.player_origin,
             out.jump_yaw, out.jump_fwd_speed, out.jump_up_speed);
         out.request_jump = true;
         out.request_face_yaw = true;
         out.target_yaw = out.jump_yaw;
         out.lock_facing_to_movement = true;
-        st.jump_cooldown_ms = 900;
+        st.jump_cooldown_ms = 800;
         st.stuck_ms = 0;
+        st.air_move_yaw = out.jump_yaw;
+        st.air_steer_ms = 650;
         return;
     }
 
+    // Освобождение с наклонной рампы / лифта / высокого уступа при реальном застревании
+    if (st.jump_cooldown_ms <= 0 && st.stuck_ms >= 650) {
+        st.debug_state = "UNSTUCK_HOP";
+        const float* hop_goal = (std::abs(dz_player) > 32.0f && dist_to_player < 220.0f)
+                                    ? in.player_origin
+                                    : target_pos;
+        ComputeJumpImpulse(
+            in.npc_origin, hop_goal,
+            out.jump_yaw, out.jump_fwd_speed, out.jump_up_speed);
+        if (out.jump_up_speed < 325.0f && (hop_goal[2] - in.npc_origin[2]) > -20.0f) {
+            out.jump_up_speed = 340.0f;
+            out.jump_fwd_speed = std::max(out.jump_fwd_speed, 210.0f);
+        }
+        out.request_jump = true;
+        out.request_face_yaw = true;
+        out.target_yaw = out.jump_yaw;
+        out.lock_facing_to_movement = true;
+        st.air_move_yaw = out.jump_yaw;
+        st.air_steer_ms = 700;
+        st.jump_cooldown_ms = 850;
+        return;
+    }
+
+    st.debug_state = following_trail ? "TRAIL" : "FOLLOW";
     const float move_yaw = YawToPoint(in.npc_origin, target_pos);
+    const bool allow_dropoff = (dz_target < -24.0f) || (dz_player < -36.0f);
+
     float speed = 245.0f;
     if (dist_to_player > 320.0f || following_trail) {
         speed = 290.0f;
@@ -934,7 +1187,7 @@ void CompanionAi::Tick(
         speed = 165.0f;
     }
 
-    EmitMoveAction(st, in, move_yaw, speed, target_pos[2], want_crouch, out);
+    EmitMoveAction(st, in, move_yaw, speed, target_pos[2], want_crouch, allow_dropoff, out);
 }
 
 } // namespace dequake::rpg

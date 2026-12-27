@@ -213,7 +213,11 @@ static int OpGetEdictInfo(int idx, DequakeEdictInfo *out) {
     out->is_hold_frame = (ent->monsterinfo.aiflags & AI_HOLD_FRAME) ? 1 : 0;
     out->dead = (ent->deadflag != DEAD_NO || ent->health <= 0) ? 1 : 0;
     out->on_ground = (ent->groundentity != NULL) ? 1 : 0;
-    out->in_water = (ent->waterlevel > 0) ? 1 : 0;
+    out->in_water = ent->waterlevel;
+    out->standing_on_ally =
+        (ent->groundentity && ent->groundentity->inuse &&
+         (ent->groundentity->client != NULL ||
+          (ent->groundentity->monsterinfo.aiflags & AI_GOOD_GUY) != 0)) ? 1 : 0;
     out->health = ent->health;
     out->max_health = ent->max_health;
     out->viewheight = (float)ent->viewheight;
@@ -420,7 +424,8 @@ static int OpSetEdictCrouch(int idx, int crouch) {
 
 static int OpJumpEdict(int idx, float yaw, float fwd_speed, float up_speed) {
     edict_t *ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse || ent->deadflag != DEAD_NO || !ent->groundentity) return 0;
+    if (!ent || !ent->inuse || ent->deadflag != DEAD_NO) return 0;
+    if (!ent->groundentity && ent->waterlevel < 1 && fabsf(ent->velocity[2]) > 24.0f) return 0;
 
     const float rad = yaw * (3.14159265f / 180.0f);
     ent->groundentity = NULL;
@@ -434,14 +439,57 @@ static int OpJumpEdict(int idx, float yaw, float fwd_speed, float up_speed) {
     return 1;
 }
 
-static int OpCanWalkDirect(int npc_idx, const float target[3], int crouched) {
+static void OpSwimEdict(int idx, const float target_pos[3], float speed, int refresh_air) {
+    edict_t *ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag != DEAD_NO) return;
+
+    if (refresh_air) {
+        ent->air_finished = level.time + 12.0f;
+    }
+    if (!target_pos || speed <= 0.0f) return;
+
+    if (ent->groundentity) {
+        vec3_t lift;
+        VectorCopy(ent->s.origin, lift);
+        lift[2] += 2.0f;
+        trace_t ltr = s_import.trace(ent->s.origin, ent->mins, ent->maxs, lift, ent, MASK_MONSTERSOLID);
+        if (!ltr.startsolid && !ltr.allsolid && ltr.fraction > 0.5f) {
+            VectorCopy(ltr.endpos, ent->s.origin);
+        }
+        ent->groundentity = NULL;
+    }
+
+    const float dx = target_pos[0] - ent->s.origin[0];
+    const float dy = target_pos[1] - ent->s.origin[1];
+    const float dz = target_pos[2] - ent->s.origin[2];
+    const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+
+    /* Компенсация 1 тика гравитации (10 Гц: 800 * 0.1 = 80 u/s) + лёгкая плавучесть */
+    const float gravity_comp = 86.0f;
+    if (len > 6.0f) {
+        const float inv = 1.0f / len;
+        ent->velocity[0] = dx * inv * speed;
+        ent->velocity[1] = dy * inv * speed;
+        ent->velocity[2] = dz * inv * speed + gravity_comp;
+    } else {
+        ent->velocity[0] *= 0.5f;
+        ent->velocity[1] *= 0.5f;
+        ent->velocity[2] = gravity_comp;
+    }
+    s_import.linkentity(ent);
+}
+
+static int OpCanWalkDirect(int npc_idx, const float target[3], int move_flags) {
     edict_t *ent = EdictByIdx(npc_idx);
     if (!ent || !ent->inuse || !target || !s_import.trace) return 0;
+
+    const int crouched = (move_flags & 1) != 0;
+    const int allow_dropoff = (move_flags & 2) != 0;
 
     vec3_t mins, maxs, start, end;
     VectorCopy(ent->mins, mins);
     VectorCopy(ent->maxs, maxs);
-    mins[2] += 16.0f;
+    mins[2] += 20.0f;
     maxs[2] = crouched ? 4.0f : 32.0f;
     if (mins[2] > maxs[2] - 4.0f) {
         mins[2] = maxs[2] - 4.0f;
@@ -457,7 +505,15 @@ static int OpCanWalkDirect(int npc_idx, const float target[3], int crouched) {
     if (tr.fraction < 0.96f) {
         const int hit_ally = (tr.ent != NULL) &&
             (tr.ent->client != NULL || (tr.ent->monsterinfo.aiflags & AI_GOOD_GUY) != 0);
-        if (!hit_ally) {
+        int hit_walkable_ramp = 0;
+        if (!hit_ally && tr.plane.normal[2] >= 0.55f) {
+            vec3_t s_up, e_up;
+            s_up[0] = start[0]; s_up[1] = start[1]; s_up[2] = start[2] + 18.0f;
+            e_up[0] = end[0];   e_up[1] = end[1];   e_up[2] = end[2] + 24.0f;
+            trace_t tr2 = s_import.trace(s_up, mins, maxs, e_up, ent, MASK_MONSTERSOLID);
+            hit_walkable_ramp = (!tr2.startsolid && !tr2.allsolid && tr2.fraction >= 0.95f) ? 1 : 0;
+        }
+        if (!hit_ally && !hit_walkable_ramp) {
             return 0;
         }
     }
@@ -468,6 +524,7 @@ static int OpCanWalkDirect(int npc_idx, const float target[3], int crouched) {
     int steps = (int)(dist / 48.0f);
     if (steps < 1) steps = 1;
     if (steps > 4) steps = 4;
+    const float drop_depth = allow_dropoff ? 240.0f : 64.0f;
 
     vec3_t probe_mins, probe_maxs;
     probe_mins[0] = -10.0f; probe_mins[1] = -10.0f; probe_mins[2] = ent->mins[2];
@@ -478,13 +535,14 @@ static int OpCanWalkDirect(int npc_idx, const float target[3], int crouched) {
         vec3_t p_top, p_bot;
         p_top[0] = start[0] + dx * t;
         p_top[1] = start[1] + dy * t;
-        p_top[2] = start[2] + (end[2] - start[2]) * t + 16.0f;
+        p_top[2] = start[2] + (end[2] - start[2]) * t + 24.0f;
         p_bot[0] = p_top[0];
         p_bot[1] = p_top[1];
-        p_bot[2] = p_top[2] - 56.0f;
+        p_bot[2] = p_top[2] - drop_depth;
 
         trace_t ftr = s_import.trace(p_top, probe_mins, probe_maxs, p_bot, ent, MASK_MONSTERSOLID);
-        if (ftr.fraction >= 1.0f || ftr.allsolid) {
+        if (ftr.allsolid) return 0;
+        if (ftr.fraction >= 1.0f && !allow_dropoff) {
             return 0;
         }
         if (s_import.pointcontents) {
@@ -500,9 +558,12 @@ static int OpCanWalkDirect(int npc_idx, const float target[3], int crouched) {
     return 1;
 }
 
-static int OpIsStepClear(int npc_idx, float yaw_deg, float dist, int crouched) {
+static int OpIsStepClear(int npc_idx, float yaw_deg, float dist, int move_flags) {
     edict_t *ent = EdictByIdx(npc_idx);
     if (!ent || !ent->inuse || !s_import.trace) return 0;
+
+    const int crouched = (move_flags & 1) != 0;
+    const int allow_dropoff = (move_flags & 2) != 0;
 
     const float rad = yaw_deg * (3.14159265f / 180.0f);
     vec3_t start, end, mins, maxs;
@@ -513,25 +574,37 @@ static int OpIsStepClear(int npc_idx, float yaw_deg, float dist, int crouched) {
 
     VectorCopy(ent->mins, mins);
     VectorCopy(ent->maxs, maxs);
-    mins[2] += 16.0f;
+    mins[2] += 22.0f;
     maxs[2] = crouched ? 4.0f : 32.0f;
     if (mins[2] > maxs[2] - 4.0f) {
         mins[2] = maxs[2] - 4.0f;
     }
 
     trace_t tr = s_import.trace(start, mins, maxs, end, ent, MASK_MONSTERSOLID);
-    if (tr.startsolid || tr.allsolid || tr.fraction < 0.92f) {
-        return 0;
+    if (tr.startsolid || tr.allsolid) return 0;
+    if (tr.fraction < 0.90f) {
+        if (tr.plane.normal[2] >= 0.55f) {
+            vec3_t s_up, e_up;
+            s_up[0] = start[0]; s_up[1] = start[1]; s_up[2] = start[2] + 18.0f;
+            e_up[0] = end[0];   e_up[1] = end[1];   e_up[2] = end[2] + 26.0f;
+            trace_t tr2 = s_import.trace(s_up, mins, maxs, e_up, ent, MASK_MONSTERSOLID);
+            if (tr2.startsolid || tr2.allsolid || tr2.fraction < 0.90f) {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
     }
 
     vec3_t p_top, p_bot, probe_mins, probe_maxs;
-    p_top[0] = end[0]; p_top[1] = end[1]; p_top[2] = end[2] + 16.0f;
-    p_bot[0] = end[0]; p_bot[1] = end[1]; p_bot[2] = end[2] - 40.0f;
+    p_top[0] = end[0]; p_top[1] = end[1]; p_top[2] = end[2] + 28.0f;
+    p_bot[0] = end[0]; p_bot[1] = end[1]; p_bot[2] = end[2] - (allow_dropoff ? 260.0f : 52.0f);
     probe_mins[0] = -10.0f; probe_mins[1] = -10.0f; probe_mins[2] = ent->mins[2];
     probe_maxs[0] =  10.0f; probe_maxs[1] =  10.0f; probe_maxs[2] = maxs[2];
 
     trace_t ftr = s_import.trace(p_top, probe_mins, probe_maxs, p_bot, ent, MASK_MONSTERSOLID);
-    if (ftr.fraction >= 1.0f || ftr.allsolid) {
+    if (ftr.allsolid) return 0;
+    if (ftr.fraction >= 1.0f && !allow_dropoff) {
         return 0;
     }
     if (s_import.pointcontents) {
@@ -590,6 +663,7 @@ static void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
         ent->takedamage = DAMAGE_AIM;
         ent->maxs[2] = 32.0f;
         ent->s.frame = anim_frame;
+        ent->air_finished = level.time + 12.0f;
         ent->monsterinfo.aiflags &= ~AI_STAND_GROUND;
         if (ent->monsterinfo.stand) ent->monsterinfo.stand(ent);
     }
@@ -606,23 +680,29 @@ static int OpTeleportEdictNear(int idx, const float ref_origin[3], float ref_yaw
     const float rx = -fy;
     const float ry = fx;
 
-    const float offsets[6][2] = {
+    const float offsets[8][2] = {
         { -64.0f,  44.0f }, { -64.0f, -44.0f },
-        { -96.0f,   0.0f }, {   0.0f,  64.0f },
-        {   0.0f, -64.0f }, {  64.0f,  44.0f }
+        { -96.0f,   0.0f }, {   0.0f,  60.0f },
+        {   0.0f, -60.0f }, {  60.0f,  44.0f },
+        { -40.0f,   0.0f }, {  40.0f,   0.0f }
     };
 
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < 8; ++k) {
         vec3_t cand;
         cand[0] = ref_origin[0] + fx * offsets[k][0] + rx * offsets[k][1];
         cand[1] = ref_origin[1] + fy * offsets[k][0] + ry * offsets[k][1];
         cand[2] = ref_origin[2] + 8.0f;
         trace_t tr = s_import.trace(cand, ent->mins, ent->maxs, cand, ent, MASK_MONSTERSOLID);
         if (!tr.startsolid && !tr.allsolid) {
+            if (s_import.pointcontents &&
+                (s_import.pointcontents(cand) & (CONTENTS_LAVA | CONTENTS_SLIME)) != 0) {
+                continue;
+            }
             VectorCopy(cand, ent->s.origin);
             ent->s.angles[YAW] = WrapDeg360(ref_yaw);
             ent->ideal_yaw = ent->s.angles[YAW];
             VectorClear(ent->velocity);
+            ent->air_finished = level.time + 12.0f;
             s_import.linkentity(ent);
             return 1;
         }
@@ -966,6 +1046,7 @@ static void AttachClassicOps(void) {
     ops.walkmove_edict = &OpWalkmoveEdict;
     ops.set_edict_crouch = &OpSetEdictCrouch;
     ops.jump_edict = &OpJumpEdict;
+    ops.swim_edict = &OpSwimEdict;
     ops.set_edict_downed = &OpSetEdictDowned;
     ops.teleport_edict_near = &OpTeleportEdictNear;
     ops.spawn_companion_actor = &OpSpawnCompanionActor;
@@ -1140,6 +1221,6 @@ DEQUAKE_CLASSIC_EXPORT game_export_t *GetGameAPI(game_import_t import) {
     if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) { s_orig_server_command = ge->ServerCommand; ge->ServerCommand = &Dequake_ServerCommand; }
     if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)                { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
 
-    OpPrint("[Dequake] Classic gamex86_64.dll adapter initialized (AI-1)\n");
+    OpPrint("[Dequake] Classic gamex86_64.dll adapter initialized (AI-1.1)\n");
     return ge;
 }

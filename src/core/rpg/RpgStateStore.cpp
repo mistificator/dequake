@@ -1099,9 +1099,9 @@ std::string RpgStateStore::BuildQuake2JournalLayout(
 
     const int footer_y = (bg_kind == 0) ? 186 : 204;
     if (p == 2) {
-        append_line(left_x, footer_y, "1-3/A-D:Tab  4/E:Edit  F1:Exit", true);
+        append_line(left_x, footer_y, "4/E/Enter: Edit Hero  F1: Close", true);
     } else {
-        append_line(left_x, footer_y, "1-3 / A-D: Tab   F1 / Tab: Exit", true);
+        append_line(left_x, footer_y, "1-3 / A-D: Page   F1 / Tab: Close", true);
     }
     return out;
 }
