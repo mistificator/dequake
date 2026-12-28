@@ -251,4 +251,24 @@ inline void EraseProperty(
         props.end());
 }
 
+inline bool StartsWithIgnoreCase(std::string_view str, std::string_view prefix) noexcept {
+    if (prefix.size() > str.size()) {
+        return false;
+    }
+    return EqualsIgnoreCase(str.substr(0, prefix.size()), prefix);
+}
+
+inline bool ContainsIgnoreCase(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) {
+        return false;
+    }
+    const std::size_t limit = haystack.size() - needle.size();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        if (EqualsIgnoreCase(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace dequake::util

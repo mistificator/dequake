@@ -2,11 +2,11 @@
 #include "patches/PatchKeys.h"
 #include "patches/dequake_runtime_config.h"
 #include "rpg/RpgStateStore.hpp"
+#include "util/MathUtil.hpp"
 #include "util/ParseUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
 #include <locale>
 #include <sstream>
@@ -16,13 +16,16 @@
 
 namespace dequake::rt {
 
+using util::AnglesToForward;
 using util::CopyTruncated;
 using util::EqualsIgnoreCase;
+using util::Length3D;
 using util::ParseInt;
 using util::SafeView;
 using util::ToLowerAscii;
 using util::ToLowerTrimmed;
 using util::TrimAscii;
+using util::YawToPoint;
 
 namespace {
 
@@ -276,8 +279,7 @@ bool OpenDialogueWithNpc(int player_idx, int npc_idx, const char* override_dialo
                 DequakeEdictInfo pinfo{}, ninfo{};
                 if (s.ops.get_edict_info(player_idx, &pinfo) && pinfo.inuse &&
                     s.ops.get_edict_info(npc_idx, &ninfo) && ninfo.inuse) {
-                    const float yaw = std::atan2(pinfo.origin[1] - ninfo.origin[1],
-                                                 pinfo.origin[0] - ninfo.origin[0]) * kRadToDeg;
+                    const float yaw = YawToPoint(ninfo.origin, pinfo.origin);
                     if (s.ops.set_edict_physics) {
                         DequakeEdictPhysics phys{};
                         phys.fields = DEQ_PHYS_YAW;
@@ -561,10 +563,8 @@ int FindNpcUnderCrosshair(int player_idx) {
     DequakeEdictInfo pinfo{};
     if (!s.ops.get_edict_info(player_idx, &pinfo) || !pinfo.inuse) return 0;
 
-    const float pitch = pinfo.v_angle[0] * kDegToRad;
-    const float yaw = pinfo.v_angle[1] * kDegToRad;
-    const float cp = std::cos(pitch);
-    const float fwd[3] = { cp * std::cos(yaw), cp * std::sin(yaw), -std::sin(pitch) };
+    float fwd[3]{};
+    AnglesToForward(pinfo.v_angle[0], pinfo.v_angle[1], fwd);
     const float eye[3] = { pinfo.origin[0], pinfo.origin[1], pinfo.origin[2] + pinfo.viewheight };
 
     const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
@@ -584,7 +584,7 @@ int FindNpcUnderCrosshair(int player_idx) {
         const float dx = ninfo.origin[0] - eye[0];
         const float dy = ninfo.origin[1] - eye[1];
         const float dz = (ninfo.origin[2] + (slot.ai.downed ? -10.0f : 16.0f)) - eye[2];
-        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float dist = Length3D(dx, dy, dz);
         if (dist < 8.0f || dist > kTalkRange) continue;
 
         const float dot = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;

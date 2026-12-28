@@ -17,9 +17,6 @@
 
 namespace dequake::rt {
 
-inline constexpr float kPi = 3.14159265358979323846f;
-inline constexpr float kDegToRad = kPi / 180.0f;
-inline constexpr float kRadToDeg = 180.0f / kPi;
 inline constexpr float kTalkRange = 160.0f;
 
 struct NpcRuntimeSlot {
@@ -110,7 +107,6 @@ int DetectPanelBgKind();
 bool ValidPlayerIdx(int idx) noexcept;
 PlayerUiState* UiForPlayer(int player_idx) noexcept;
 void EnsureNpcSlotCapacity(int max_edicts);
-float Dist3D(const float a[3], const float b[3]) noexcept;
 
 void RefreshNpcDisplayName(NpcRuntimeSlot& slot);
 void ApplyVisualsToSlot(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info);

@@ -1,5 +1,6 @@
 add_library(dequake_patch_runtime STATIC
     util/StringUtil.hpp
+    util/MathUtil.hpp
     util/PathUtil.hpp
     util/ParseUtil.hpp
     bsp/BspTypes.hpp
@@ -29,6 +30,8 @@ add_library(dequake_patch_runtime STATIC
     rpg/DebugSocketServer.cpp
     rpg/HeroCreatorUi.hpp
     rpg/HeroCreatorUi.cpp
+    rpg/CompanionMotor.hpp
+    rpg/CompanionMotor.cpp
     rpg/CompanionAi.hpp
     rpg/CompanionAi.cpp
     rpg/dequake_rpg_bridge.h

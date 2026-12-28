@@ -6,10 +6,10 @@
 #include "patches/dequake_runtime_config.h"
 #include "rpg/dequake_game_runtime.h"
 #include "rpg/dequake_rpg_bridge.h"
+#include "util/MathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +32,9 @@ extern void SP_misc_actor(edict_t* self);
 namespace {
 
 using dequake::util::CopyTruncated;
+using dequake::util::SafeView;
+using dequake::util::StartsWithIgnoreCase;
+using dequake::util::WrapAngle360;
 
 using InitFn           = void (*)(void);
 using ShutdownFn       = void (*)(void);
@@ -103,17 +106,6 @@ int EdictIndex(const edict_t* ent) noexcept {
     const ptrdiff_t diff = ent - g_edicts;
     if (diff <= 0 || diff >= static_cast<ptrdiff_t>(globals.num_edicts)) return 0;
     return static_cast<int>(diff);
-}
-
-bool StartsWithI(const char* str, const char* pref) noexcept {
-    if (!str || !pref) return false;
-    return Q_strncasecmp(str, pref, std::strlen(pref)) == 0;
-}
-
-float WrapDeg360(float deg) noexcept {
-    float r = std::fmod(deg, 360.0f);
-    if (r < 0.0f) r += 360.0f;
-    return r;
 }
 
 void ReadUserinfoKey(const char* userinfo, const char* key, char* out_buf, size_t out_size) {
@@ -387,7 +379,7 @@ void OpSetEdictPhysics(int idx, const DequakeEdictPhysics* phys) {
         ent->velocity[2] = phys->velocity[2];
     }
     if (phys->fields & DEQ_PHYS_YAW) {
-        const float y = WrapDeg360(phys->yaw);
+        const float y = WrapAngle360(phys->yaw);
         ent->s.angles[YAW] = y;
         ent->ideal_yaw = y;
     }
@@ -762,21 +754,22 @@ int OpFindNearbyPickup(int npc_idx, int player_idx, int desired_mask, float radi
             continue;
         }
 
+        const std::string_view cls = SafeView(item->classname);
         int kind = 0;
         int amount = 0;
-        if ((desired_mask & 1) && StartsWithI(item->classname, "item_health")) {
+        if ((desired_mask & 1) && StartsWithIgnoreCase(cls, "item_health")) {
             kind = 1;
             if (std::strstr(item->classname, "small")) amount = 5;
             else if (std::strstr(item->classname, "mega")) amount = 100;
             else if (std::strstr(item->classname, "large")) amount = 25;
             else amount = 10;
-        } else if ((desired_mask & 2) && StartsWithI(item->classname, "item_armor")) {
+        } else if ((desired_mask & 2) && StartsWithIgnoreCase(cls, "item_armor")) {
             kind = 2;
             if (std::strstr(item->classname, "shard")) amount = 5;
             else if (std::strstr(item->classname, "jacket")) amount = 25;
             else if (std::strstr(item->classname, "combat")) amount = 50;
             else amount = 100;
-        } else if ((desired_mask & 4) && StartsWithI(item->classname, "ammo_")) {
+        } else if ((desired_mask & 4) && StartsWithIgnoreCase(cls, "ammo_")) {
             kind = 3;
             amount = 25;
         }
@@ -952,7 +945,7 @@ void OpSetPlayerSkin(int player_idx, const char* model_skin) {
     if (!ent || !ent->inuse || !ent->client || !model_skin || model_skin[0] == '\0') return;
     if (std::strchr(model_skin, '\\') || std::strchr(model_skin, ';') || std::strchr(model_skin, '"')) return;
 
-    const char* gender = StartsWithI(model_skin, "female/") ? "female" : "male";
+    const char* gender = StartsWithIgnoreCase(SafeView(model_skin), "female/") ? "female" : "male";
 
     if (ent->client->pers.userinfo[0] != '\0') {
         char tmp1[MAX_INFO_STRING]{};

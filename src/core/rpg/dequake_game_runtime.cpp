@@ -4,44 +4,34 @@
 #include "patches/dequake_runtime_config.h"
 #include "rpg/DialogueEngine.hpp"
 #include "rpg/RpgStateStore.hpp"
+#include "util/MathUtil.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 
 namespace dequake::rt {
 
+using util::ContainsIgnoreCase;
 using util::CopyTruncated;
+using util::Dist3D;
 using util::EqualsIgnoreCase;
 using util::IsExistingRegularFile;
 using util::PathFromUtf8;
 using util::SafeView;
+using util::StepAngleTowardsDeg;
 using util::ToLowerTrimmed;
+using util::WrapAngle360;
+using util::YawToBasis2D;
+using util::YawToPoint;
 
 namespace {
 
-bool ContainsIgnoreCase(const char* haystack, const char* needle) noexcept {
-    if (!haystack || !needle || needle[0] == '\0') return false;
-    const std::size_t nlen = std::strlen(needle);
-    for (const char* p = haystack; *p != '\0'; ++p) {
-        std::size_t k = 0;
-        while (k < nlen && p[k] != '\0' &&
-               std::tolower(static_cast<unsigned char>(p[k])) ==
-                   std::tolower(static_cast<unsigned char>(needle[k]))) {
-            ++k;
-        }
-        if (k == nlen) return true;
-    }
-    return false;
-}
-
 bool IsFemaleVisual(const char* player_skin, const char* custom_model) noexcept {
-    return ContainsIgnoreCase(player_skin, "female") ||
-           ContainsIgnoreCase(custom_model, "female");
+    return ContainsIgnoreCase(SafeView(player_skin), "female") ||
+           ContainsIgnoreCase(SafeView(custom_model), "female");
 }
 
 void PrecacheVoiceBank(const char* voice_dir) {
@@ -121,12 +111,6 @@ bool HasPicAssetOnDisk(const std::vector<std::filesystem::path>& dirs, std::stri
     return false;
 }
 
-float WrapDeg360(float deg) noexcept {
-    float r = std::fmod(deg, 360.0f);
-    if (r < 0.0f) r += 360.0f;
-    return r;
-}
-
 int32_t DownedFirstFrame(const NpcRuntimeSlot& slot) noexcept {
     if (slot.anim.enabled && slot.anim.layout.death_count > 0) {
         return slot.anim.layout.death[0].first;
@@ -136,21 +120,13 @@ int32_t DownedFirstFrame(const NpcRuntimeSlot& slot) noexcept {
 
 void TurnEdictTowardsYaw(int idx, float cur_yaw, float target_yaw, float max_turn_deg) {
     const auto& ops = State().ops;
-    const float target = WrapDeg360(target_yaw);
     if (ops.set_edict_physics) {
-        const float cur = WrapDeg360(cur_yaw);
-        float diff = target - cur;
-        if (diff > 180.0f) diff -= 360.0f;
-        if (diff < -180.0f) diff += 360.0f;
-        if (max_turn_deg > 0.0f) {
-            diff = std::clamp(diff, -max_turn_deg, max_turn_deg);
-        }
         DequakeEdictPhysics phys{};
         phys.fields = DEQ_PHYS_YAW;
-        phys.yaw = WrapDeg360(cur + diff);
+        phys.yaw = StepAngleTowardsDeg(cur_yaw, target_yaw, max_turn_deg);
         ops.set_edict_physics(idx, &phys);
     } else if (ops.face_yaw) {
-        ops.face_yaw(idx, target);
+        ops.face_yaw(idx, WrapAngle360(target_yaw));
     }
 }
 
@@ -344,13 +320,6 @@ void EnsureNpcSlotCapacity(int max_edicts) {
     if (slots.size() < need) {
         slots.resize(need);
     }
-}
-
-float Dist3D(const float a[3], const float b[3]) noexcept {
-    const float dx = a[0] - b[0];
-    const float dy = a[1] - b[1];
-    const float dz = a[2] - b[2];
-    return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 void RefreshNpcDisplayName(NpcRuntimeSlot& slot) {
@@ -579,11 +548,8 @@ void EnsureSquadPresentOnLevel(int player_idx) {
         return;
     }
 
-    const float yaw_rad = pinfo.v_angle[1] * kDegToRad;
-    const float fwd_x = std::cos(yaw_rad);
-    const float fwd_y = std::sin(yaw_rad);
-    const float right_x = -fwd_y;
-    const float right_y = fwd_x;
+    float fwd_x = 0.0f, fwd_y = 0.0f, right_x = 0.0f, right_y = 0.0f;
+    YawToBasis2D(pinfo.v_angle[1], fwd_x, fwd_y, right_x, right_y);
 
     int spawned_count = 0;
     for (const auto& m : squad) {
@@ -661,9 +627,11 @@ extern "C" {
 
 using namespace dequake::rt;
 using dequake::util::CopyTruncated;
+using dequake::util::Dist3D;
 using dequake::util::EqualsIgnoreCase;
 using dequake::util::SafeView;
 using dequake::util::ToLowerTrimmed;
+using dequake::util::YawToPoint;
 
 void dequake_rt_attach(const DequakeEngineOps* ops) {
     auto& s = State();
@@ -1097,9 +1065,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 if (has_p1_frozen) {
                     DequakeEdictInfo ninfo{};
                     if (s.ops.get_edict_info(i, &ninfo) && ninfo.inuse && !ninfo.dead) {
-                        const float yaw = std::atan2(p1.origin[1] - ninfo.origin[1],
-                                                     p1.origin[0] - ninfo.origin[0]) * kRadToDeg;
-                        TurnEdictTowardsYaw(i, ninfo.yaw, yaw, 24.0f);
+                        TurnEdictTowardsYaw(i, ninfo.yaw, YawToPoint(ninfo.origin, p1.origin), 24.0f);
                     }
                 }
             }
