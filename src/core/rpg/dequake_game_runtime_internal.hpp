@@ -49,9 +49,6 @@ struct NpcRuntimeSlot {
     rpg::CompanionAiState ai{};
     bool ai_initialized = false;
     bool squad_spawned = false;
-
-    int crouch_hold_ticks = 0;
-    int crouch_moving_ticks = 0;
 };
 
 struct BanterZoneRuntime {
@@ -91,7 +88,7 @@ struct RuntimeState {
     PendingTeleport pending_tp{};
 
     bool world_frozen = false;
-    bool squad_spawned_this_map = false;
+    bool squad_check_pending = false;
     uint32_t frame_counter = 0;
     int bg_kind_cache = -1;
     std::string current_map;
@@ -118,12 +115,18 @@ float Dist3D(const float a[3], const float b[3]) noexcept;
 void RefreshNpcDisplayName(NpcRuntimeSlot& slot);
 void ApplyVisualsToSlot(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info);
 void ApplyDispositionToEdict(int idx, NpcRuntimeSlot& slot, const DequakeEdictInfo& info);
-void InitCompanionAiForSlot(int idx, NpcRuntimeSlot& slot, int32_t base_hp, int32_t armor, int32_t ammo);
+void InitCompanionAiForSlot(
+    int idx,
+    NpcRuntimeSlot& slot,
+    int32_t base_hp,
+    int32_t armor,
+    int32_t ammo,
+    bool from_level_save = false);
 
-void SyncSquadMembersToStore();
+void SyncSquadMembersToStore(bool reset_downed_for_transition = false);
 void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot, const char* preferred_id = nullptr);
 void RemoveNpcFromSquad(NpcRuntimeSlot& slot);
-void SpawnPersistentSquadNearPlayer(int player_idx);
+void EnsureSquadPresentOnLevel(int player_idx);
 
 // --- Функции UI, диалогов, HUD и отладочного моста (dequake_game_runtime_ui.cpp) ---
 bool AnyPlayerModalOpen() noexcept;

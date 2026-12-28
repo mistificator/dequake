@@ -8,7 +8,6 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +36,39 @@ bool HasPicAssetOnDisk(const std::vector<std::filesystem::path>& dirs, std::stri
     return false;
 }
 
+float WrapDeg360(float deg) noexcept {
+    float r = std::fmod(deg, 360.0f);
+    if (r < 0.0f) r += 360.0f;
+    return r;
+}
+
+int32_t DownedFirstFrame(const NpcRuntimeSlot& slot) noexcept {
+    if (slot.anim.enabled && slot.anim.layout.death_count > 0) {
+        return slot.anim.layout.death[0].first;
+    }
+    return DEQ_PF_DEATH1_FIRST;
+}
+
+void TurnEdictTowardsYaw(int idx, float cur_yaw, float target_yaw, float max_turn_deg) {
+    const auto& ops = State().ops;
+    const float target = WrapDeg360(target_yaw);
+    if (ops.set_edict_physics) {
+        const float cur = WrapDeg360(cur_yaw);
+        float diff = target - cur;
+        if (diff > 180.0f) diff -= 360.0f;
+        if (diff < -180.0f) diff += 360.0f;
+        if (max_turn_deg > 0.0f) {
+            diff = std::clamp(diff, -max_turn_deg, max_turn_deg);
+        }
+        DequakeEdictPhysics phys{};
+        phys.fields = DEQ_PHYS_YAW;
+        phys.yaw = WrapDeg360(cur + diff);
+        ops.set_edict_physics(idx, &phys);
+    } else if (ops.face_yaw) {
+        ops.face_yaw(idx, target);
+    }
+}
+
 int ApplyPlayerSkinToEdict(int idx, const char* player_skin) {
     auto& s = State();
     if (!player_skin || player_skin[0] == '\0' || !s.ops.set_edict_model) return -1;
@@ -52,144 +84,6 @@ int ApplyPlayerSkinToEdict(int idx, const char* player_skin) {
         s.ops.set_edict_model(idx, 1, DEQ_PLAYER_MODEL_INDEX, 1, skin_slot, 0, 0);
     }
     return skin_slot;
-}
-
-bool BridgeCanWalkDirect(int npc_idx, const float target[3], int move_flags) {
-    const auto& ops = State().ops;
-    return (ops.can_walk_direct && target) ? (ops.can_walk_direct(npc_idx, target, move_flags) != 0) : true;
-}
-
-bool BridgeIsStepClear(int npc_idx, float yaw_deg, float dist, int move_flags) {
-    const auto& ops = State().ops;
-    return ops.is_step_clear ? (ops.is_step_clear(npc_idx, yaw_deg, dist, move_flags) != 0) : true;
-}
-
-void ApplyTurnTowardsYaw(int idx, float target_yaw, float max_turn_deg) {
-    const auto& ops = State().ops;
-    if (ops.set_edict_yaw) {
-        ops.set_edict_yaw(idx, target_yaw, max_turn_deg);
-    } else if (ops.face_yaw) {
-        ops.face_yaw(idx, target_yaw);
-    }
-}
-
-bool TryWalkmoveAngles(int idx, float move_yaw, float move_dist, bool wide_search, float& out_used_yaw) {
-    const auto& ops = State().ops;
-    if (!ops.walkmove_edict) return false;
-    if (ops.walkmove_edict(idx, move_yaw, move_dist)) {
-        out_used_yaw = move_yaw;
-        return true;
-    }
-    if (ops.walkmove_edict(idx, move_yaw + 30.0f, move_dist)) {
-        out_used_yaw = move_yaw + 30.0f;
-        return true;
-    }
-    if (ops.walkmove_edict(idx, move_yaw - 30.0f, move_dist)) {
-        out_used_yaw = move_yaw - 30.0f;
-        return true;
-    }
-    if (wide_search) {
-        if (ops.walkmove_edict(idx, move_yaw + 65.0f, move_dist)) {
-            out_used_yaw = move_yaw + 65.0f;
-            return true;
-        }
-        if (ops.walkmove_edict(idx, move_yaw - 65.0f, move_dist)) {
-            out_used_yaw = move_yaw - 65.0f;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Выполняет шаг напарника без слепых приседаний и прыжков (ими явно управляет CompanionAi)
-bool ExecuteCompanionMoveStep(
-    int idx,
-    NpcRuntimeSlot& slot,
-    const DequakeEdictInfo& /*info*/,
-    const rpg::CompanionTickActions& act,
-    float& out_used_yaw) {
-    out_used_yaw = act.move_yaw;
-    const bool moved = TryWalkmoveAngles(idx, act.move_yaw, act.move_dist, true, out_used_yaw);
-    if (moved && slot.ai.crouching) {
-        slot.crouch_moving_ticks = 4;
-    }
-    return moved;
-}
-
-bool IsBlockingPlayer(
-    const DequakeEdictInfo& pinfo,
-    const DequakeEdictInfo& ninfo,
-    bool in_combat) noexcept {
-    const float dx = ninfo.origin[0] - pinfo.origin[0];
-    const float dy = ninfo.origin[1] - pinfo.origin[1];
-    const float dz = std::abs(ninfo.origin[2] - pinfo.origin[2]);
-    if (dz > 56.0f) return false;
-
-    const float dist = std::hypot(dx, dy);
-    if (dist < 14.0f) return false;
-
-    const float rad = pinfo.v_angle[1] * kDegToRad;
-    const float fx = std::cos(rad);
-    const float fy = std::sin(rad);
-    const float dot = (dx * fx + dy * fy) / dist;
-
-    if (in_combat) {
-        return (dist < 200.0f) && (dot > 0.90f);
-    }
-
-    // Вне боя уступаем дорогу только если игрок активно идёт прямо на напарника
-    const float approach_speed = (pinfo.velocity[0] * dx + pinfo.velocity[1] * dy) / dist;
-    return (approach_speed > 85.0f) && (dist < 76.0f) && (dot > 0.82f);
-}
-
-bool ComputeSeparationVector(
-    int self_idx,
-    const DequakeEdictInfo& self_info,
-    bool has_player,
-    const DequakeEdictInfo& p1_info,
-    int limit,
-    float out_sep[2]) noexcept {
-    auto& s = State();
-    float sx = 0.0f;
-    float sy = 0.0f;
-
-    auto push_away = [&](const float other[3], float radius, float weight) {
-        const float dx = self_info.origin[0] - other[0];
-        const float dy = self_info.origin[1] - other[1];
-        const float dz = std::abs(self_info.origin[2] - other[2]);
-        if (dz > 64.0f) return;
-        const float d = std::hypot(dx, dy);
-        if (d > 1.0f && d < radius) {
-            const float strength = ((radius - d) / radius) * weight;
-            sx += (dx / d) * strength;
-            sy += (dy / d) * strength;
-        }
-    };
-
-    if (has_player) {
-        push_away(p1_info.origin, 48.0f, 0.9f);
-    }
-
-    for (int e = 2; e < limit; ++e) {
-        if (e == self_idx) continue;
-        const auto& other_slot = s.npc_slots[static_cast<std::size_t>(e)];
-        if (!other_slot.active || other_slot.ai.downed) continue;
-        DequakeEdictInfo oinfo{};
-        if (s.ops.get_edict_info && s.ops.get_edict_info(e, &oinfo) && oinfo.inuse && !oinfo.dead) {
-            push_away(oinfo.origin, 46.0f, 1.0f);
-        }
-    }
-
-    const float len = std::hypot(sx, sy);
-    if (len < 0.05f) {
-        out_sep[0] = 0.0f;
-        out_sep[1] = 0.0f;
-        return false;
-    }
-    const float clamp_scale = (len > 1.0f) ? (1.0f / len) : 1.0f;
-    out_sep[0] = sx * clamp_scale;
-    out_sep[1] = sy * clamp_scale;
-    return true;
 }
 
 void UpdateBanterZones() {
@@ -462,7 +356,13 @@ void ApplyDispositionToEdict(int idx, NpcRuntimeSlot& slot, const DequakeEdictIn
     }
 }
 
-void InitCompanionAiForSlot(int idx, NpcRuntimeSlot& slot, int32_t base_hp, int32_t armor, int32_t ammo) {
+void InitCompanionAiForSlot(
+    int idx,
+    NpcRuntimeSlot& slot,
+    int32_t base_hp,
+    int32_t armor,
+    int32_t ammo,
+    bool from_level_save) {
     auto& ops = State().ops;
     const bool is_in_squad = (slot.npc_id[0] != '\0') && (dequake_rpg_squad_contains(slot.npc_id) != 0);
     if (is_in_squad) {
@@ -474,11 +374,15 @@ void InitCompanionAiForSlot(int idx, NpcRuntimeSlot& slot, int32_t base_hp, int3
         if (is_in_squad) {
             if (const auto* sq = rpg::RpgStateStore::Global().FindSquadMember(slot.npc_id)) {
                 slot.ai.squad_order = static_cast<int>(sq->order);
-                slot.ai.real_hp = std::clamp(sq->health, 1, std::max<int32_t>(50, sq->max_health));
                 slot.ai.max_hp = std::max<int32_t>(50, sq->max_health);
-                slot.ai.armor = sq->armor;
-                slot.ai.ammo = sq->ammo;
-                slot.ai.downed = sq->downed;
+                if (!from_level_save) {
+                    slot.ai.real_hp = std::clamp(sq->health, 1, slot.ai.max_hp);
+                    slot.ai.armor = sq->armor;
+                    slot.ai.ammo = sq->ammo;
+                    slot.ai.downed = sq->downed;
+                } else {
+                    slot.ai.real_hp = std::clamp(base_hp, 0, slot.ai.max_hp);
+                }
             }
         }
         slot.ai_initialized = true;
@@ -491,7 +395,7 @@ void InitCompanionAiForSlot(int idx, NpcRuntimeSlot& slot, int32_t base_hp, int3
     }
 }
 
-void SyncSquadMembersToStore() {
+void SyncSquadMembersToStore(bool reset_downed_for_transition) {
     auto& s = State();
     auto& store = rpg::RpgStateStore::Global();
     const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
@@ -525,7 +429,7 @@ void SyncSquadMembersToStore() {
         m.order = (slot.ai.squad_order == DEQUAKE_SQUAD_HOLD)
                       ? rpg::RpgSquadOrder::Hold
                       : rpg::RpgSquadOrder::Follow;
-        m.downed = false;
+        m.downed = reset_downed_for_transition ? false : slot.ai.downed;
         store.AddOrUpdateSquadMember(m);
     }
 }
@@ -555,12 +459,12 @@ void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot, const char* preferred_i
         if (!slot.ai_initialized) {
             const int32_t hp = (info.health > 0 && info.health < rpg::kEssentialHpBuffer)
             ? info.health : 100;
-            InitCompanionAiForSlot(idx, slot, hp, 0, 80);
+            InitCompanionAiForSlot(idx, slot, hp, 0, 80, false);
             slot.ai.in_squad = true;
             slot.ai.squad_order = DEQUAKE_SQUAD_FOLLOW;
         }
     }
-    SyncSquadMembersToStore();
+    SyncSquadMembersToStore(false);
 }
 
 void RemoveNpcFromSquad(NpcRuntimeSlot& slot) {
@@ -571,14 +475,9 @@ void RemoveNpcFromSquad(NpcRuntimeSlot& slot) {
     }
 }
 
-void SpawnPersistentSquadNearPlayer(int player_idx) {
+void EnsureSquadPresentOnLevel(int player_idx) {
     auto& s = State();
-    if (s.squad_spawned_this_map || !s.ops.spawn_companion_actor || !s.ops.get_edict_info) {
-        return;
-    }
-    const auto& squad = rpg::RpgStateStore::Global().SquadMembers();
-    if (squad.empty()) {
-        s.squad_spawned_this_map = true;
+    if (!s.squad_check_pending || !s.ops.spawn_companion_actor || !s.ops.get_edict_info) {
         return;
     }
 
@@ -586,7 +485,13 @@ void SpawnPersistentSquadNearPlayer(int player_idx) {
     if (!s.ops.get_edict_info(player_idx, &pinfo) || !pinfo.inuse) {
         return;
     }
-    s.squad_spawned_this_map = true;
+
+    s.squad_check_pending = false;
+
+    const auto& squad = rpg::RpgStateStore::Global().SquadMembers();
+    if (squad.empty()) {
+        return;
+    }
 
     const float yaw_rad = pinfo.v_angle[1] * kDegToRad;
     const float fwd_x = std::cos(yaw_rad);
@@ -594,25 +499,32 @@ void SpawnPersistentSquadNearPlayer(int player_idx) {
     const float right_x = -fwd_y;
     const float right_y = fwd_x;
 
-    int spawned_idx_num = 0;
+    int spawned_count = 0;
     for (const auto& m : squad) {
         bool already_present = false;
         const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
-        for (int e = 1; e < std::min(num_edicts, static_cast<int>(s.npc_slots.size())); ++e) {
-            const auto& existing = s.npc_slots[static_cast<std::size_t>(e)];
-            if (existing.active && EqualsIgnoreCase(existing.npc_id, m.npc_id)) {
+        const int limit = std::min(num_edicts, static_cast<int>(s.npc_slots.size()));
+
+        for (int e = 2; e < limit; ++e) {
+            auto& existing = s.npc_slots[static_cast<std::size_t>(e)];
+            if (!existing.active || !EqualsIgnoreCase(existing.npc_id, m.npc_id)) continue;
+
+            DequakeEdictInfo einfo{};
+            if (s.ops.get_edict_info(e, &einfo) && einfo.inuse && (!einfo.dead || existing.ai.downed)) {
+                existing.ai.in_squad = true;
+                existing.ai.squad_order = static_cast<int>(m.order);
                 already_present = true;
                 break;
             }
         }
         if (already_present) continue;
 
-        const float side_sign = (spawned_idx_num % 2 == 0) ? 1.0f : -1.0f;
-        const float row = static_cast<float>((spawned_idx_num / 2) + 1);
+        const float side_sign = (spawned_count % 2 == 0) ? 1.0f : -1.0f;
+        const float row = static_cast<float>((spawned_count / 2) + 1);
         const float spawn_pos[3] = {
-            pinfo.origin[0] - fwd_x * (56.0f * row) + right_x * (44.0f * side_sign),
-            pinfo.origin[1] - fwd_y * (56.0f * row) + right_y * (44.0f * side_sign),
-            pinfo.origin[2] + 8.0f
+            pinfo.origin[0] - fwd_x * (44.0f * row) + right_x * (32.0f * side_sign),
+            pinfo.origin[1] - fwd_y * (44.0f * row) + right_y * (32.0f * side_sign),
+            pinfo.origin[2] + 6.0f
         };
 
         const int new_idx = s.ops.spawn_companion_actor(spawn_pos, pinfo.v_angle[1]);
@@ -634,23 +546,24 @@ void SpawnPersistentSquadNearPlayer(int player_idx) {
         slot.skinnum = m.skinnum;
         slot.ai.ai_flags = (m.ai_flags != 0) ? m.ai_flags : DEQ_AI_FLAG_COMPANION_PRESET;
 
-        if (s.ops.teleport_edict_near) {
-            s.ops.teleport_edict_near(new_idx, pinfo.origin, pinfo.v_angle[1]);
-        }
+        const bool placed_near = rpg::CompanionAi::TeleportNear(
+            s.ops, new_idx, pinfo.origin, pinfo.v_angle[1], &slot.ai);
 
         DequakeEdictInfo ninfo{};
         if (s.ops.get_edict_info(new_idx, &ninfo) && ninfo.inuse) {
             ApplyVisualsToSlot(new_idx, slot, ninfo);
             ApplyDispositionToEdict(new_idx, slot, ninfo);
-            InitCompanionAiForSlot(new_idx, slot, m.health, m.armor, m.ammo);
+            InitCompanionAiForSlot(new_idx, slot, m.health, m.armor, m.ammo, false);
+            slot.ai.pending_level_warp = !placed_near;
+            slot.ai.level_warp_checks_left = placed_near ? 20 : 60;
         }
-        ++spawned_idx_num;
+        ++spawned_count;
     }
 
-    if (spawned_idx_num > 0) {
+    if (spawned_count > 0) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "[Dequake Squad] Transferred %d companion(s) to %s\n",
-                      spawned_idx_num, s.current_map.c_str());
+                      spawned_count, s.current_map.c_str());
         PrintLog(buf);
     }
 }
@@ -682,7 +595,7 @@ void dequake_rt_on_init(void) {
     s.hero_ui.Close();
     s.hud_mgr.Reset();
     s.world_frozen = false;
-    s.squad_spawned_this_map = false;
+    s.squad_check_pending = false;
     s.bg_kind_cache = -1;
     s.frame_counter = 0;
     s.pending_tp = {};
@@ -725,7 +638,7 @@ int dequake_rt_prepare_spawn(const char* mapname, const char* entstring, Dequake
     if (out_result) std::memset(out_result, 0, sizeof(*out_result));
     if (!s.attached) return 0;
 
-    SyncSquadMembersToStore();
+    SyncSquadMembersToStore(true);
 
     s.npc_slots.clear();
     s.banter_zones.clear();
@@ -733,7 +646,7 @@ int dequake_rt_prepare_spawn(const char* mapname, const char* entstring, Dequake
     s.player_trail.Clear();
     s.hero_ui.Close();
     s.world_frozen = false;
-    s.squad_spawned_this_map = false;
+    s.squad_check_pending = true;
     s.bg_kind_cache = -1;
     dequake_dlg_reset_all();
 
@@ -836,7 +749,7 @@ void dequake_rt_finish_spawn(DequakePatchResult* res, int applied) {
                 RefreshNpcDisplayName(slot);
                 ApplyVisualsToSlot(i, slot, info);
                 ApplyDispositionToEdict(i, slot, info);
-                InitCompanionAiForSlot(i, slot, info.health > 0 ? info.health : 100, 0, 80);
+                InitCompanionAiForSlot(i, slot, info.health > 0 ? info.health : 100, 0, 80, false);
             }
         }
 
@@ -859,12 +772,12 @@ void dequake_rt_finish_spawn(DequakePatchResult* res, int applied) {
 }
 
 void dequake_rt_on_write_game_pre(void) {
-    SyncSquadMembersToStore();
+    SyncSquadMembersToStore(false);
 }
 
 void dequake_rt_on_write_level_pre(void) {
     auto& s = State();
-    SyncSquadMembersToStore();
+    SyncSquadMembersToStore(false);
     dequake_rpg_clear_level_snapshots();
 
     const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
@@ -910,9 +823,14 @@ void dequake_rt_on_read_level_post(int loaded) {
     s.npc_slots.clear();
     s.player_trail.Clear();
     s.world_frozen = false;
-    s.squad_spawned_this_map = true;
+    s.squad_check_pending = true;
     dequake_dlg_reset_all();
     s.hero_ui.Close();
+
+    if (s.ops.get_mapname) {
+        s.current_map = ToLowerTrimmed(SafeView(s.ops.get_mapname()));
+        dequake_rpg_set_current_map(s.current_map.c_str());
+    }
 
     const int max_edicts = s.ops.get_max_edicts ? s.ops.get_max_edicts() : 1024;
     const int maxcl = s.ops.get_maxclients ? s.ops.get_maxclients() : 1;
@@ -922,6 +840,8 @@ void dequake_rt_on_read_level_post(int loaded) {
     if (!loaded) return;
 
     const size_t cnt = dequake_rpg_get_level_snapshot_count();
+    size_t restored_count = 0;
+
     for (size_t k = 0; k < cnt; ++k) {
         DequakeLevelNpcSnapshot snap{};
         if (!dequake_rpg_get_level_snapshot(k, &snap)) continue;
@@ -959,12 +879,28 @@ void dequake_rt_on_read_level_post(int loaded) {
             const int32_t base_hp = (info.health >= dequake::rpg::kEssentialHpBuffer)
                                         ? (info.health - dequake::rpg::kEssentialHpBuffer)
                                         : info.health;
-            InitCompanionAiForSlot(snap.edict_num, slot, std::max<int32_t>(1, base_hp), snap.armor, snap.ammo);
+            InitCompanionAiForSlot(
+                snap.edict_num, slot, std::max<int32_t>(1, base_hp), snap.armor, snap.ammo, true);
             if (snap.downed && s.ops.set_edict_downed) {
+                const int32_t lie_frame = DownedPoseFrame(slot);
+                slot.ai.real_hp = 0;
                 slot.ai.downed = true;
-                s.ops.set_edict_downed(snap.edict_num, 1, DownedPoseFrame(slot));
+                slot.ai.override_anim_active = true;
+                slot.ai.override_anim_mode = 3;
+                slot.ai.override_anim_frame = lie_frame;
+                s.ops.set_edict_downed(snap.edict_num, 1, lie_frame);
             }
+            ++restored_count;
+        } else {
+            slot.active = false;
         }
+    }
+
+    if (cnt > 0) {
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "[Dequake RPG] Restored %zu / %zu NPC slot(s) for '%s'\n",
+                      restored_count, cnt, s.current_map.c_str());
+        PrintLog(buf);
     }
 }
 
@@ -975,10 +911,7 @@ void dequake_rt_on_run_frame_pre(int main_loop) {
     if (AnyPlayerModalOpen() && s.ops.suppress_player_vanilla_layouts) {
         s.ops.suppress_player_vanilla_layouts(1);
     }
-
-    if (s.world_frozen) {
-        return;
-    }
+    if (s.world_frozen) return;
 
     const int num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : 0;
     const int limit = std::min(num_edicts, static_cast<int>(s.npc_slots.size()));
@@ -1047,7 +980,15 @@ void dequake_rt_on_run_frame_post(int main_loop) {
 
         for (int i = maxcl + 1; i < limit; ++i) {
             auto& slot = s.npc_slots[static_cast<std::size_t>(i)];
-            if (!slot.active || !slot.anim.enabled || slot.ai.downed) continue;
+            if (!slot.active) continue;
+
+            if (slot.ai_initialized && slot.ai.override_anim_active) {
+                if (s.ops.set_edict_frame) {
+                    s.ops.set_edict_frame(i, slot.ai.override_anim_frame);
+                }
+                continue;
+            }
+            if (!slot.anim.enabled || slot.ai.downed) continue;
 
             if (i == talking_npc) {
                 if (step_10hz) {
@@ -1064,7 +1005,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     if (s.ops.get_edict_info(i, &ninfo) && ninfo.inuse && !ninfo.dead) {
                         const float yaw = std::atan2(p1.origin[1] - ninfo.origin[1],
                                                      p1.origin[0] - ninfo.origin[0]) * kRadToDeg;
-                        ApplyTurnTowardsYaw(i, yaw, 24.0f);
+                        TurnEdictTowardsYaw(i, ninfo.yaw, yaw, 24.0f);
                     }
                 }
             }
@@ -1079,7 +1020,10 @@ void dequake_rt_on_run_frame_post(int main_loop) {
     DequakeEdictInfo p1_info{};
     const bool has_p1 = s.ops.get_edict_info && s.ops.get_edict_info(1, &p1_info) && p1_info.inuse && !p1_info.dead;
 
-    // Записываем маршрут игрока (точки, прыжки, срывы в люки, приседания, глубокая вода >= 2)
+    if (has_p1 && s.squad_check_pending) {
+        EnsureSquadPresentOnLevel(1);
+    }
+
     if (has_p1) {
         s.player_trail.RecordSample(
             p1_info.origin,
@@ -1090,19 +1034,25 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             p1_info.in_water >= 2);
     }
 
+    const int cur_num_edicts = s.ops.get_num_edicts ? s.ops.get_num_edicts() : num_edicts;
+    const int cur_limit = std::min(cur_num_edicts, static_cast<int>(s.npc_slots.size()));
+    std::vector<int> ally_edicts;
     int squad_total = 0;
-    for (int i = 1; i < limit; ++i) {
+    for (int i = 2; i < cur_limit; ++i) {
         const auto& sl = s.npc_slots[static_cast<std::size_t>(i)];
-        if (sl.active && sl.ai_initialized && sl.ai.in_squad && !sl.ai.downed) {
+        if (!sl.active || sl.ai.downed) continue;
+        if (sl.disposition == DEQUAKE_DISP_FRIENDLY || sl.ai.in_squad) {
+            ally_edicts.push_back(i);
+        }
+        if (sl.ai_initialized && sl.ai.in_squad) {
             ++squad_total;
         }
     }
+
     int squad_slot_cursor = 0;
-
     const int tick_ms = (s.ops.tick_ms > 0) ? s.ops.tick_ms : DEQ_RERELEASE_TICK_MS;
-    const float max_turn_per_tick = 320.0f * (static_cast<float>(tick_ms) * 0.001f);
 
-    for (int i = 1; i < limit; ++i) {
+    for (int i = 1; i < cur_limit; ++i) {
         auto& slot = s.npc_slots[static_cast<std::size_t>(i)];
         if (!slot.active) continue;
 
@@ -1112,7 +1062,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             continue;
         }
 
-        // Защита от actor_setskin / actor_pain / actor_die (сохраняет женскую модель и мультискины)
+        // Защита от actor_setskin / actor_pain / actor_die
         const bool fix_model = (slot.locked_modelindex > 0 && info.modelindex != slot.locked_modelindex);
         const bool fix_skin  = (slot.locked_skinnum >= 0 && info.skinnum != slot.locked_skinnum);
         if ((fix_model || fix_skin) && s.ops.set_edict_model) {
@@ -1147,7 +1097,6 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     info.enemy_idx = 0;
                 }
             } else if (slot.disposition == DEQUAKE_DISP_FRIENDLY && !slot.ai.downed) {
-                // Защита от дружественного огня: сбрасываем игрока и союзников из целей
                 if (info.enemy_idx > 0) {
                     bool invalid_enemy = (info.enemy_idx == 1);
                     if (!invalid_enemy && static_cast<std::size_t>(info.enemy_idx) < s.npc_slots.size()) {
@@ -1162,7 +1111,8 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     if (!invalid_enemy) {
                         DequakeEdictInfo einfo{};
                         if (!s.ops.get_edict_info(info.enemy_idx, &einfo) ||
-                            !einfo.inuse || einfo.dead || einfo.is_client || einfo.is_good_guy) {
+                            !einfo.inuse || !einfo.is_targetable || einfo.dead ||
+                            einfo.is_client || einfo.is_good_guy) {
                             invalid_enemy = true;
                         }
                     }
@@ -1172,25 +1122,25 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     }
                 }
 
-                // Переключение на видимого врага: если цели нет ИЛИ текущая цель скрылась за стеной
-                const bool cur_enemy_visible = (info.enemy_idx > 0) &&
-                                               (!s.ops.is_visible || s.ops.is_visible(i, info.enemy_idx) != 0);
-
-                if (step_10hz && (info.enemy_idx <= 0 || !cur_enemy_visible) && s.ops.set_monster_enemy) {
+                // Для простых союзных NPC (без CompanionAi) — базовый поиск только видимых целей
+                if (!slot.ai_initialized && step_10hz && info.enemy_idx <= 0 && s.ops.set_monster_enemy) {
                     int best_enemy = 0;
                     float best_dist = DEQ_FRIENDLY_SEARCH_RANGE;
-                    for (int e = 2; e < num_edicts; ++e) {
+                    for (int e = 2; e < cur_num_edicts; ++e) {
                         if (e == i) continue;
                         DequakeEdictInfo einfo{};
-                        if (!s.ops.get_edict_info(e, &einfo) || !einfo.inuse || !einfo.is_monster || einfo.dead) continue;
-                        if (einfo.is_good_guy) continue;
+                        if (!s.ops.get_edict_info(e, &einfo) || !einfo.inuse || !einfo.is_monster ||
+                            !einfo.is_targetable || einfo.dead || einfo.is_good_guy || einfo.is_client) {
+                            continue;
+                        }
                         const float d = Dist3D(info.origin, einfo.origin);
-                        if (d < best_dist && (!s.ops.is_visible || s.ops.is_visible(i, e))) {
+                        if (d < best_dist &&
+                            dequake::rpg::CompanionAi::HasClearShot(s.ops, i, info, false, e, einfo)) {
                             best_dist = d;
                             best_enemy = e;
                         }
                     }
-                    if (best_enemy > 0 && best_enemy != info.enemy_idx) {
+                    if (best_enemy > 0) {
                         s.ops.set_monster_enemy(i, best_enemy, 1);
                         info.enemy_idx = best_enemy;
                     }
@@ -1198,166 +1148,47 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             }
 
             if (slot.ai_initialized) {
-                if (step_10hz) {
-                    if (slot.crouch_hold_ticks > 0)   --slot.crouch_hold_ticks;
-                    if (slot.crouch_moving_ticks > 0) --slot.crouch_moving_ticks;
+                dequake::rpg::CompanionFrameContext ctx{};
+                ctx.tick_ms = tick_ms;
+                ctx.frame_counter = s.frame_counter;
+                ctx.npc_idx = i;
+                ctx.player_idx = 1;
+                ctx.num_edicts = cur_num_edicts;
+                ctx.squad_total = std::max(1, squad_total);
+                ctx.squad_slot_index = (slot.ai.in_squad && !slot.ai.downed) ? squad_slot_cursor++ : 0;
+                ctx.display_name = slot.display_name[0] ? slot.display_name : slot.npc_id;
+                ctx.weapon_model2 = slot.model2;
+                ctx.is_custom_model = (slot.anim.enabled && slot.anim.layout.is_custom != 0);
+                ctx.stand_pose_frame = StandPoseFrame(slot);
+                ctx.downed_first_frame = DownedFirstFrame(slot);
+                ctx.downed_pose_frame = DownedPoseFrame(slot);
+                ctx.npc = &info;
+                ctx.player = has_p1 ? &p1_info : nullptr;
+                ctx.player_trail = &s.player_trail;
+                ctx.ally_edicts = ally_edicts.empty() ? nullptr : ally_edicts.data();
+                ctx.ally_count = static_cast<int>(ally_edicts.size());
+
+                char hud_notice[160]{};
+                dequake::rpg::CompanionAi::Tick(s.ops, slot.ai, ctx, hud_notice, sizeof(hud_notice));
+                if (hud_notice[0] != '\0') {
+                    PrintClient(1, hud_notice);
                 }
 
-                dequake::rpg::CompanionTickInput cin{};
-                cin.tick_ms = tick_ms;
-                cin.npc_idx = i;
-                cin.player_idx = 1;
-                cin.squad_total = std::max(1, squad_total);
-                cin.squad_slot_index = (slot.ai.in_squad && !slot.ai.downed) ? squad_slot_cursor++ : 0;
-                cin.display_name = slot.display_name[0] ? slot.display_name : slot.npc_id;
-                std::memcpy(cin.npc_origin, info.origin, sizeof(cin.npc_origin));
-                cin.npc_yaw = info.yaw;
-                cin.engine_hp = info.health;
-                cin.npc_on_ground = (info.on_ground != 0);
-                cin.npc_waterlevel = info.in_water;
-                cin.standing_on_ally = (info.standing_on_ally != 0);
-
-                cin.player_trail = &s.player_trail;
-                cin.can_walk_direct = s.ops.can_walk_direct ? &BridgeCanWalkDirect : nullptr;
-                cin.is_step_clear = s.ops.is_step_clear ? &BridgeIsStepClear : nullptr;
-                cin.preferred_combat_range = dequake::rpg::CompanionAi::PreferredCombatRangeForWeapon(slot.model2);
-
-                if (info.enemy_idx > 0) {
-                    DequakeEdictInfo einfo{};
-                    if (s.ops.get_edict_info(info.enemy_idx, &einfo) && einfo.inuse && !einfo.dead) {
-                        cin.has_enemy = true;
-                        std::memcpy(cin.enemy_origin, einfo.origin, sizeof(cin.enemy_origin));
-                        cin.enemy_visible = (!s.ops.is_visible || s.ops.is_visible(i, info.enemy_idx) != 0);
-                    }
-                }
-
-                if (has_p1) {
-                    cin.has_player = true;
-                    std::memcpy(cin.player_origin, p1_info.origin, sizeof(cin.player_origin));
-                    cin.player_yaw = p1_info.v_angle[1];
-                    cin.player_hp = p1_info.health;
-                    cin.player_armor = p1_info.player_armor;
-                    cin.player_low_ammo = (p1_info.player_low_ammo != 0);
-                    cin.player_crouching = (p1_info.player_crouching != 0);
-                    cin.player_waterlevel = p1_info.in_water;
-                    cin.visible_to_player = (!s.ops.is_visible || s.ops.is_visible(1, i) != 0);
-                    cin.in_player_line_of_fire = IsBlockingPlayer(p1_info, info, cin.has_enemy);
-                }
-
-                cin.has_separation = ComputeSeparationVector(
-                    i, info, has_p1, p1_info, limit, cin.separation_vec);
-
-                if (slot.ai.downed && s.ops.has_hostiles_nearby) {
-                    cin.hostiles_nearby = (s.ops.has_hostiles_nearby(i, 768.0f) != 0);
-                }
-
-                const int desired_mask = dequake::rpg::CompanionAi::ComputeDesiredPickupMask(slot.ai);
-                if (desired_mask != 0 && s.ops.find_nearby_pickup && ((s.frame_counter + static_cast<uint32_t>(i)) % 4U == 0U)) {
-                    DequakePickupInfo pk{};
-                    if (s.ops.find_nearby_pickup(i, 1, desired_mask, 280.0f, &pk)) {
-                        cin.nearest_pickup.item_edict = pk.item_edict;
-                        cin.nearest_pickup.kind = static_cast<dequake::rpg::CompanionPickupKind>(pk.kind);
-                        cin.nearest_pickup.amount = pk.amount;
-                        std::memcpy(cin.nearest_pickup.origin, pk.origin, sizeof(pk.origin));
-                        cin.nearest_pickup.dist_to_npc = pk.dist_to_npc;
-                        cin.nearest_pickup.dist_to_player = pk.dist_to_player;
-                    }
-                }
-
-                dequake::rpg::CompanionTickActions act{};
-                dequake::rpg::CompanionAi::Tick(slot.ai, cin, act);
-
-                if (act.set_engine_hp && s.ops.set_edict_health) {
-                    const int32_t max_buf = ((slot.ai.ai_flags & DEQ_AI_FLAG_ESSENTIAL_DOWNED) != 0)
-                    ? (dequake::rpg::kEssentialHpBuffer + slot.ai.max_hp)
-                    : slot.ai.max_hp;
-                    s.ops.set_edict_health(i, act.new_engine_hp, max_buf);
-                }
-                if (act.enter_downed && s.ops.set_edict_downed) {
-                    s.ops.set_edict_downed(i, 1, DownedPoseFrame(slot));
-                } else if (act.exit_downed && s.ops.set_edict_downed) {
-                    s.ops.set_edict_downed(i, 0, StandPoseFrame(slot));
-                }
-                if (act.request_drop_enemy && s.ops.calm_monster) {
-                    s.ops.calm_monster(i);
-                    info.enemy_idx = 0;
-                }
-                if (act.consume_pickup_edict > 0 && s.ops.consume_pickup) {
-                    s.ops.consume_pickup(act.consume_pickup_edict, i);
-                }
-
-                // Не даём напарникам задохнуться под водой даже вне режима плавания
-                if (act.refresh_air && !act.request_swim && info.in_water >= 2 && s.ops.swim_edict) {
-                    s.ops.swim_edict(i, nullptr, 0.0f, 1);
-                }
-
-                if (act.request_crouch && s.ops.set_edict_crouch) {
-                    if (s.ops.set_edict_crouch(i, act.want_crouch ? 1 : 0)) {
-                        slot.ai.crouching = act.want_crouch;
-                        if (act.want_crouch) {
-                            slot.crouch_hold_ticks = 6;
-                        }
-                    }
-                }
-
-                if (act.request_teleport_to_player && has_p1 && s.ops.teleport_edict_near) {
-                    if (slot.ai.crouching && s.ops.set_edict_crouch) {
-                        s.ops.set_edict_crouch(i, 0);
-                        slot.ai.crouching = false;
-                    }
-                    s.ops.teleport_edict_near(i, p1_info.origin, p1_info.v_angle[1]);
-                } else if (act.request_swim && s.ops.swim_edict) {
-                    s.ops.swim_edict(i, act.swim_target, act.swim_speed, act.refresh_air ? 1 : 0);
-                    if (act.request_face_yaw) {
-                        ApplyTurnTowardsYaw(i, act.target_yaw, max_turn_per_tick);
-                    }
-                } else if (act.request_jump && s.ops.jump_edict) {
-                    if (slot.ai.crouching && s.ops.set_edict_crouch && s.ops.set_edict_crouch(i, 0)) {
-                        slot.ai.crouching = false;
-                    }
-                    if (s.ops.jump_edict(i, act.jump_yaw, act.jump_fwd_speed, act.jump_up_speed)) {
-                        ApplyTurnTowardsYaw(i, act.jump_yaw, 0.0f);
-                    }
-                } else if (act.request_air_steer && s.ops.set_edict_velocity_xy) {
-                    const float rad = act.air_steer_yaw * kDegToRad;
-                    const float cur_spd_xy = std::hypot(info.velocity[0], info.velocity[1]);
-                    if (cur_spd_xy < act.air_steer_speed * 0.85f) {
-                        s.ops.set_edict_velocity_xy(
-                            i,
-                            std::cos(rad) * act.air_steer_speed,
-                            std::sin(rad) * act.air_steer_speed);
-                    }
-                    ApplyTurnTowardsYaw(i, act.air_steer_yaw, max_turn_per_tick);
-                } else if (act.request_move_step) {
-                    float used_yaw = act.move_yaw;
-                    const bool moved = ExecuteCompanionMoveStep(i, slot, info, act, used_yaw);
-                    const float face_yaw = moved ? used_yaw : act.target_yaw;
-                    ApplyTurnTowardsYaw(
-                        i, face_yaw,
-                        act.lock_facing_to_movement ? max_turn_per_tick : (max_turn_per_tick * 0.75f));
-                } else {
-                    if (slot.ai.crouching && step_10hz && slot.crouch_hold_ticks <= 0 &&
-                        (!has_p1 || !p1_info.player_crouching) && !act.want_crouch) {
-                        if (s.ops.set_edict_crouch && s.ops.set_edict_crouch(i, 0)) {
-                            slot.ai.crouching = false;
-                        }
-                    }
-                    if (act.request_face_yaw) {
-                        ApplyTurnTowardsYaw(i, act.target_yaw, max_turn_per_tick * 0.65f);
-                    } else if (act.request_face_point) {
-                        const float yaw = std::atan2(act.face_point[1] - info.origin[1],
-                                                     act.face_point[0] - info.origin[0]) * kRadToDeg;
-                        ApplyTurnTowardsYaw(i, yaw, max_turn_per_tick);
-                    }
-                }
-
-                if (act.hud_notice[0] != '\0') {
-                    PrintClient(1, act.hud_notice);
-                }
+                s.ops.get_edict_info(i, &info);
             }
         }
 
-        if (slot.anim.enabled && !slot.ai.downed) {
+        if (slot.ai_initialized && slot.ai.override_anim_active) {
+            // Нокдаун, приседание и прыжок управляются целиком CompanionAi
+            if (slot.anim.enabled) {
+                slot.anim.frame = slot.ai.override_anim_frame;
+                std::memcpy(slot.anim.prev_origin, info.origin, sizeof(slot.anim.prev_origin));
+                slot.anim.prev_health = info.health;
+            }
+            if (s.ops.set_edict_frame) {
+                s.ops.set_edict_frame(i, slot.ai.override_anim_frame);
+            }
+        } else if (slot.anim.enabled && !slot.ai.downed) {
             DequakeActorAnimInput ain{};
             ain.edict_num = static_cast<uint32_t>(i);
             ain.anim_tick = s.frame_counter;
@@ -1366,7 +1197,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             ain.step_10hz = step_10hz;
             ain.dead = info.dead;
             ain.on_ground = (info.on_ground != 0 || info.in_water >= 2) ? 1 : 0;
-            ain.hold_frame_flag = info.is_hold_frame;
+            ain.hold_frame_flag = (info.is_hold_frame != 0 || slot.ai.attack_anim_ms > 0) ? 1 : 0;
             ain.health = info.health;
             ain.engine_frame = info.frame;
             std::memcpy(ain.origin, info.origin, sizeof(ain.origin));
@@ -1375,32 +1206,7 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             DequakeActorAnimOutput aout{};
             dequake_actor_anim_update_post_frame(&slot.anim, &ain, &aout);
 
-            int32_t final_frame = aout.new_frame;
-            if (!info.dead && !slot.anim.layout.is_custom) {
-                if (!info.on_ground && info.in_water < 2) {
-                    if (slot.anim.frame < DEQ_PF_JUMP_FIRST || slot.anim.frame > DEQ_PF_JUMP_LAST) {
-                        final_frame = DEQ_PF_JUMP_FIRST;
-                    } else if (step_10hz && slot.anim.frame < DEQ_PF_JUMP_LAST) {
-                        final_frame = slot.anim.frame + 1;
-                    } else {
-                        final_frame = slot.anim.frame;
-                    }
-                    slot.anim.frame = final_frame;
-                } else if (slot.ai.crouching) {
-                    const int32_t first = (slot.crouch_moving_ticks > 0) ? DEQ_PF_CRWALK_FIRST : DEQ_PF_CRSTAND_FIRST;
-                    const int32_t last = (slot.crouch_moving_ticks > 0) ? DEQ_PF_CRWALK_LAST : DEQ_PF_CRSTAND_LAST;
-                    if (slot.anim.frame < first || slot.anim.frame > last) {
-                        final_frame = first;
-                    } else if (step_10hz) {
-                        final_frame = (slot.anim.frame >= last) ? first : (slot.anim.frame + 1);
-                    } else {
-                        final_frame = slot.anim.frame;
-                    }
-                    slot.anim.frame = final_frame;
-                }
-            }
-
-            if (s.ops.set_edict_frame) s.ops.set_edict_frame(i, final_frame);
+            if (s.ops.set_edict_frame) s.ops.set_edict_frame(i, aout.new_frame);
             if (aout.override_origin && s.ops.set_edict_origin_xy) {
                 s.ops.set_edict_origin_xy(i, aout.new_origin[0], aout.new_origin[1]);
             }

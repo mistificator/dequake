@@ -1,8 +1,11 @@
 #pragma once
 
+#include "rpg/dequake_game_runtime.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace dequake::rpg {
 
@@ -24,7 +27,6 @@ struct CompanionPickupCandidate {
     float dist_to_player = 9999.0f;
 };
 
-// Флаги узла маршрута игрока ("хлебной крошки")
 enum PlayerTrailFlags : std::uint32_t {
     kTrailNone        = 0u,
     kTrailCrouching   = 1u << 0,
@@ -32,13 +34,7 @@ enum PlayerTrailFlags : std::uint32_t {
     kTrailJumpLand    = 1u << 2,
     kTrailInWater     = 1u << 3,
     kTrailTeleportGap = 1u << 4,
-    kTrailDropOff     = 1u << 5 // Спуск / спрыгивание в люк или с уступа вниз
-};
-
-// Флаги проверок прохода для is_step_clear / can_walk_direct
-enum StepProbeFlags : int {
-    kProbeCrouched     = 1 << 0,
-    kProbeAllowDropoff = 1 << 1
+    kTrailDropOff     = 1u << 5
 };
 
 struct PlayerTrailNode {
@@ -47,9 +43,10 @@ struct PlayerTrailNode {
     float yaw = 0.0f;
     float velocity[3]{};
     std::uint32_t flags = kTrailNone;
-    std::uint64_t paired_land_seq = 0; // Для JumpTakeoff и DropOff: seq точки приземления
+    std::uint64_t paired_land_seq = 0;
 };
 
+// Кольцевой буфер маршрута игрока (ходьба, прыжки, срывы в люки, приседания, вода, телепорты)
 class PlayerBreadcrumbTrail {
 public:
     static constexpr std::size_t kCapacity = 256;
@@ -93,6 +90,7 @@ private:
     std::uint64_t pending_takeoff_seq_ = 0;
 };
 
+// Внутреннее состояние напарника (принадлежит исключительно CompanionAi)
 struct CompanionAiState {
     std::int32_t ai_flags = 0;
     bool in_squad = false;
@@ -105,127 +103,88 @@ struct CompanionAiState {
 
     bool downed = false;
     int downed_clear_ms = 0;
-    int dodge_cooldown_ms = 0;
-    int dodge_dir = 1;
-    int loot_scan_ms = 0;
-    int follow_tick_ms = 0;
-
-    bool crouching = false;
-    int jump_cooldown_ms = 0;
-    int stuck_ms = 0;
-    float last_follow_origin[3]{};
-
     bool hp_buffer_applied = false;
     std::int32_t prev_engine_hp = 100;
 
+    // Поза, движение и антизастревание
+    bool crouching = false;
+    int crouch_hold_ms = 0;
+    int crouch_moving_ms = 0;
+    bool is_following = false;
+    int jump_cooldown_ms = 0;
+    int airborne_ms = 0;
+    float air_move_yaw = 0.0f;
+    int air_steer_ms = 0;
+    int stuck_ms = 0;
+    int unstuck_hops = 0;
+    int progress_check_ms = 0;
+    float last_follow_origin[3]{};
+
+    // Независимый контроллер анимаций особых поз (нокдаун / присед / прыжок)
+    bool override_anim_active = false;
+    int override_anim_mode = 0; // 0=нет, 1=CrStand, 2=Jump, 3=Downed, 4=CrWalk
+    std::int32_t override_anim_frame = 0;
+    int override_anim_timer_ms = 0;
+    bool has_prev_anim_origin = false;
+    float prev_anim_origin[3]{};
+
+    // След игрока и руление
     std::uint64_t trail_cursor_seq = 0;
     int repath_timer_ms = 0;
     int stuck_escape_sign = 1;
     int stuck_escape_cooldown_ms = 0;
-    int combat_burst_ms = 0;
-    int combat_reposition_ms = 0;
-    float combat_move_yaw = 0.0f;
-    int unseen_enemy_ms = 0;
-    int progress_check_ms = 0;
-
-    bool is_following = false;
     float steer_offset_deg = 0.0f;
     int steer_hold_ms = 0;
 
-    float air_move_yaw = 0.0f;
-    int air_steer_ms = 0;
+    // Собственный боевой контроллер (полная замена ванильного actorMachineGun)
+    int combat_enemy_idx = 0;
+    int fire_cooldown_ms = 0;
+    int burst_shots_left = 0;
+    int attack_anim_ms = 0;
+    int dodge_cooldown_ms = 0;
+    int dodge_dir = 1;
+    int combat_burst_ms = 750;
+    int combat_reposition_ms = 0;
+    float combat_move_yaw = 0.0f;
+    int blocked_shot_ms = 0;
+    int ignored_enemy_idx = 0;
+    int ignored_enemy_ms = 0;
+    int target_scan_ms = 0;
+    int loot_scan_ms = 0;
+
+    // Стартовая проверка присутствия отряда рядом с игроком после загрузки/перехода
+    bool pending_level_warp = false;
+    int level_warp_checks_left = 0;
 
     const char* debug_state = "IDLE";
 };
 
-struct CompanionTickInput {
+// Контекст одного кадра, передаваемый из тонкого рантайма в CompanionAi
+struct CompanionFrameContext {
     int tick_ms = 25;
+    uint32_t frame_counter = 0;
     int npc_idx = 0;
     int player_idx = 1;
+    int num_edicts = 0;
     int squad_slot_index = 0;
     int squad_total = 1;
+
     const char* display_name = "Companion";
+    const char* weapon_model2 = "";
+    bool is_custom_model = false;
+    int32_t stand_pose_frame = 0;
+    int32_t downed_first_frame = 178;
+    int32_t downed_pose_frame = 183;
 
-    float npc_origin[3]{};
-    float npc_yaw = 0.0f;
-    std::int32_t engine_hp = 100;
-    bool npc_on_ground = true;
-    int npc_waterlevel = 0;       // 0..3
-    bool standing_on_ally = false;
-
-    bool has_enemy = false;
-    float enemy_origin[3]{};
-
-    bool has_player = false;
-    float player_origin[3]{};
-    float player_yaw = 0.0f;
-    std::int32_t player_hp = 100;
-    std::int32_t player_armor = 0;
-    bool player_low_ammo = false;
-    bool player_crouching = false;
-    int player_waterlevel = 0;
-    bool visible_to_player = true;
-
-    bool hostiles_nearby = false;
-    CompanionPickupCandidate nearest_pickup{};
-
+    const DequakeEdictInfo* npc = nullptr;
+    const DequakeEdictInfo* player = nullptr;
     const PlayerBreadcrumbTrail* player_trail = nullptr;
-    bool (*can_walk_direct)(int npc_idx, const float target[3], int move_flags) = nullptr;
-    bool (*is_step_clear)(int npc_idx, float yaw_deg, float dist, int move_flags) = nullptr;
 
-    bool enemy_visible = true;
-    bool in_player_line_of_fire = false;
-    float preferred_combat_range = 240.0f;
-
-    float separation_vec[2]{};
-    bool has_separation = false;
+    const int* ally_edicts = nullptr;
+    int ally_count = 0;
 };
 
-struct CompanionTickActions {
-    bool set_engine_hp = false;
-    std::int32_t new_engine_hp = 100;
-
-    bool enter_downed = false;
-    bool exit_downed = false;
-
-    bool request_move_step = false;
-    float move_yaw = 0.0f;
-    float move_dist = 0.0f;
-    float move_target_z = 0.0f;
-    bool allow_crouch_jump = false;
-
-    bool request_face_point = false;
-    float face_point[3]{};
-
-    bool request_teleport_to_player = false;
-    int consume_pickup_edict = 0;
-
-    char hud_notice[160]{};
-
-    bool request_crouch = false;
-    bool want_crouch = false;
-
-    bool request_jump = false;
-    float jump_yaw = 0.0f;
-    float jump_fwd_speed = 0.0f;
-    float jump_up_speed = 0.0f;
-
-    bool request_air_steer = false;
-    float air_steer_yaw = 0.0f;
-    float air_steer_speed = 0.0f;
-
-    bool request_swim = false;
-    float swim_target[3]{};
-    float swim_speed = 0.0f;
-    bool refresh_air = false;
-
-    bool request_drop_enemy = false;
-
-    bool request_face_yaw = false;
-    float target_yaw = 0.0f;
-    bool lock_facing_to_movement = false;
-};
-
+// Единый класс всей механики, физики, навигации и боевого ИИ напарников.
 class CompanionAi {
 public:
     static void InitState(
@@ -239,20 +198,56 @@ public:
 
     static bool IsPickupAllowedForCompanion(
         const CompanionAiState& st,
-        const CompanionTickInput& in,
+        const DequakeEdictInfo* player,
         const CompanionPickupCandidate& cand) noexcept;
 
-    static bool ReviveManually(
-        CompanionAiState& st,
-        const char* display_name,
-        CompanionTickActions& out);
-
+    static int DetectWeaponKind(const char* model2_path) noexcept;
+    static const char* WeaponKindName(int weapon_kind) noexcept;
     static float PreferredCombatRangeForWeapon(const char* model2_path) noexcept;
 
+    // Главный тик: самостоятельно читает мир через ops, принимает решения, двигает, стреляет и обновляет позу
     static void Tick(
+        const DequakeEngineOps& ops,
         CompanionAiState& st,
-        const CompanionTickInput& in,
-        CompanionTickActions& out);
+        const CompanionFrameContext& ctx,
+        char* out_hud_notice = nullptr,
+        std::size_t out_hud_notice_size = 0);
+
+    static bool TeleportNear(
+        const DequakeEngineOps& ops,
+        int npc_idx,
+        const float ref_origin[3],
+        float ref_yaw,
+        CompanionAiState* st = nullptr);
+
+    static bool ReviveManually(
+        const DequakeEngineOps& ops,
+        CompanionAiState& st,
+        int npc_idx,
+        const char* display_name,
+        int32_t stand_pose_frame,
+        char* out_hud_notice = nullptr,
+        std::size_t out_hud_notice_size = 0);
+
+    static bool HasClearShot(
+        const DequakeEngineOps& ops,
+        int npc_idx,
+        const DequakeEdictInfo& npc,
+        bool crouched,
+        int target_idx,
+        const DequakeEdictInfo& target,
+        bool* out_blocked_by_ally = nullptr,
+        bool* out_muzzle_hit_close_wall = nullptr);
+
+    static std::string FormatDebugLine(
+        const DequakeEngineOps& ops,
+        int npc_idx,
+        const char* display_name,
+        const char* weapon_model2,
+        const CompanionAiState& st,
+        const DequakeEdictInfo& npc,
+        const DequakeEdictInfo* player,
+        const PlayerBreadcrumbTrail& trail);
 };
 
 } // namespace dequake::rpg

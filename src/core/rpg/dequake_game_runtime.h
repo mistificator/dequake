@@ -10,18 +10,79 @@
 extern "C" {
 #endif
 
+/* Маски трассировки для trace_box */
+enum {
+    DEQ_MASK_SOLID        = 0, /* Стены, двери, мир (MASK_SOLID) */
+    DEQ_MASK_MONSTERSOLID = 1, /* Мир + монстры + игроки (MASK_MONSTERSOLID) */
+    DEQ_MASK_SHOT         = 2  /* Линия огня (MASK_SHOT) */
+};
+
+/* Битовая маска содержимого точки для point_contents */
+enum {
+    DEQ_CONTENT_SOLID = 1 << 0,
+    DEQ_CONTENT_WATER = 1 << 1,
+    DEQ_CONTENT_SLIME = 1 << 2,
+    DEQ_CONTENT_LAVA  = 1 << 3
+};
+
+/* Типы оружия напарников для fire_edict_weapon */
+enum {
+    DEQ_WEP_NONE             = -1,
+    DEQ_WEP_BLASTER          = 0,
+    DEQ_WEP_SHOTGUN          = 1,
+    DEQ_WEP_SUPER_SHOTGUN    = 2,
+    DEQ_WEP_MACHINEGUN       = 3,
+    DEQ_WEP_CHAINGUN         = 4,
+    DEQ_WEP_GRENADE_LAUNCHER = 5,
+    DEQ_WEP_ROCKET_LAUNCHER  = 6,
+    DEQ_WEP_HYPERBLASTER     = 7,
+    DEQ_WEP_RAILGUN          = 8
+};
+
+/* Поля для единого сеттера физики set_edict_physics */
+enum {
+    DEQ_PHYS_ORIGIN      = 1u << 0,
+    DEQ_PHYS_VELOCITY    = 1u << 1,
+    DEQ_PHYS_YAW         = 1u << 2,
+    DEQ_PHYS_MAXS_Z      = 1u << 3,
+    DEQ_PHYS_GROUND      = 1u << 4,
+    DEQ_PHYS_REFRESH_AIR = 1u << 5,
+    DEQ_PHYS_RELINK      = 1u << 6
+};
+
+typedef struct DequakeTraceResult {
+    float fraction;
+    float endpos[3];
+    float plane_normal[3];
+    int startsolid;
+    int allsolid;
+    int hit_edict;
+    int hit_is_client;
+    int hit_is_ally;
+} DequakeTraceResult;
+
+typedef struct DequakeEdictPhysics {
+    uint32_t fields;
+    float origin[3];
+    float velocity[3];
+    float yaw;
+    float maxs_z;
+    int ground_edict; /* -1 = оторвать от опоры, >= 0 = назначить опорой сущность */
+} DequakeEdictPhysics;
+
 typedef struct DequakeEdictInfo {
     int inuse;
     int is_client;
     int is_monster;
     int is_deadmonster;
+    int is_targetable;    /* 1: видимый, осязаемый (solid != SOLID_NOT), получает урон и жив */
     int is_good_guy;
     int is_do_not_count;
     int is_hold_frame;
     int dead;
     int on_ground;
-    int in_water;          /* waterlevel: 0=сухо, 1=по щиколотку, 2=по пояс, 3=с головой */
-    int standing_on_ally;  /* 1 если стоит на голове у игрока или другого союзника */
+    int in_water;         /* waterlevel: 0=сухо, 1=по щиколотку, 2=по пояс, 3=с головой */
+    int standing_on_ally; /* 1 если стоит на голове игрока или союзника */
     int32_t health;
     int32_t max_health;
     float viewheight;
@@ -34,6 +95,8 @@ typedef struct DequakeEdictInfo {
     const char* targetname;
     float origin[3];
     float velocity[3];
+    float mins[3];
+    float maxs[3];
     float v_angle[3];
     float yaw;
     int32_t player_armor;
@@ -89,6 +152,20 @@ typedef struct DequakeEngineOps {
     int  (*is_visible)(int a_idx, int b_idx);
     void (*add_total_monsters)(int delta);
 
+    /* Универсальные примитивы физики, геометрии и стрельбы (вся механика NPC живёт в CompanionAi) */
+    int  (*trace_box)(
+        const float start[3],
+        const float mins[3],
+        const float maxs[3],
+        const float end[3],
+        int ignore_idx,
+        int mask_kind,
+        DequakeTraceResult* out);
+    int  (*point_contents)(const float point[3]);
+    void (*set_edict_physics)(int idx, const DequakeEdictPhysics* phys);
+    int  (*walkmove_edict)(int idx, float yaw, float dist);
+    void (*fire_edict_weapon)(int idx, int weapon_kind, const float muzzle_pos[3], const float aim_dir[3]);
+
     /* Работа с сущностями */
     int  (*get_edict_info)(int idx, DequakeEdictInfo* out);
     void (*set_edict_model)(int idx, int set_m, int midx, int set_s, int snum, int set_m2, int midx2);
@@ -107,20 +184,12 @@ typedef struct DequakeEngineOps {
     void (*fire_target)(const char* targetname, int activator_idx);
     void (*give_q2_item)(int player_idx, const char* item_name, int32_t count);
 
-    /* Операции для напарников (Спринт C + AI-1) */
-    int  (*walkmove_edict)(int idx, float yaw, float dist);
-    int  (*set_edict_crouch)(int idx, int crouch);
-    int  (*jump_edict)(int idx, float yaw, float fwd_speed, float up_speed);
-    void (*swim_edict)(int idx, const float target_pos[3], float speed, int refresh_air);
+    /* Высокоуровневые операции отряда и лута */
     void (*set_edict_downed)(int idx, int downed, int32_t anim_frame);
-    int  (*teleport_edict_near)(int idx, const float ref_origin[3], float ref_yaw);
     int  (*spawn_companion_actor)(const float origin[3], float yaw);
     int  (*find_nearby_pickup)(int npc_idx, int player_idx, int desired_mask, float radius, DequakePickupInfo* out_pickup);
     void (*consume_pickup)(int item_edict, int npc_idx);
     int  (*has_hostiles_nearby)(int npc_idx, float radius);
-    int  (*can_walk_direct)(int npc_idx, const float target[3], int move_flags);
-    int  (*is_step_clear)(int npc_idx, float yaw_deg, float dist, int move_flags); /* bit0=crouch, bit1=allow_dropoff */
-    void (*set_edict_yaw)(int idx, float yaw_deg, float max_turn_deg);
 
     /* Игрок, модальные окна, герой, диспетчер и HUD */
     int  (*get_player_weapon_id)(int player_idx);

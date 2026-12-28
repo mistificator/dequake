@@ -291,6 +291,156 @@ void OpAddTotalMonsters(int delta) {
     level.total_monsters = static_cast<int32_t>(std::max(0, next));
 }
 
+// --- Универсальные примитивы физики, геометрии и стрельбы (вся механика NPC живёт в CompanionAi) ---
+
+int OpTraceBox(
+    const float start[3],
+    const float mins[3],
+    const float maxs[3],
+    const float end[3],
+    int ignore_idx,
+    int mask_kind,
+    DequakeTraceResult* out) {
+    if (!start || !end || !out || !s_import.trace) return 0;
+    std::memset(out, 0, sizeof(*out));
+    out->hit_edict = -1;
+
+    const vec3_t v_start{ start[0], start[1], start[2] };
+    const vec3_t v_end{ end[0], end[1], end[2] };
+    const vec3_t v_mins = mins ? vec3_t{ mins[0], mins[1], mins[2] } : vec3_origin;
+    const vec3_t v_maxs = maxs ? vec3_t{ maxs[0], maxs[1], maxs[2] } : vec3_origin;
+
+    edict_t* passent = (ignore_idx > 0) ? EdictByIdx(ignore_idx) : nullptr;
+    contents_t mask = MASK_MONSTERSOLID;
+    if (mask_kind == DEQ_MASK_SOLID)     mask = MASK_SOLID;
+    else if (mask_kind == DEQ_MASK_SHOT) mask = MASK_SHOT;
+
+    const trace_t tr = s_import.trace(v_start, &v_mins, &v_maxs, v_end, passent, mask);
+    out->fraction = tr.fraction;
+    out->endpos[0] = tr.endpos[0];
+    out->endpos[1] = tr.endpos[1];
+    out->endpos[2] = tr.endpos[2];
+    out->plane_normal[0] = tr.plane.normal[0];
+    out->plane_normal[1] = tr.plane.normal[1];
+    out->plane_normal[2] = tr.plane.normal[2];
+    out->startsolid = tr.startsolid ? 1 : 0;
+    out->allsolid = tr.allsolid ? 1 : 0;
+
+    if (tr.ent) {
+        out->hit_edict = (tr.ent == &g_edicts[0]) ? 0 : EdictIndex(tr.ent);
+        out->hit_is_client = (tr.ent->client != nullptr) ? 1 : 0;
+        out->hit_is_ally = HasFlag(tr.ent->monsterinfo.aiflags, AI_GOOD_GUY) ? 1 : 0;
+    }
+    return 1;
+}
+
+int OpPointContents(const float point[3]) {
+    if (!point || !s_import.pointcontents) return 0;
+    const vec3_t p{ point[0], point[1], point[2] };
+    const auto pc = s_import.pointcontents(p);
+    int mask = 0;
+    if (HasFlag(pc, CONTENTS_SOLID)) mask |= DEQ_CONTENT_SOLID;
+    if (HasFlag(pc, CONTENTS_WATER)) mask |= DEQ_CONTENT_WATER;
+    if (HasFlag(pc, CONTENTS_SLIME)) mask |= DEQ_CONTENT_SLIME;
+    if (HasFlag(pc, CONTENTS_LAVA))  mask |= DEQ_CONTENT_LAVA;
+    return mask;
+}
+
+void OpSetEdictPhysics(int idx, const DequakeEdictPhysics* phys) {
+    if (!phys) return;
+    edict_t* ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse) return;
+
+    if (phys->fields & DEQ_PHYS_ORIGIN) {
+        ent->s.origin[0] = phys->origin[0];
+        ent->s.origin[1] = phys->origin[1];
+        ent->s.origin[2] = phys->origin[2];
+    }
+    if (phys->fields & DEQ_PHYS_VELOCITY) {
+        ent->velocity[0] = phys->velocity[0];
+        ent->velocity[1] = phys->velocity[1];
+        ent->velocity[2] = phys->velocity[2];
+    }
+    if (phys->fields & DEQ_PHYS_YAW) {
+        const float y = WrapDeg360(phys->yaw);
+        ent->s.angles[YAW] = y;
+        ent->ideal_yaw = y;
+    }
+    if (phys->fields & DEQ_PHYS_MAXS_Z) {
+        ent->maxs[2] = phys->maxs_z;
+    }
+    if (phys->fields & DEQ_PHYS_GROUND) {
+        ent->groundentity = (phys->ground_edict < 0) ? nullptr : EdictByIdx(phys->ground_edict);
+    }
+    if (phys->fields & DEQ_PHYS_REFRESH_AIR) {
+        ent->air_finished = level.time + 12000_ms;
+    }
+    if ((phys->fields & DEQ_PHYS_RELINK) && s_import.linkentity) {
+        s_import.linkentity(ent);
+    }
+}
+
+int OpWalkmoveEdict(int idx, float yaw, float dist) {
+    edict_t* ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag) return 0;
+    return M_walkmove(ent, yaw, dist) ? 1 : 0;
+}
+
+void OpFireEdictWeapon(int idx, int weapon_kind, const float muzzle_pos[3], const float aim_dir[3]) {
+    edict_t* ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || ent->deadflag || !muzzle_pos || !aim_dir) return;
+
+    const vec3_t start{ muzzle_pos[0], muzzle_pos[1], muzzle_pos[2] };
+    const vec3_t dir{ aim_dir[0], aim_dir[1], aim_dir[2] };
+
+    switch (weapon_kind) {
+    case DEQ_WEP_BLASTER:
+        monster_fire_blaster(ent, start, dir, 15, 1000, MZ2_SOLDIER_BLASTER_1, EF_BLASTER);
+        break;
+
+    case DEQ_WEP_SHOTGUN:
+        monster_fire_shotgun(ent, start, dir, 4, 8, 500, 500, 12, MZ2_SOLDIER_SHOTGUN_1);
+        break;
+
+    case DEQ_WEP_SUPER_SHOTGUN:
+        monster_fire_shotgun(ent, start, dir, 6, 12, 1000, 500, 18, MZ2_SOLDIER_SHOTGUN_1);
+        if (s_import.soundindex && s_import.sound) {
+            const int sidx = s_import.soundindex("weapons/sshotf1b.wav");
+            if (sidx > 0) s_import.sound(ent, CHAN_AUTO, sidx, 1.0f, ATTN_NORM, 0.0f);
+        }
+        break;
+
+    case DEQ_WEP_MACHINEGUN:
+        monster_fire_bullet(ent, start, dir, 6, 4, DEFAULT_BULLET_HSPREAD, DEFAULT_BULLET_VSPREAD, MZ2_ACTOR_MACHINEGUN_1);
+        break;
+
+    case DEQ_WEP_CHAINGUN:
+        monster_fire_bullet(ent, start, dir, 5, 4, DEFAULT_BULLET_HSPREAD, DEFAULT_BULLET_VSPREAD, MZ2_GUNNER_MACHINEGUN_1);
+        break;
+
+    case DEQ_WEP_GRENADE_LAUNCHER:
+        monster_fire_grenade(ent, start, dir, 50, 600, MZ2_GUNNER_GRENADE_1, 0.0f, 120.0f);
+        break;
+
+    case DEQ_WEP_ROCKET_LAUNCHER:
+        monster_fire_rocket(ent, start, dir, 50, 650, MZ2_TANK_ROCKET_1);
+        break;
+
+    case DEQ_WEP_HYPERBLASTER:
+        monster_fire_blaster(ent, start, dir, 15, 1000, MZ2_MEDIC_BLASTER_1, EF_HYPERBLASTER);
+        break;
+
+    case DEQ_WEP_RAILGUN:
+        monster_fire_railgun(ent, start, dir, 65, 100, MZ2_GLADIATOR_RAILGUN_1);
+        break;
+
+    default:
+        break;
+    }
+}
+
+// --- Работа с сущностями ---
+
 int OpGetEdictInfo(int idx, DequakeEdictInfo* out) {
     if (!out) return 0;
     std::memset(out, 0, sizeof(*out));
@@ -301,6 +451,14 @@ int OpGetEdictInfo(int idx, DequakeEdictInfo* out) {
     out->is_client = (ent->client != nullptr) ? 1 : 0;
     out->is_monster = HasFlag(ent->svflags, SVF_MONSTER) ? 1 : 0;
     out->is_deadmonster = HasFlag(ent->svflags, SVF_DEADMONSTER) ? 1 : 0;
+    out->is_targetable =
+        (!HasFlag(ent->svflags, SVF_NOCLIENT) &&
+         !HasFlag(ent->svflags, SVF_DEADMONSTER) &&
+         ent->solid != SOLID_NOT &&
+         ent->takedamage &&
+         ent->s.modelindex != 0 &&
+         !ent->deadflag &&
+         ent->health > 0) ? 1 : 0;
     out->is_good_guy = HasFlag(ent->monsterinfo.aiflags, AI_GOOD_GUY) ? 1 : 0;
     out->is_do_not_count = HasFlag(ent->monsterinfo.aiflags, AI_DO_NOT_COUNT) ? 1 : 0;
     out->is_hold_frame = HasFlag(ent->monsterinfo.aiflags, AI_HOLD_FRAME) ? 1 : 0;
@@ -327,6 +485,12 @@ int OpGetEdictInfo(int idx, DequakeEdictInfo* out) {
     out->velocity[0] = ent->velocity[0];
     out->velocity[1] = ent->velocity[1];
     out->velocity[2] = ent->velocity[2];
+    out->mins[0] = ent->mins[0];
+    out->mins[1] = ent->mins[1];
+    out->mins[2] = ent->mins[2];
+    out->maxs[0] = ent->maxs[0];
+    out->maxs[1] = ent->maxs[1];
+    out->maxs[2] = ent->maxs[2];
     out->yaw = ent->s.angles[YAW];
 
     if (ent->client) {
@@ -414,6 +578,7 @@ void OpCalmMonster(int idx) {
     if (!ent || !ent->inuse) return;
     ent->enemy = nullptr;
     ent->oldenemy = nullptr;
+    ent->monsterinfo.aiflags &= ~AI_HOLD_FRAME;
     if (ent->movetarget && ent->monsterinfo.walk) {
         ent->goalentity = ent->movetarget;
         ent->monsterinfo.walk(ent);
@@ -487,244 +652,7 @@ void OpGiveQ2Item(int player_idx, const char* item_name, int32_t count) {
     ent->client->pers.inventory[it->id] += std::max<int32_t>(1, count);
 }
 
-// --- Операции для напарников (Спринт C + AI-1) ---
-
-int OpWalkmoveEdict(int idx, float yaw, float dist) {
-    edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse || ent->deadflag) return 0;
-    return M_walkmove(ent, yaw, dist) ? 1 : 0;
-}
-
-int OpSetEdictCrouch(int idx, int crouch) {
-    edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse || ent->deadflag) return 0;
-
-    if (crouch) {
-        if (ent->maxs[2] > 4.0f) {
-            ent->maxs[2] = 4.0f;
-            s_import.linkentity(ent);
-        }
-        return 1;
-    }
-
-    if (ent->maxs[2] >= 31.0f) {
-        return 1;
-    }
-    const vec3_t stand_maxs{ ent->maxs[0], ent->maxs[1], 32.0f };
-    const trace_t tr = s_import.trace(
-        ent->s.origin, &ent->mins, &stand_maxs, ent->s.origin, ent, MASK_MONSTERSOLID);
-    if (tr.startsolid || tr.allsolid) {
-        return 0;
-    }
-    ent->maxs[2] = 32.0f;
-    s_import.linkentity(ent);
-    return 1;
-}
-
-int OpJumpEdict(int idx, float yaw, float fwd_speed, float up_speed) {
-    edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse || ent->deadflag) return 0;
-    // Прыгаем с земли либо выпрыгиваем из воды на бортик
-    if (!ent->groundentity && static_cast<int>(ent->waterlevel) < 1 && std::abs(ent->velocity[2]) > 24.0f) return 0;
-
-    const float rad = yaw * (3.14159265f / 180.0f);
-    ent->groundentity = nullptr;
-    ent->s.origin[2] += 1.0f;
-    ent->velocity[0] = std::cos(rad) * fwd_speed;
-    ent->velocity[1] = std::sin(rad) * fwd_speed;
-    ent->velocity[2] = up_speed;
-    ent->s.angles[YAW] = WrapDeg360(yaw);
-    ent->ideal_yaw = ent->s.angles[YAW];
-    s_import.linkentity(ent);
-    return 1;
-}
-
-void OpSwimEdict(int idx, const float target_pos[3], float speed, int refresh_air) {
-    edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse || ent->deadflag) return;
-
-    if (refresh_air) {
-        ent->air_finished = level.time + 12000_ms;
-    }
-    if (!target_pos || speed <= 0.0f) return;
-
-    // Отрываемся от дна, чтобы физика перешла в 3D-скольжение (SV_FlyMove)
-    if (ent->groundentity) {
-        const vec3_t lift{ ent->s.origin[0], ent->s.origin[1], ent->s.origin[2] + 2.0f };
-        const trace_t ltr = s_import.trace(
-            ent->s.origin, &ent->mins, &ent->maxs, lift, ent, MASK_MONSTERSOLID);
-        if (!ltr.startsolid && !ltr.allsolid && ltr.fraction > 0.5f) {
-            ent->s.origin = ltr.endpos;
-        }
-        ent->groundentity = nullptr;
-    }
-
-    const float dx = target_pos[0] - ent->s.origin[0];
-    const float dy = target_pos[1] - ent->s.origin[1];
-    const float dz = target_pos[2] - ent->s.origin[2];
-    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-    // Компенсация 1 тика гравитации (40 Гц: 800 * 0.025 = 20 u/s) + лёгкая плавучесть
-    constexpr float kGravityComp = 26.0f;
-    if (len > 6.0f) {
-        const float inv = 1.0f / len;
-        ent->velocity[0] = dx * inv * speed;
-        ent->velocity[1] = dy * inv * speed;
-        ent->velocity[2] = dz * inv * speed + kGravityComp;
-    } else {
-        ent->velocity[0] *= 0.5f;
-        ent->velocity[1] *= 0.5f;
-        ent->velocity[2] = kGravityComp;
-    }
-    s_import.linkentity(ent);
-}
-
-int OpCanWalkDirect(int npc_idx, const float target[3], int move_flags) {
-    edict_t* ent = EdictByIdx(npc_idx);
-    if (!ent || !ent->inuse || !target || !s_import.trace) return 0;
-
-    const bool crouched = (move_flags & 1) != 0;
-    const bool allow_dropoff = (move_flags & 2) != 0;
-
-    vec3_t mins = ent->mins;
-    vec3_t maxs = ent->maxs;
-    mins[2] += 20.0f; // Допуск на ступеньки и наклонные рампы
-    maxs[2] = crouched ? 4.0f : 32.0f;
-    if (mins[2] > maxs[2] - 4.0f) {
-        mins[2] = maxs[2] - 4.0f;
-    }
-
-    const vec3_t start = ent->s.origin;
-    const vec3_t end{ target[0], target[1], target[2] };
-
-    const trace_t tr = s_import.trace(start, &mins, &maxs, end, ent, MASK_MONSTERSOLID);
-    if (tr.startsolid || tr.allsolid) return 0;
-    if (tr.fraction < 0.96f) {
-        const bool hit_ally = tr.ent &&
-                              (tr.ent->client != nullptr || HasFlag(tr.ent->monsterinfo.aiflags, AI_GOOD_GUY));
-        bool hit_walkable_ramp = false;
-        if (!hit_ally && tr.plane.normal[2] >= 0.55f) {
-            const vec3_t s_up{ start[0], start[1], start[2] + 18.0f };
-            const vec3_t e_up{ end[0], end[1], end[2] + 24.0f };
-            const trace_t tr2 = s_import.trace(s_up, &mins, &maxs, e_up, ent, MASK_MONSTERSOLID);
-            hit_walkable_ramp = (!tr2.startsolid && !tr2.allsolid && tr2.fraction >= 0.95f);
-        }
-        if (!hit_ally && !hit_walkable_ramp) {
-            return 0;
-        }
-    }
-
-    const float dx = end[0] - start[0];
-    const float dy = end[1] - start[1];
-    const float dist = std::hypot(dx, dy);
-    const int steps = std::clamp(static_cast<int>(dist / 48.0f), 1, 4);
-    const float drop_depth = allow_dropoff ? 240.0f : 64.0f;
-
-    const vec3_t probe_mins{ -10.0f, -10.0f, ent->mins[2] };
-    const vec3_t probe_maxs{  10.0f,  10.0f, maxs[2] };
-
-    for (int k = 1; k <= steps; ++k) {
-        const float t = static_cast<float>(k) / static_cast<float>(steps);
-        const vec3_t p_top{
-            start[0] + dx * t,
-            start[1] + dy * t,
-            start[2] + (end[2] - start[2]) * t + 24.0f
-        };
-        const vec3_t p_bot{ p_top[0], p_top[1], p_top[2] - drop_depth };
-
-        const trace_t ftr = s_import.trace(p_top, &probe_mins, &probe_maxs, p_bot, ent, MASK_MONSTERSOLID);
-        if (ftr.allsolid) return 0;
-        if (ftr.fraction >= 1.0f && !allow_dropoff) {
-            return 0;
-        }
-        if (s_import.pointcontents) {
-            const vec3_t foot{ ftr.endpos[0], ftr.endpos[1], ftr.endpos[2] + ent->mins[2] + 4.0f };
-            const auto pc = s_import.pointcontents(foot);
-            if (HasFlag(pc, CONTENTS_LAVA) || HasFlag(pc, CONTENTS_SLIME)) {
-                return 0;
-            }
-        }
-    }
-    return 1;
-}
-
-int OpIsStepClear(int npc_idx, float yaw_deg, float dist, int move_flags) {
-    edict_t* ent = EdictByIdx(npc_idx);
-    if (!ent || !ent->inuse || !s_import.trace) return 0;
-
-    const bool crouched = (move_flags & 1) != 0;
-    const bool allow_dropoff = (move_flags & 2) != 0;
-
-    const float rad = yaw_deg * (3.14159265f / 180.0f);
-    const vec3_t start = ent->s.origin;
-    const vec3_t end{
-        start[0] + std::cos(rad) * dist,
-        start[1] + std::sin(rad) * dist,
-        start[2]
-    };
-
-    vec3_t mins = ent->mins;
-    vec3_t maxs = ent->maxs;
-    mins[2] += 22.0f; // Допуск на ступеньки и наклонные лифты
-    maxs[2] = crouched ? 4.0f : 32.0f;
-    if (mins[2] > maxs[2] - 4.0f) {
-        mins[2] = maxs[2] - 4.0f;
-    }
-
-    const trace_t tr = s_import.trace(start, &mins, &maxs, end, ent, MASK_MONSTERSOLID);
-    if (tr.startsolid || tr.allsolid) return 0;
-    if (tr.fraction < 0.90f) {
-        // Если луч упёрся в проходимый наклонный пандус/лифт — проверяем проход с подъёмом
-        if (tr.plane.normal[2] >= 0.55f) {
-            const vec3_t s_up{ start[0], start[1], start[2] + 18.0f };
-            const vec3_t e_up{ end[0], end[1], end[2] + 26.0f };
-            const trace_t tr2 = s_import.trace(s_up, &mins, &maxs, e_up, ent, MASK_MONSTERSOLID);
-            if (tr2.startsolid || tr2.allsolid || tr2.fraction < 0.90f) {
-                return 0;
-            }
-        } else {
-            return 0;
-        }
-    }
-
-    const vec3_t p_top{ end[0], end[1], end[2] + 28.0f };
-    const vec3_t p_bot{ end[0], end[1], end[2] - (allow_dropoff ? 260.0f : 52.0f) };
-    const vec3_t probe_mins{ -10.0f, -10.0f, ent->mins[2] };
-    const vec3_t probe_maxs{  10.0f,  10.0f, maxs[2] };
-
-    const trace_t ftr = s_import.trace(p_top, &probe_mins, &probe_maxs, p_bot, ent, MASK_MONSTERSOLID);
-    if (ftr.allsolid) return 0;
-    if (ftr.fraction >= 1.0f && !allow_dropoff) {
-        return 0;
-    }
-    if (s_import.pointcontents) {
-        const vec3_t foot{ ftr.endpos[0], ftr.endpos[1], ftr.endpos[2] + ent->mins[2] + 4.0f };
-        const auto pc = s_import.pointcontents(foot);
-        if (HasFlag(pc, CONTENTS_LAVA) || HasFlag(pc, CONTENTS_SLIME)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-void OpSetEdictYaw(int idx, float yaw_deg, float max_turn_deg) {
-    edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse) return;
-
-    const float target = WrapDeg360(yaw_deg);
-    const float cur = WrapDeg360(ent->s.angles[YAW]);
-
-    float diff = target - cur;
-    if (diff > 180.0f) diff -= 360.0f;
-    if (diff < -180.0f) diff += 360.0f;
-
-    if (max_turn_deg > 0.0f) {
-        diff = std::clamp(diff, -max_turn_deg, max_turn_deg);
-    }
-
-    ent->s.angles[YAW] = WrapDeg360(cur + diff);
-    ent->ideal_yaw = target;
-}
+// --- Высокоуровневые операции отряда и лута ---
 
 void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
     edict_t* ent = EdictByIdx(idx);
@@ -737,6 +665,7 @@ void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
         ent->velocity = vec3_origin;
         ent->maxs[2] = -8.0f;
         ent->s.frame = anim_frame;
+        ent->monsterinfo.aiflags &= ~AI_HOLD_FRAME;
         ent->monsterinfo.aiflags |= AI_STAND_GROUND;
         for (uint32_t e = game.maxclients + 1; e < globals.num_edicts; ++e) {
             edict_t* m = &g_edicts[e];
@@ -751,52 +680,10 @@ void OpSetEdictDowned(int idx, int downed, int32_t anim_frame) {
         ent->maxs[2] = 32.0f;
         ent->s.frame = anim_frame;
         ent->air_finished = level.time + 12000_ms;
-        ent->monsterinfo.aiflags &= ~AI_STAND_GROUND;
+        ent->monsterinfo.aiflags &= ~(AI_STAND_GROUND | AI_HOLD_FRAME);
         if (ent->monsterinfo.stand) ent->monsterinfo.stand(ent);
     }
     s_import.linkentity(ent);
-}
-
-int OpTeleportEdictNear(int idx, const float ref_origin[3], float ref_yaw) {
-    edict_t* ent = EdictByIdx(idx);
-    if (!ent || !ent->inuse || !ref_origin) return 0;
-
-    const float rad = ref_yaw * (3.14159265f / 180.0f);
-    const float fx = std::cos(rad);
-    const float fy = std::sin(rad);
-    const float rx = -fy;
-    const float ry = fx;
-
-    const float offsets[8][2] = {
-        { -64.0f,  44.0f }, { -64.0f, -44.0f },
-        { -96.0f,   0.0f }, {   0.0f,  60.0f },
-        {   0.0f, -60.0f }, {  60.0f,  44.0f },
-        { -40.0f,   0.0f }, {  40.0f,   0.0f }
-    };
-
-    const vec3_t base{ ref_origin[0], ref_origin[1], ref_origin[2] + 8.0f };
-    for (int k = 0; k < 8; ++k) {
-        const vec3_t cand{
-            base[0] + fx * offsets[k][0] + rx * offsets[k][1],
-            base[1] + fy * offsets[k][0] + ry * offsets[k][1],
-            base[2]
-        };
-        const trace_t tr = s_import.trace(cand, &ent->mins, &ent->maxs, cand, ent, MASK_MONSTERSOLID);
-        if (!tr.startsolid && !tr.allsolid) {
-            if (s_import.pointcontents) {
-                const auto pc = s_import.pointcontents(cand);
-                if (HasFlag(pc, CONTENTS_LAVA) || HasFlag(pc, CONTENTS_SLIME)) continue;
-            }
-            ent->s.origin = cand;
-            ent->s.angles[YAW] = WrapDeg360(ref_yaw);
-            ent->ideal_yaw = ent->s.angles[YAW];
-            ent->velocity = vec3_origin;
-            ent->air_finished = level.time + 12000_ms;
-            s_import.linkentity(ent);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 int OpSpawnCompanionActor(const float origin[3], float yaw) {
@@ -891,6 +778,7 @@ int OpHasHostilesNearby(int npc_idx, float radius) {
     for (uint32_t i = game.maxclients + 1; i < globals.num_edicts; ++i) {
         edict_t* m = &g_edicts[i];
         if (!m->inuse || !HasFlag(m->svflags, SVF_MONSTER) || HasFlag(m->svflags, SVF_DEADMONSTER)) continue;
+        if (HasFlag(m->svflags, SVF_NOCLIENT) || m->solid == SOLID_NOT || !m->takedamage) continue;
         if (m->deadflag || m->health <= 0) continue;
         if (HasFlag(m->monsterinfo.aiflags, AI_GOOD_GUY)) continue;
         if ((m->s.origin - npc->s.origin).length() <= radius) {
@@ -1179,6 +1067,12 @@ void AttachRereleaseOps() {
     ops.is_visible = &OpIsVisible;
     ops.add_total_monsters = &OpAddTotalMonsters;
 
+    ops.trace_box = &OpTraceBox;
+    ops.point_contents = &OpPointContents;
+    ops.set_edict_physics = &OpSetEdictPhysics;
+    ops.walkmove_edict = &OpWalkmoveEdict;
+    ops.fire_edict_weapon = &OpFireEdictWeapon;
+
     ops.get_edict_info = &OpGetEdictInfo;
     ops.set_edict_model = &OpSetEdictModel;
     ops.set_edict_frame = &OpSetEdictFrame;
@@ -1196,19 +1090,11 @@ void AttachRereleaseOps() {
     ops.fire_target = &OpFireTarget;
     ops.give_q2_item = &OpGiveQ2Item;
 
-    ops.walkmove_edict = &OpWalkmoveEdict;
-    ops.set_edict_crouch = &OpSetEdictCrouch;
-    ops.jump_edict = &OpJumpEdict;
-    ops.swim_edict = &OpSwimEdict;
     ops.set_edict_downed = &OpSetEdictDowned;
-    ops.teleport_edict_near = &OpTeleportEdictNear;
     ops.spawn_companion_actor = &OpSpawnCompanionActor;
     ops.find_nearby_pickup = &OpFindNearbyPickup;
     ops.consume_pickup = &OpConsumePickup;
     ops.has_hostiles_nearby = &OpHasHostilesNearby;
-    ops.can_walk_direct = &OpCanWalkDirect;
-    ops.is_step_clear = &OpIsStepClear;
-    ops.set_edict_yaw = &OpSetEdictYaw;
 
     ops.get_player_weapon_id = &OpGetPlayerWeaponId;
     ops.map_weapon_index_to_slot = &OpMapWeaponIndexToSlot;
@@ -1406,6 +1292,6 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) { s_orig_server_command = ge->ServerCommand; ge->ServerCommand = &Dequake_ServerCommand; }
     if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)                { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
 
-    OpPrint("[Dequake] Remaster game_x64.dll adapter initialized (AI-1.1)\n");
+    OpPrint("[Dequake] Remaster game_x64.dll adapter initialized (AI-1.3 weapons+targetable)\n");
     return ge;
 }
