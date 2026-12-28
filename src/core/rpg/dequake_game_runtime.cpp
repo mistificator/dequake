@@ -8,6 +8,7 @@
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,90 @@ using util::SafeView;
 using util::ToLowerTrimmed;
 
 namespace {
+
+bool ContainsIgnoreCase(const char* haystack, const char* needle) noexcept {
+    if (!haystack || !needle || needle[0] == '\0') return false;
+    const std::size_t nlen = std::strlen(needle);
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        std::size_t k = 0;
+        while (k < nlen && p[k] != '\0' &&
+               std::tolower(static_cast<unsigned char>(p[k])) ==
+                   std::tolower(static_cast<unsigned char>(needle[k]))) {
+            ++k;
+        }
+        if (k == nlen) return true;
+    }
+    return false;
+}
+
+bool IsFemaleVisual(const char* player_skin, const char* custom_model) noexcept {
+    return ContainsIgnoreCase(player_skin, "female") ||
+           ContainsIgnoreCase(custom_model, "female");
+}
+
+void PrecacheVoiceBank(const char* voice_dir) {
+    auto& ops = State().ops;
+    if (!ops.soundindex || !voice_dir || voice_dir[0] == '\0') return;
+    static constexpr const char* kVoiceFiles[] = {
+        "jump1.wav",
+        "fall2.wav",
+        "pain100_1.wav", "pain100_2.wav",
+        "pain75_1.wav",  "pain75_2.wav",
+        "pain50_1.wav",  "pain50_2.wav",
+        "pain25_1.wav",  "pain25_2.wav",
+        "death1.wav", "death2.wav", "death3.wav", "death4.wav"
+    };
+    char path[64]{};
+    for (const char* fname : kVoiceFiles) {
+        std::snprintf(path, sizeof(path), "%s/%s", voice_dir, fname);
+        ops.soundindex(path);
+    }
+}
+
+void PrecacheCompanionCommonSounds() {
+    auto& ops = State().ops;
+    if (!ops.soundindex) return;
+    static constexpr const char* kCommonSounds[] = {
+        "player/step1.wav", "player/step2.wav", "player/step3.wav", "player/step4.wav",
+        "player/wade1.wav", "player/wade2.wav", "player/wade3.wav",
+        "player/watr_in.wav", "player/watr_out.wav", "misc/h2ohit1.wav",
+        "player/land1.wav",
+        "items/n_health.wav", "items/s_health.wav", "items/ar1_pkup.wav", "items/pkup.wav"
+    };
+    for (const char* p : kCommonSounds) {
+        ops.soundindex(p);
+    }
+}
+
+void PrecacheCompanionSoundsForVisual(const char* player_skin, const char* custom_model) {
+    if (!State().ops.soundindex) return;
+    PrecacheCompanionCommonSounds();
+    PrecacheVoiceBank(IsFemaleVisual(player_skin, custom_model) ? "player/female" : "player/male");
+}
+
+void PrecacheActiveCompanionSounds() {
+    auto& s = State();
+    if (!s.ops.soundindex) return;
+
+    bool need_male = false;
+    bool need_female = false;
+
+    for (const auto& sl : s.npc_slots) {
+        if (!sl.active || (!sl.ai_initialized && !sl.ai.in_squad)) continue;
+        if (IsFemaleVisual(sl.player_skin, sl.custom_model)) need_female = true;
+        else need_male = true;
+    }
+
+    for (const auto& m : rpg::RpgStateStore::Global().SquadMembers()) {
+        if (IsFemaleVisual(m.player_skin.c_str(), m.custom_model.c_str())) need_female = true;
+        else need_male = true;
+    }
+
+    if (!need_male && !need_female) return;
+    PrecacheCompanionCommonSounds();
+    if (need_male)   PrecacheVoiceBank("player/male");
+    if (need_female) PrecacheVoiceBank("player/female");
+}
 
 bool HasPicAssetOnDisk(const std::vector<std::filesystem::path>& dirs, std::string_view pic_rel_no_ext) {
     for (const auto& d : dirs) {
@@ -464,6 +549,7 @@ void RegisterNpcIntoSquad(int idx, NpcRuntimeSlot& slot, const char* preferred_i
             slot.ai.squad_order = DEQUAKE_SQUAD_FOLLOW;
         }
     }
+    PrecacheCompanionSoundsForVisual(slot.player_skin, slot.custom_model);
     SyncSquadMembersToStore(false);
 }
 
@@ -557,6 +643,7 @@ void EnsureSquadPresentOnLevel(int player_idx) {
             slot.ai.pending_level_warp = !placed_near;
             slot.ai.level_warp_checks_left = placed_near ? 20 : 60;
         }
+        PrecacheCompanionSoundsForVisual(slot.player_skin, slot.custom_model);
         ++spawned_count;
     }
 
@@ -763,6 +850,8 @@ void dequake_rt_finish_spawn(DequakePatchResult* res, int applied) {
 
     if (res) dequake_free_patch_result(res);
 
+    PrecacheActiveCompanionSounds();
+
     if (s.ops.get_hud_cvar) {
         const char* hud = s.ops.get_hud_cvar();
         if (hud && hud[0] != '\0') {
@@ -837,7 +926,10 @@ void dequake_rt_on_read_level_post(int loaded) {
     EnsureNpcSlotCapacity(max_edicts);
     dequake_skin_pool_init(&s.skin_pool, s.ops.cs_playerskins, s.ops.cs_general, maxcl);
 
-    if (!loaded) return;
+    if (!loaded) {
+        PrecacheActiveCompanionSounds();
+        return;
+    }
 
     const size_t cnt = dequake_rpg_get_level_snapshot_count();
     size_t restored_count = 0;
@@ -895,6 +987,8 @@ void dequake_rt_on_read_level_post(int loaded) {
             slot.active = false;
         }
     }
+
+    PrecacheActiveCompanionSounds();
 
     if (cnt > 0) {
         char buf[128]{};
@@ -1157,6 +1251,8 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                 ctx.squad_total = std::max(1, squad_total);
                 ctx.squad_slot_index = (slot.ai.in_squad && !slot.ai.downed) ? squad_slot_cursor++ : 0;
                 ctx.display_name = slot.display_name[0] ? slot.display_name : slot.npc_id;
+                ctx.player_skin = slot.player_skin;
+                ctx.custom_model = slot.custom_model;
                 ctx.weapon_model2 = slot.model2;
                 ctx.is_custom_model = (slot.anim.enabled && slot.anim.layout.is_custom != 0);
                 ctx.stand_pose_frame = StandPoseFrame(slot);
@@ -1179,7 +1275,6 @@ void dequake_rt_on_run_frame_post(int main_loop) {
         }
 
         if (slot.ai_initialized && slot.ai.override_anim_active) {
-            // Нокдаун, приседание и прыжок управляются целиком CompanionAi
             if (slot.anim.enabled) {
                 slot.anim.frame = slot.ai.override_anim_frame;
                 std::memcpy(slot.anim.prev_origin, info.origin, sizeof(slot.anim.prev_origin));

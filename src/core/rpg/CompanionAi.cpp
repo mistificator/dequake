@@ -142,7 +142,196 @@ bool IsTargetFriendlyOrInvalid(const DequakeEdictInfo& einfo) noexcept {
            einfo.dead || einfo.is_client || einfo.is_good_guy;
 }
 
-// Различает глубокую воду (надо плыть в 3D) и мелкую воду по колено/пояс (можно спокойно идти по дну)
+// ============================================================================
+// Звуковая подсистема напарников (каналы, пол, шаги, вода, боль, нокдаун, лут)
+// ============================================================================
+
+void PlaySoundPath(
+    const DequakeEngineOps& ops,
+    int idx,
+    const char* sound_path,
+    int channel,
+    float volume,
+    int attn_kind) noexcept {
+    if (!sound_path || sound_path[0] == '\0' || !ops.soundindex) return;
+    const int sidx = ops.soundindex(sound_path);
+    if (sidx <= 0) return;
+
+    if (ops.play_sound_ex) {
+        ops.play_sound_ex(idx, sidx, channel, volume, attn_kind);
+    } else if (ops.play_sound && (channel == DEQ_CHAN_VOICE || channel == DEQ_CHAN_ITEM)) {
+        ops.play_sound(idx, sidx);
+    }
+}
+
+const char* VoiceDirForCompanion(const CompanionFrameContext& ctx) noexcept {
+    if (ContainsIgnoreCase(ctx.player_skin, "female") ||
+        ContainsIgnoreCase(ctx.custom_model, "female")) {
+        return "player/female";
+    }
+    return "player/male";
+}
+
+void PlayJumpVoice(
+    const DequakeEngineOps& ops,
+    CompanionAiState& st,
+    const CompanionFrameContext& ctx) noexcept {
+    if (st.voice_cooldown_ms > 0) return;
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "%s/jump1.wav", VoiceDirForCompanion(ctx));
+    PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_VOICE, 0.72f, DEQ_ATTN_IDLE);
+    st.voice_cooldown_ms = 600;
+}
+
+void PlayPainVoice(
+    const DequakeEngineOps& ops,
+    CompanionAiState& st,
+    const CompanionFrameContext& ctx) noexcept {
+    if (st.voice_cooldown_ms > 0) return;
+    const int hp_pct = (st.real_hp * 100) / std::max<int>(1, st.max_hp);
+    const char* tier = "pain100";
+    if (hp_pct < 25)      tier = "pain25";
+    else if (hp_pct < 50) tier = "pain50";
+    else if (hp_pct < 75) tier = "pain75";
+
+    const int variant = static_cast<int>((ctx.frame_counter + static_cast<uint32_t>(ctx.npc_idx)) & 1U) + 1;
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "%s/%s_%d.wav", VoiceDirForCompanion(ctx), tier, variant);
+    PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_VOICE, 0.85f, DEQ_ATTN_NORM);
+    st.voice_cooldown_ms = 900;
+}
+
+void PlayDownedVoice(
+    const DequakeEngineOps& ops,
+    CompanionAiState& st,
+    const CompanionFrameContext& ctx) noexcept {
+    const int variant = static_cast<int>((ctx.frame_counter + static_cast<uint32_t>(ctx.npc_idx)) % 4U) + 1;
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "%s/death%d.wav", VoiceDirForCompanion(ctx), variant);
+    PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_VOICE, 0.95f, DEQ_ATTN_NORM);
+    st.voice_cooldown_ms = 1200;
+}
+
+void PlayPickupSound(
+    const DequakeEngineOps& ops,
+    int npc_idx,
+    CompanionPickupKind kind) noexcept {
+    switch (kind) {
+    case CompanionPickupKind::Health:
+        PlaySoundPath(ops, npc_idx, "items/n_health.wav", DEQ_CHAN_ITEM, 0.75f, DEQ_ATTN_IDLE);
+        break;
+    case CompanionPickupKind::Armor:
+        PlaySoundPath(ops, npc_idx, "items/ar1_pkup.wav", DEQ_CHAN_ITEM, 0.75f, DEQ_ATTN_IDLE);
+        break;
+    case CompanionPickupKind::Ammo:
+        PlaySoundPath(ops, npc_idx, "items/pkup.wav", DEQ_CHAN_ITEM, 0.70f, DEQ_ATTN_IDLE);
+        break;
+    default:
+        break;
+    }
+}
+
+void UpdateMovementSounds(
+    const DequakeEngineOps& ops,
+    CompanionAiState& st,
+    const CompanionFrameContext& ctx,
+    const DequakeEdictInfo& npc,
+    bool in_swim_mode) noexcept {
+    if (!st.prev_sound_state_init) {
+        st.prev_sound_state_init = true;
+        st.prev_sound_on_ground = (npc.on_ground != 0);
+        st.prev_sound_waterlevel = npc.in_water;
+        st.prev_airborne_ms = st.airborne_ms;
+        std::memcpy(st.prev_sound_origin, npc.origin, sizeof(st.prev_sound_origin));
+        return;
+    }
+
+    const float moved_xy = Dist2D(npc.origin, st.prev_sound_origin);
+    const float moved_3d = Dist3D(npc.origin, st.prev_sound_origin);
+
+    // Резкий перенос (телепорт) — синхронизируем базу без ложных шагов и всплесков
+    if (moved_3d > 96.0f || st.downed || npc.dead) {
+        st.prev_sound_on_ground = (npc.on_ground != 0);
+        st.prev_sound_waterlevel = npc.in_water;
+        st.prev_airborne_ms = st.airborne_ms;
+        st.step_dist_accum = 0.0f;
+        std::memcpy(st.prev_sound_origin, npc.origin, sizeof(st.prev_sound_origin));
+        return;
+    }
+
+    // 1. Вход в воду и выход из воды
+    if (st.water_splash_cd_ms <= 0) {
+        if (st.prev_sound_waterlevel == 0 && npc.in_water >= 1) {
+            if (st.prev_airborne_ms >= 350) {
+                PlaySoundPath(ops, ctx.npc_idx, "misc/h2ohit1.wav", DEQ_CHAN_BODY, 0.85f, DEQ_ATTN_NORM);
+            } else {
+                PlaySoundPath(ops, ctx.npc_idx, "player/watr_in.wav", DEQ_CHAN_BODY, 0.65f, DEQ_ATTN_IDLE);
+            }
+            st.water_splash_cd_ms = 450;
+            st.step_dist_accum = 0.0f;
+        } else if (st.prev_sound_waterlevel >= 2 && npc.in_water == 0) {
+            PlaySoundPath(ops, ctx.npc_idx, "player/watr_out.wav", DEQ_CHAN_BODY, 0.60f, DEQ_ATTN_IDLE);
+            st.water_splash_cd_ms = 450;
+        }
+    }
+
+    // 2. Приземление на твёрдый пол
+    if (!st.prev_sound_on_ground && npc.on_ground != 0 && npc.in_water == 0) {
+        if (st.prev_airborne_ms >= 220) {
+            const float land_vol = (st.prev_airborne_ms >= 550) ? 0.80f : 0.55f;
+            PlaySoundPath(ops, ctx.npc_idx, "player/land1.wav", DEQ_CHAN_BODY, land_vol, DEQ_ATTN_IDLE);
+            if (st.prev_airborne_ms >= 650 && st.voice_cooldown_ms <= 0) {
+                char path[64]{};
+                std::snprintf(path, sizeof(path), "%s/fall2.wav", VoiceDirForCompanion(ctx));
+                PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_VOICE, 0.72f, DEQ_ATTN_IDLE);
+                st.voice_cooldown_ms = 800;
+            }
+        }
+        st.step_dist_accum = 0.0f;
+    }
+
+    // 3. Гребки в глубокой воде
+    if (in_swim_mode) {
+        if (moved_3d > 1.2f && st.swim_sound_ms <= 0) {
+            const int widx = (st.step_index++ % 3) + 1;
+            char path[32]{};
+            std::snprintf(path, sizeof(path), "player/wade%d.wav", widx);
+            PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_BODY, 0.52f, DEQ_ATTN_IDLE);
+            st.swim_sound_ms = 540;
+        }
+    }
+    // 4. Шаги по суше и ходьба вброд по мелководью
+    else if (npc.on_ground != 0 && moved_xy > 0.25f) {
+        st.step_dist_accum += moved_xy;
+        const float step_threshold = (npc.in_water >= 1)
+                                         ? 56.0f
+                                         : (st.crouching ? 58.0f : 68.0f);
+
+        if (st.step_dist_accum >= step_threshold) {
+            st.step_dist_accum = std::fmod(st.step_dist_accum, step_threshold);
+            char path[32]{};
+            if (npc.in_water >= 1) {
+                const int widx = (st.step_index++ % 3) + 1;
+                std::snprintf(path, sizeof(path), "player/wade%d.wav", widx);
+                PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_BODY, st.crouching ? 0.38f : 0.62f, DEQ_ATTN_IDLE);
+            } else {
+                const int sidx = (st.step_index++ % 4) + 1;
+                std::snprintf(path, sizeof(path), "player/step%d.wav", sidx);
+                PlaySoundPath(ops, ctx.npc_idx, path, DEQ_CHAN_BODY, st.crouching ? 0.28f : 0.52f, DEQ_ATTN_IDLE);
+            }
+        }
+    }
+
+    st.prev_sound_on_ground = (npc.on_ground != 0);
+    st.prev_sound_waterlevel = npc.in_water;
+    st.prev_airborne_ms = st.airborne_ms;
+    std::memcpy(st.prev_sound_origin, npc.origin, sizeof(st.prev_sound_origin));
+}
+
+// ============================================================================
+// Низкоуровневая физика и трассировка NPC
+// ============================================================================
+
 bool ShouldUseSwimMode(
     const DequakeEngineOps& ops,
     int npc_idx,
@@ -151,7 +340,6 @@ bool ShouldUseSwimMode(
     if (npc.in_water < 2) return false;
     if (npc.in_water >= 3) return true;
 
-    // Уровень 2 (по колено / пояс): если под ногами твёрдое дно, идём вброд, а не всплываем
     bool floor_close = (npc.on_ground != 0);
     if (!floor_close && ops.trace_box) {
         float mins[3]{}, maxs[3]{};
@@ -169,10 +357,6 @@ bool ShouldUseSwimMode(
     }
     return true;
 }
-
-// ============================================================================
-// Низкоуровневая физика и трассировка NPC
-// ============================================================================
 
 void ApplyTurnTowards(
     const DequakeEngineOps& ops,
@@ -276,7 +460,7 @@ void ComputeJumpImpulse(
 
 bool ExecuteJump(
     const DequakeEngineOps& ops,
-    int npc_idx,
+    const CompanionFrameContext& ctx,
     const DequakeEdictInfo& npc,
     CompanionAiState& st,
     float yaw_deg,
@@ -288,7 +472,7 @@ bool ExecuteJump(
     if (!npc.on_ground && npc.in_water < 1) return false;
 
     if (st.crouching) {
-        TrySetCrouch(ops, npc_idx, npc, st, false);
+        TrySetCrouch(ops, ctx.npc_idx, npc, st, false);
     }
 
     const float rad = yaw_deg * kDegToRad;
@@ -302,7 +486,11 @@ bool ExecuteJump(
     phys.velocity[2] = up_speed;
     phys.yaw = WrapAngle360(yaw_deg);
     phys.ground_edict = -1;
-    ops.set_edict_physics(npc_idx, &phys);
+    ops.set_edict_physics(ctx.npc_idx, &phys);
+
+    if (up_speed >= 220.0f) {
+        PlayJumpVoice(ops, st, ctx);
+    }
 
     st.air_move_yaw = phys.yaw;
     st.air_steer_ms = air_steer_ms;
@@ -326,7 +514,6 @@ void ExecuteSwim(
     phys.fields = DEQ_PHYS_VELOCITY | DEQ_PHYS_GROUND | DEQ_PHYS_REFRESH_AIR | DEQ_PHYS_RELINK;
     phys.ground_edict = -1;
 
-    // Проверяем, есть ли вода чуть выше текущего центра (чтобы не выпрыгивать из зеркала воды)
     bool water_above = (npc.in_water >= 3);
     if (!water_above && ops.point_contents) {
         const float above[3] = { npc.origin[0], npc.origin[1], npc.origin[2] + 8.0f };
@@ -840,7 +1027,6 @@ void UpdatePoseOverrideAnim(
     std::memcpy(st.prev_anim_origin, npc.origin, sizeof(st.prev_anim_origin));
     st.has_prev_anim_origin = true;
 
-    // 1. Нокдаун: плавное падение death1_first..death1_last и удержание лежачего кадра
     if (st.downed) {
         const int32_t first = ctx.downed_first_frame;
         const int32_t last = std::max(first, ctx.downed_pose_frame);
@@ -868,7 +1054,6 @@ void UpdatePoseOverrideAnim(
         return;
     }
 
-    // 2. Прыжок / падение в воздухе (с фильтром от 1-кадрового дребезга на ступеньках и мелководье)
     if (!npc.on_ground && !in_swim_mode && (st.airborne_ms >= 150 || npc.velocity[2] > 80.0f)) {
         if (!st.override_anim_active || st.override_anim_mode != kPoseJump) {
             st.override_anim_active = true;
@@ -886,7 +1071,6 @@ void UpdatePoseOverrideAnim(
         return;
     }
 
-    // 3. Приседание: цикл ходьбы на корточках (154..159) при движении, иначе стойка (135..153)
     if (st.crouching) {
         const bool moving = (st.crouch_moving_ms > 0) || (moved_xy > 0.35f && moved_xy < 64.0f);
         const int target_mode = moving ? kPoseCrWalk : kPoseCrStand;
@@ -943,7 +1127,7 @@ void TickBehavior(
     }
 
     // ------------------------------------------------------------------------
-    // 1. Essential Downed (HP-буфер +1000, броня, нокдаун и подъём)
+    // 1. Essential Downed (HP-буфер +1000, броня, озвучка боли, нокдаун и подъём)
     // ------------------------------------------------------------------------
     const bool essential = (st.ai_flags & DEQ_AI_FLAG_ESSENTIAL_DOWNED) != 0;
     const int32_t max_buf_hp = essential ? (kEssentialHpBuffer + st.max_hp) : st.max_hp;
@@ -955,6 +1139,7 @@ void TickBehavior(
             st.prev_engine_hp = target_hp;
             st.hp_buffer_applied = true;
         } else if (!st.downed) {
+            int32_t dmg_taken = 0;
             if (npc.health < st.prev_engine_hp) {
                 int32_t dmg = st.prev_engine_hp - npc.health;
                 if (st.armor > 0 && dmg > 0) {
@@ -962,6 +1147,7 @@ void TickBehavior(
                     st.armor -= absorbed;
                     dmg -= absorbed;
                 }
+                dmg_taken = dmg;
                 st.real_hp = std::max<int32_t>(0, st.real_hp - dmg);
                 if (st.combat_burst_ms > 220) st.combat_burst_ms = 220;
             }
@@ -982,8 +1168,13 @@ void TickBehavior(
                 if (ops.set_edict_downed) ops.set_edict_downed(ctx.npc_idx, 1, ctx.downed_first_frame);
                 if (ops.set_edict_health) ops.set_edict_health(ctx.npc_idx, kEssentialHpBuffer + 100, max_buf_hp);
                 st.prev_engine_hp = kEssentialHpBuffer + 100;
+                PlayDownedVoice(ops, st, ctx);
                 WriteNotice(out_hud_notice, out_hud_notice_size, "[Squad] %s is down!", ctx.display_name);
                 return;
+            }
+
+            if (dmg_taken >= 4) {
+                PlayPainVoice(ops, st, ctx);
             }
 
             const int32_t expected_hp = kEssentialHpBuffer + st.real_hp;
@@ -993,8 +1184,12 @@ void TickBehavior(
             st.prev_engine_hp = expected_hp;
         }
     } else {
+        const int32_t dmg_taken = (npc.health < st.prev_engine_hp) ? (st.prev_engine_hp - npc.health) : 0;
         st.real_hp = std::max<int32_t>(0, npc.health);
         st.prev_engine_hp = npc.health;
+        if (dmg_taken >= 4 && st.real_hp > 0) {
+            PlayPainVoice(ops, st, ctx);
+        }
     }
 
     if (st.downed) {
@@ -1013,6 +1208,7 @@ void TickBehavior(
                 if (ops.set_edict_health) ops.set_edict_health(ctx.npc_idx, rev_hp, max_buf_hp);
                 st.prev_engine_hp = rev_hp;
                 RefreshAirUnderWater(ops, ctx.npc_idx);
+                PlaySoundPath(ops, ctx.npc_idx, "items/s_health.wav", DEQ_CHAN_ITEM, 0.70f, DEQ_ATTN_IDLE);
 
                 const bool vis_pl = player && (!ops.is_visible || ops.is_visible(ctx.player_idx, ctx.npc_idx) != 0);
                 if (player &&
@@ -1061,7 +1257,7 @@ void TickBehavior(
         if (has_sep && std::hypot(sep[0], sep[1]) > 0.1f) {
             escape_yaw = WrapAngle360(std::atan2(sep[1], sep[0]) * kRadToDeg);
         }
-        ExecuteJump(ops, ctx.npc_idx, npc, st, escape_yaw, 165.0f, 120.0f, 200, 450);
+        ExecuteJump(ops, ctx, npc, st, escape_yaw, 165.0f, 120.0f, 200, 450);
         return;
     }
 
@@ -1156,7 +1352,7 @@ void TickBehavior(
     }
 
     // ------------------------------------------------------------------------
-    // 3. Вежливый подбор ресурсов (на суше и на мелководье)
+    // 3. Вежливый подбор ресурсов (на суше и на мелководье) с раздельными звуками
     // ------------------------------------------------------------------------
     if (!in_swim_mode) {
         const int desired_mask = CompanionAi::ComputeDesiredPickupMask(st);
@@ -1176,6 +1372,7 @@ void TickBehavior(
                     if (pk.dist_to_npc <= 54.0f) {
                         st.debug_state = "LOOT";
                         if (ops.consume_pickup) ops.consume_pickup(pk.item_edict, ctx.npc_idx);
+                        PlayPickupSound(ops, ctx.npc_idx, pk.kind);
                         if (pk.kind == CompanionPickupKind::Health) {
                             st.real_hp = std::min(st.max_hp, st.real_hp + std::max(10, pk.amount));
                             if (essential && ops.set_edict_health) {
@@ -1312,14 +1509,13 @@ void TickBehavior(
     const float start_follow_dist = 185.0f + slot_extra;
 
     // ------------------------------------------------------------------------
-    // 6. 3D-плавание в глубокой воде (только когда реально нет дна / с головой)
+    // 6. 3D-плавание в глубокой воде
     // ------------------------------------------------------------------------
     if (in_swim_mode) {
         if (st.crouching) {
             TrySetCrouch(ops, ctx.npc_idx, npc, st, false);
         }
 
-        // Если уже рядом с игроком в воде — спокойно держимся на плаву без метаний
         if (dist_to_player <= stop_follow_dist && vis_to_player &&
             std::abs(dz_player) <= 36.0f && player->in_water >= 2) {
             st.debug_state = "SWIM_IDLE";
@@ -1389,10 +1585,9 @@ void TickBehavior(
 
         const float d_goal_xy = Dist2D(npc.origin, swim_goal);
 
-        // Выпрыгивание на берег: только по РЕАЛЬНОМУ перепаду высоты к сухому/мелкому берегу (> 20u)
         if (player->in_water <= 1 && dz_player > 20.0f && d_goal_xy < 96.0f && st.jump_cooldown_ms <= 0) {
             const float j_yaw = YawToPoint(npc.origin, player->origin);
-            ExecuteJump(ops, ctx.npc_idx, npc, st, j_yaw, 210.0f, 335.0f, 320, 750);
+            ExecuteJump(ops, ctx, npc, st, j_yaw, 210.0f, 335.0f, 320, 750);
             return;
         }
 
@@ -1562,7 +1757,7 @@ void TickBehavior(
                         st.debug_state = is_drop ? "DROP" : "JUMP";
                         float j_yaw = 0.0f, j_fwd = 0.0f, j_up = 0.0f;
                         ComputeJumpImpulse(npc.origin, land->origin, j_yaw, j_fwd, j_up);
-                        ExecuteJump(ops, ctx.npc_idx, npc, st, j_yaw, j_fwd, j_up, is_drop ? 260 : 320, 750);
+                        ExecuteJump(ops, ctx, npc, st, j_yaw, j_fwd, j_up, is_drop ? 260 : 320, 750);
                         st.trail_cursor_seq = land->seq;
                         st.stuck_ms = 0;
                         return;
@@ -1611,7 +1806,7 @@ void TickBehavior(
         st.debug_state = "DROP";
         float j_yaw = 0.0f, j_fwd = 0.0f, j_up = 0.0f;
         ComputeJumpImpulse(npc.origin, player->origin, j_yaw, j_fwd, j_up);
-        ExecuteJump(ops, ctx.npc_idx, npc, st, j_yaw, j_fwd, j_up, 260, 800);
+        ExecuteJump(ops, ctx, npc, st, j_yaw, j_fwd, j_up, 260, 800);
         st.stuck_ms = 0;
         return;
     }
@@ -1633,7 +1828,7 @@ void TickBehavior(
             j_up = 330.0f;
             j_fwd = std::max(j_fwd, 200.0f);
         }
-        ExecuteJump(ops, ctx.npc_idx, npc, st, j_yaw, j_fwd, j_up, 320, 900);
+        ExecuteJump(ops, ctx, npc, st, j_yaw, j_fwd, j_up, 320, 900);
         st.stuck_ms = 0;
         ++st.unstuck_hops;
         return;
@@ -1856,6 +2051,17 @@ void CompanionAi::InitState(
     st.override_anim_timer_ms = 0;
     st.has_prev_anim_origin = false;
     std::memset(st.prev_anim_origin, 0, sizeof(st.prev_anim_origin));
+
+    st.step_dist_accum = 0.0f;
+    st.step_index = 0;
+    st.swim_sound_ms = 0;
+    st.voice_cooldown_ms = 0;
+    st.water_splash_cd_ms = 0;
+    st.prev_sound_state_init = false;
+    st.prev_sound_on_ground = true;
+    st.prev_sound_waterlevel = 0;
+    st.prev_airborne_ms = 0;
+    std::memset(st.prev_sound_origin, 0, sizeof(st.prev_sound_origin));
 
     st.trail_cursor_seq = 0;
     st.repath_timer_ms = 0;
@@ -2112,6 +2318,8 @@ bool CompanionAi::TeleportNear(
             st->unstuck_hops = 0;
             st->is_following = false;
             st->has_prev_anim_origin = false;
+            st->prev_sound_state_init = false;
+            st->step_dist_accum = 0.0f;
         }
         return true;
     }
@@ -2146,6 +2354,7 @@ bool CompanionAi::ReviveManually(
     }
     st.prev_engine_hp = new_hp;
     RefreshAirUnderWater(ops, npc_idx);
+    PlaySoundPath(ops, npc_idx, "items/s_health.wav", DEQ_CHAN_ITEM, 0.80f, DEQ_ATTN_IDLE);
 
     WriteNotice(out_hud_notice, out_hud_notice_size, "[Squad] %s is back on their feet!", display_name);
     return true;
@@ -2217,6 +2426,9 @@ void CompanionAi::Tick(
     st.loot_scan_ms = std::max(0, st.loot_scan_ms - dt);
     st.fire_cooldown_ms = std::max(0, st.fire_cooldown_ms - dt);
     st.attack_anim_ms = std::max(0, st.attack_anim_ms - dt);
+    st.swim_sound_ms = std::max(0, st.swim_sound_ms - dt);
+    st.voice_cooldown_ms = std::max(0, st.voice_cooldown_ms - dt);
+    st.water_splash_cd_ms = std::max(0, st.water_splash_cd_ms - dt);
 
     if (st.ignored_enemy_ms > 0) {
         st.ignored_enemy_ms = std::max(0, st.ignored_enemy_ms - dt);
@@ -2242,6 +2454,7 @@ void CompanionAi::Tick(
     }
     const bool after_swim = ShouldUseSwimMode(ops, ctx.npc_idx, after_info, ctx.player);
     UpdatePoseOverrideAnim(ops, st, ctx, after_info, after_swim, dt);
+    UpdateMovementSounds(ops, st, ctx, after_info, after_swim);
 }
 
 } // namespace dequake::rpg

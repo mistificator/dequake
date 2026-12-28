@@ -128,6 +128,18 @@ struct CompanionAiState {
     bool has_prev_anim_origin = false;
     float prev_anim_origin[3]{};
 
+    // Звуковая подсистема напарника (шаги, вода, приземление, голос с учётом пола)
+    float step_dist_accum = 0.0f;
+    int step_index = 0;
+    int swim_sound_ms = 0;
+    int voice_cooldown_ms = 0;
+    int water_splash_cd_ms = 0;
+    bool prev_sound_state_init = false;
+    bool prev_sound_on_ground = true;
+    int prev_sound_waterlevel = 0;
+    int prev_airborne_ms = 0;
+    float prev_sound_origin[3]{};
+
     // След игрока и руление
     std::uint64_t trail_cursor_seq = 0;
     int repath_timer_ms = 0;
@@ -170,6 +182,8 @@ struct CompanionFrameContext {
     int squad_total = 1;
 
     const char* display_name = "Companion";
+    const char* player_skin = "";
+    const char* custom_model = "";
     const char* weapon_model2 = "";
     bool is_custom_model = false;
     int32_t stand_pose_frame = 0;
@@ -184,7 +198,7 @@ struct CompanionFrameContext {
     int ally_count = 0;
 };
 
-// Единый класс всей механики, физики, навигации и боевого ИИ напарников.
+// Единый класс всей механики, физики, навигации, звуков и боевого ИИ напарников.
 class CompanionAi {
 public:
     static void InitState(
@@ -205,7 +219,7 @@ public:
     static const char* WeaponKindName(int weapon_kind) noexcept;
     static float PreferredCombatRangeForWeapon(const char* model2_path) noexcept;
 
-    // Главный тик: самостоятельно читает мир через ops, принимает решения, двигает, стреляет и обновляет позу
+    // Главный тик: самостоятельно читает мир через ops, принимает решения, двигает, стреляет, озвучивает и обновляет позу
     static void Tick(
         const DequakeEngineOps& ops,
         CompanionAiState& st,

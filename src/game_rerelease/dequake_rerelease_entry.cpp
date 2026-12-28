@@ -270,6 +270,31 @@ void OpPlaySound(int idx, int sound_idx) {
     }
 }
 
+void OpPlaySoundEx(int idx, int sound_idx, int channel, float volume, int attn_kind) {
+    edict_t* ent = EdictByIdx(idx);
+    if (!ent || !ent->inuse || sound_idx <= 0 || !s_import.sound) return;
+
+    soundchan_t ch = CHAN_AUTO;
+    switch (channel) {
+    case DEQ_CHAN_WEAPON: ch = CHAN_WEAPON; break;
+    case DEQ_CHAN_VOICE:  ch = CHAN_VOICE;  break;
+    case DEQ_CHAN_ITEM:   ch = CHAN_ITEM;   break;
+    case DEQ_CHAN_BODY:   ch = CHAN_BODY;   break;
+    default:              ch = CHAN_AUTO;   break;
+    }
+
+    float attn = ATTN_NORM;
+    switch (attn_kind) {
+    case DEQ_ATTN_NONE:   attn = ATTN_NONE;   break;
+    case DEQ_ATTN_IDLE:   attn = ATTN_IDLE;   break;
+    case DEQ_ATTN_STATIC: attn = ATTN_STATIC; break;
+    default:              attn = ATTN_NORM;   break;
+    }
+
+    const float vol = std::clamp(volume, 0.0f, 1.0f);
+    s_import.sound(ent, ch, sound_idx, vol, attn, 0.0f);
+}
+
 void OpSetConfigstring(int cs_idx, const char* val) {
     if (s_orig_configstring && val) s_orig_configstring(cs_idx, val);
 }
@@ -392,50 +417,64 @@ void OpFireEdictWeapon(int idx, int weapon_kind, const float muzzle_pos[3], cons
 
     const vec3_t start{ muzzle_pos[0], muzzle_pos[1], muzzle_pos[2] };
     const vec3_t dir{ aim_dir[0], aim_dir[1], aim_dir[2] };
+    const auto no_mz2 = static_cast<monster_muzzleflash_id_t>(0);
+    int mz_flash = -1;
 
     switch (weapon_kind) {
     case DEQ_WEP_BLASTER:
-        monster_fire_blaster(ent, start, dir, 15, 1000, MZ2_SOLDIER_BLASTER_1, EF_BLASTER);
+        monster_fire_blaster(ent, start, dir, 15, 1000, no_mz2, EF_BLASTER);
+        mz_flash = MZ_BLASTER;
         break;
 
     case DEQ_WEP_SHOTGUN:
-        monster_fire_shotgun(ent, start, dir, 4, 8, 500, 500, 12, MZ2_SOLDIER_SHOTGUN_1);
+        monster_fire_shotgun(ent, start, dir, 4, 8, 500, 500, 12, no_mz2);
+        mz_flash = MZ_SHOTGUN;
         break;
 
     case DEQ_WEP_SUPER_SHOTGUN:
-        monster_fire_shotgun(ent, start, dir, 6, 12, 1000, 500, 18, MZ2_SOLDIER_SHOTGUN_1);
-        if (s_import.soundindex && s_import.sound) {
-            const int sidx = s_import.soundindex("weapons/sshotf1b.wav");
-            if (sidx > 0) s_import.sound(ent, CHAN_AUTO, sidx, 1.0f, ATTN_NORM, 0.0f);
-        }
+        monster_fire_shotgun(ent, start, dir, 6, 12, 1000, 500, 18, no_mz2);
+        mz_flash = MZ_SSHOTGUN;
         break;
 
     case DEQ_WEP_MACHINEGUN:
-        monster_fire_bullet(ent, start, dir, 6, 4, DEFAULT_BULLET_HSPREAD, DEFAULT_BULLET_VSPREAD, MZ2_ACTOR_MACHINEGUN_1);
+        monster_fire_bullet(ent, start, dir, 6, 4, DEFAULT_BULLET_HSPREAD, DEFAULT_BULLET_VSPREAD, no_mz2);
+        mz_flash = MZ_MACHINEGUN;
         break;
 
     case DEQ_WEP_CHAINGUN:
-        monster_fire_bullet(ent, start, dir, 5, 4, DEFAULT_BULLET_HSPREAD, DEFAULT_BULLET_VSPREAD, MZ2_GUNNER_MACHINEGUN_1);
+        monster_fire_bullet(ent, start, dir, 5, 4, DEFAULT_BULLET_HSPREAD, DEFAULT_BULLET_VSPREAD, no_mz2);
+        mz_flash = MZ_CHAINGUN1;
         break;
 
     case DEQ_WEP_GRENADE_LAUNCHER:
-        monster_fire_grenade(ent, start, dir, 50, 600, MZ2_GUNNER_GRENADE_1, 0.0f, 120.0f);
+        monster_fire_grenade(ent, start, dir, 50, 600, no_mz2, 0.0f, 120.0f);
+        mz_flash = MZ_GRENADE;
         break;
 
     case DEQ_WEP_ROCKET_LAUNCHER:
-        monster_fire_rocket(ent, start, dir, 50, 650, MZ2_TANK_ROCKET_1);
+        monster_fire_rocket(ent, start, dir, 50, 650, no_mz2);
+        mz_flash = MZ_ROCKET;
         break;
 
     case DEQ_WEP_HYPERBLASTER:
-        monster_fire_blaster(ent, start, dir, 15, 1000, MZ2_MEDIC_BLASTER_1, EF_HYPERBLASTER);
+        monster_fire_blaster(ent, start, dir, 15, 1000, no_mz2, EF_HYPERBLASTER);
+        mz_flash = MZ_HYPERBLASTER;
         break;
 
     case DEQ_WEP_RAILGUN:
-        monster_fire_railgun(ent, start, dir, 65, 100, MZ2_GLADIATOR_RAILGUN_1);
+        monster_fire_railgun(ent, start, dir, 65, 100, no_mz2);
+        mz_flash = MZ_RAILGUN;
         break;
 
     default:
         break;
+    }
+
+    if (mz_flash >= 0 && s_import.WriteByte && s_import.WriteEntity && s_import.multicast) {
+        s_import.WriteByte(svc_muzzleflash);
+        s_import.WriteEntity(ent);
+        s_import.WriteByte(mz_flash);
+        s_import.multicast(ent->s.origin, MULTICAST_PVS, false);
     }
 }
 
@@ -579,6 +618,7 @@ void OpCalmMonster(int idx) {
     ent->enemy = nullptr;
     ent->oldenemy = nullptr;
     ent->monsterinfo.aiflags &= ~AI_HOLD_FRAME;
+    ent->monsterinfo.pausetime = 0_ms;
     if (ent->movetarget && ent->monsterinfo.walk) {
         ent->goalentity = ent->movetarget;
         ent->monsterinfo.walk(ent);
@@ -761,14 +801,9 @@ int OpFindNearbyPickup(int npc_idx, int player_idx, int desired_mask, float radi
     return found ? 1 : 0;
 }
 
-void OpConsumePickup(int item_edict, int npc_idx) {
+void OpConsumePickup(int item_edict, int /*npc_idx*/) {
     edict_t* item = EdictByIdx(item_edict);
-    edict_t* npc = EdictByIdx(npc_idx);
     if (!item || !item->inuse) return;
-    if (npc && npc->inuse && s_import.soundindex && s_import.sound) {
-        const int sidx = s_import.soundindex("items/pkup.wav");
-        if (sidx > 0) s_import.sound(npc, CHAN_ITEM, sidx, 0.8f, ATTN_NORM, 0.0f);
-    }
     G_FreeEdict(item);
 }
 
@@ -1062,6 +1097,7 @@ void AttachRereleaseOps() {
     ops.soundindex = &OpSoundindex;
     ops.imageindex = &OpImageindex;
     ops.play_sound = &OpPlaySound;
+    ops.play_sound_ex = &OpPlaySoundEx;
     ops.set_configstring = &OpSetConfigstring;
     ops.linkentity = &OpLinkentity;
     ops.is_visible = &OpIsVisible;
@@ -1292,6 +1328,6 @@ extern "C" DEQUAKE_GAME_EXPORT game_export_t* GetGameAPI(game_import_t* import) 
     if (ge->ServerCommand && ge->ServerCommand != &Dequake_ServerCommand) { s_orig_server_command = ge->ServerCommand; ge->ServerCommand = &Dequake_ServerCommand; }
     if (ge->RunFrame && ge->RunFrame != &Dequake_RunFrame)                { s_orig_run_frame = ge->RunFrame; ge->RunFrame = &Dequake_RunFrame; }
 
-    OpPrint("[Dequake] Remaster game_x64.dll adapter initialized (AI-1.3 weapons+targetable)\n");
+    OpPrint("[Dequake] Remaster game_x64.dll adapter initialized (AI-1.4 sounds)\n");
     return ge;
 }

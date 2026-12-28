@@ -25,6 +25,23 @@ enum {
     DEQ_CONTENT_LAVA  = 1 << 3
 };
 
+/* Каналы звука для play_sound_ex */
+enum {
+    DEQ_CHAN_AUTO   = 0,
+    DEQ_CHAN_WEAPON = 1,
+    DEQ_CHAN_VOICE  = 2,
+    DEQ_CHAN_ITEM   = 3,
+    DEQ_CHAN_BODY   = 4
+};
+
+/* Затухание звука с расстоянием для play_sound_ex */
+enum {
+    DEQ_ATTN_NONE   = 0,
+    DEQ_ATTN_NORM   = 1,
+    DEQ_ATTN_IDLE   = 2,
+    DEQ_ATTN_STATIC = 3
+};
+
 /* Типы оружия напарников для fire_edict_weapon */
 enum {
     DEQ_WEP_NONE             = -1,
@@ -147,6 +164,7 @@ typedef struct DequakeEngineOps {
     int  (*soundindex)(const char* name);
     int  (*imageindex)(const char* name);
     void (*play_sound)(int idx, int sound_idx);
+    void (*play_sound_ex)(int idx, int sound_idx, int channel, float volume, int attn_kind);
     void (*set_configstring)(int cs_idx, const char* val);
     void (*linkentity)(int idx);
     int  (*is_visible)(int a_idx, int b_idx);
