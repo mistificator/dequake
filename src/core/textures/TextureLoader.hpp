@@ -23,6 +23,7 @@ public:
     // Извлекает префикс источника из пути карты (напр. "q2_remaster/maps/base1.bsp" -> "q2_remaster/")
     static std::string ExtractMapPrefix(std::string_view map_virtual_path);
 
+    const vfs::VirtualFileSystem& Vfs() const noexcept { return vfs_; }
     const std::string& Prefix() const noexcept { return prefix_; }
     const Palette& DefaultPalette() const noexcept { return palette_; }
 

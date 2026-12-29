@@ -1,4 +1,5 @@
 #include "SoundBrowserDock.hpp"
+#include "panels/ResourceStatusStyle.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -252,6 +253,12 @@ void SoundBrowserDock::PopulateList() {
             }
         }
 
+        ResourceModState st = ResourceStatusStyle::DetectVfsState(vfs_, e.virtual_path, e.source_id, false);
+        if (st == ResourceModState::Original && !item.disk_path.empty()) {
+            st = ResourceModState::ModOverride;
+        }
+        item.mod_state = st;
+
         items.push_back(std::move(item));
     }
 
@@ -279,7 +286,21 @@ void SoundBrowserDock::UpdateSelectionInfo() {
     }
 
     const std::string q2_key = ToQuake2SoundKey(vfs_, vpath);
-    QString info = QString("Q2 Key: %1").arg(QString::fromStdString(q2_key));
+    const std::filesystem::path ws_root = workspace_output_dir_.empty()
+                                              ? (std::filesystem::current_path() / "overrides")
+                                              : workspace_output_dir_;
+
+    ResourceModState mod_state = ResourceStatusStyle::DetectVfsState(vfs_, vpath, {}, false);
+    if (mod_state == ResourceModState::Original &&
+        (util::IsExistingRegularFile(ws_root / Utf8ToPath(vpath)) ||
+         util::IsExistingRegularFile(ws_root / "sound" / Utf8ToPath(q2_key)))) {
+        mod_state = ResourceModState::ModOverride;
+    }
+
+    QString info = QString("Q2 Key: <b>%1</b>").arg(QString::fromStdString(q2_key).toHtmlEscaped());
+    if (mod_state != ResourceModState::Original) {
+        info += "  " + ResourceStatusStyle::HtmlBadge(mod_state);
+    }
 
     if (util::ToLowerAscii(vpath).ends_with(".wav")) {
         if (const auto bytes = vfs_->ReadBytes(vpath)) {
@@ -351,6 +372,9 @@ void SoundBrowserDock::CopyPathToMod(const std::string& vpath) {
     }
     out.write(reinterpret_cast<const char*>(bytes->data()),
               static_cast<std::streamsize>(bytes->size()));
+    out.close();
+
+    PopulateList();
     emit statusMessageRequested("Copied sound to mod: " + PathToQString(dst), 4500);
 }
 

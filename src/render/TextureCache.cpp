@@ -44,6 +44,32 @@ bool CanonicalPairMatches(std::string_view a_canon, std::string_view b_canon) {
 
 } // namespace
 
+std::string TextureCache::MakeAssetCacheKey(std::string_view raw_texture_path, std::string_view asset_dir) {
+    std::string key;
+    key.reserve(7U + asset_dir.size() + raw_texture_path.size());
+    key.append("asset:");
+    key.append(asset_dir);
+    key.push_back('|');
+    key.append(raw_texture_path);
+    return key;
+}
+
+TextureSourceOrigin TextureCache::ClassifyTextureOrigin(
+    const textures::TextureLoader* loader,
+    std::string_view resolved_vpath,
+    bool loaded_ok) {
+    if (!loaded_ok || resolved_vpath.empty()) {
+        return TextureSourceOrigin::Original;
+    }
+    if (textures::LiveTextureOverlay::Global().Contains(resolved_vpath)) {
+        return TextureSourceOrigin::LiveUnsaved;
+    }
+    if (loader && loader->Vfs().IsWorkspaceOverride(resolved_vpath)) {
+        return TextureSourceOrigin::ModOverride;
+    }
+    return TextureSourceOrigin::Original;
+}
+
 bool TextureCache::Initialize() {
     if (initialized_) {
         return true;
@@ -196,17 +222,22 @@ GLuint TextureCache::GetOrLoad(
 
     GLuint tex_id = fallback_tex_;
     std::string resolved_vpath;
+    bool loaded_ok = false;
     if (loader) {
         if (auto img = loader->LoadTexture(texture_name, prefer_hd, true, &resolved_vpath); img && img->Valid()) {
             tex_id = CreateTextureFromRgba(*img);
+            loaded_ok = true;
         }
     }
 
     CachedEntry entry;
     entry.tex_id = tex_id;
     entry.is_world = true;
+    entry.loader_prefix = loader ? loader->Prefix() : std::string{};
     entry.raw_path = std::string(texture_name);
+    entry.resolved_vpath = resolved_vpath;
     entry.resolved_canon = textures::LiveTextureOverlay::CanonicalKey(resolved_vpath);
+    entry.origin = ClassifyTextureOrigin(loader, resolved_vpath, loaded_ok);
     cache_.emplace(key, std::move(entry));
     return tex_id;
 }
@@ -223,35 +254,34 @@ GLuint TextureCache::GetOrLoadAsset(
         return white_tex_;
     }
 
-    std::string key;
-    key.reserve(7 + asset_dir.size() + raw_texture_path.size());
-    key.append("asset:");
-    key.append(asset_dir);
-    key.push_back('|');
-    key.append(raw_texture_path);
-
+    const std::string key = MakeAssetCacheKey(raw_texture_path, asset_dir);
     if (const auto it = cache_.find(key); it != cache_.end()) {
         return it->second.tex_id;
     }
 
     GLuint tex_id = fallback_tex_;
     std::string resolved_vpath;
+    bool loaded_ok = false;
     if (loader) {
         if (!asset_dir.empty()) {
             if (auto asset_img = loader->LoadAssetTexture(raw_texture_path, asset_dir, prefer_hd, true, &resolved_vpath);
                 asset_img && asset_img->Valid()) {
                 tex_id = CreateTextureFromRgba(*asset_img);
+                loaded_ok = true;
             } else if (auto world_img = loader->LoadTexture(raw_texture_path, prefer_hd, true, &resolved_vpath);
                        world_img && world_img->Valid()) {
                 tex_id = CreateTextureFromRgba(*world_img);
+                loaded_ok = true;
             }
         } else {
             if (auto world_img = loader->LoadTexture(raw_texture_path, prefer_hd, true, &resolved_vpath);
                 world_img && world_img->Valid()) {
                 tex_id = CreateTextureFromRgba(*world_img);
+                loaded_ok = true;
             } else if (auto asset_img = loader->LoadAssetTexture(raw_texture_path, {}, prefer_hd, true, &resolved_vpath);
                        asset_img && asset_img->Valid()) {
                 tex_id = CreateTextureFromRgba(*asset_img);
+                loaded_ok = true;
             }
         }
     }
@@ -259,11 +289,27 @@ GLuint TextureCache::GetOrLoadAsset(
     CachedEntry entry;
     entry.tex_id = tex_id;
     entry.is_world = false;
+    entry.loader_prefix = loader ? loader->Prefix() : std::string{};
     entry.raw_path = std::string(raw_texture_path);
     entry.asset_dir = std::string(asset_dir);
+    entry.resolved_vpath = resolved_vpath;
     entry.resolved_canon = textures::LiveTextureOverlay::CanonicalKey(resolved_vpath);
+    entry.origin = ClassifyTextureOrigin(loader, resolved_vpath, loaded_ok);
     cache_.emplace(key, std::move(entry));
     return tex_id;
+}
+
+CachedTextureInfo TextureCache::LookupAssetInfo(
+    std::string_view raw_texture_path,
+    std::string_view asset_dir) const {
+    if (raw_texture_path.empty()) {
+        return {};
+    }
+    const std::string key = MakeAssetCacheKey(raw_texture_path, asset_dir);
+    if (const auto it = cache_.find(key); it != cache_.end()) {
+        return CachedTextureInfo{ it->second.origin, it->second.resolved_vpath };
+    }
+    return {};
 }
 
 TextureCacheRefreshResult TextureCache::RefreshMatchingTextures(
@@ -276,8 +322,12 @@ TextureCacheRefreshResult TextureCache::RefreshMatchingTextures(
     }
 
     const std::string target_canon = textures::LiveTextureOverlay::CanonicalKey(changed_key);
+    const std::string& loader_pref = loader->Prefix();
 
     for (auto& [_, entry] : cache_) {
+        if (entry.loader_prefix != loader_pref) {
+            continue;
+        }
         if (!EntryMatchesKey(entry, target_canon)) {
             continue;
         }
@@ -300,7 +350,9 @@ TextureCacheRefreshResult TextureCache::RefreshMatchingTextures(
         }
 
         if (img && img->Valid()) {
+            entry.resolved_vpath = resolved_vpath;
             entry.resolved_canon = textures::LiveTextureOverlay::CanonicalKey(resolved_vpath);
+            entry.origin = ClassifyTextureOrigin(loader, resolved_vpath, true);
             if (entry.tex_id != 0 && entry.tex_id != fallback_tex_ && entry.tex_id != white_tex_) {
                 UploadRgbaToTexture(entry.tex_id, *img);
                 res.any_updated = true;
@@ -314,7 +366,9 @@ TextureCacheRefreshResult TextureCache::RefreshMatchingTextures(
                 glDeleteTextures(1, &entry.tex_id);
             }
             entry.tex_id = fallback_tex_;
+            entry.resolved_vpath.clear();
             entry.resolved_canon.clear();
+            entry.origin = TextureSourceOrigin::Original;
             res.any_updated = true;
             res.needs_rebind = true;
         }

@@ -248,6 +248,8 @@ void TextureStudioWidget::BuildUi() {
         } else if (!checked) {
             if (textures::LiveTextureOverlay::Global().Remove(active_key_)) {
                 emit liveTextureChanged(QString::fromStdString(active_key_));
+                UpdateHeaderInfo();
+                PopulateCatalog();
             }
         }
     });
@@ -984,8 +986,8 @@ const textures::Palette& TextureStudioWidget::ActivePalette() {
 
 std::filesystem::path TextureStudioWidget::WorkspaceRootDir() const {
     return workspace_output_dir_.empty()
-        ? (std::filesystem::current_path() / "overrides")
-        : workspace_output_dir_;
+    ? (std::filesystem::current_path() / "overrides")
+    : workspace_output_dir_;
 }
 
 std::size_t TextureStudioWidget::UnsavedLiveCount() const {
@@ -1033,7 +1035,6 @@ void TextureStudioWidget::ScanVfsTextures() {
 void TextureStudioWidget::PopulateCatalog() {
     const std::string src_filter = source_filter_combo_->currentData().toString().toStdString();
     const std::string cat_filter = category_filter_combo_->currentData().toString().toStdString();
-    const auto& overlay = textures::LiveTextureOverlay::Global();
     const std::filesystem::path ws_root = WorkspaceRootDir();
 
     std::vector<ResourceBrowserItem> items;
@@ -1041,9 +1042,11 @@ void TextureStudioWidget::PopulateCatalog() {
 
     for (const auto& ci : catalog_items_) {
         if (!src_filter.empty() && ci.source_id != src_filter) continue;
-        const bool is_live = overlay.Contains(ci.virtual_path);
+        const ResourceModState mod_state =
+            ResourceStatusStyle::DetectVfsState(vfs_, ci.virtual_path, ci.source_id, true);
+
         if (cat_filter == "live") {
-            if (!is_live) continue;
+            if (mod_state != ResourceModState::LiveUnsaved) continue;
         } else if (!cat_filter.empty() && ci.category != cat_filter) {
             continue;
         }
@@ -1051,7 +1054,8 @@ void TextureStudioWidget::PopulateCatalog() {
         ResourceBrowserItem item;
         item.id = ci.virtual_path;
         item.tree_path = ci.virtual_path;
-        item.source_badge = is_live ? "LIVE*" : ci.source_id;
+        item.source_badge = ci.source_id;
+        item.mod_state = mod_state;
         item.tooltip = ci.virtual_path + " [" + ci.source_id + "]";
         const auto local_file = ws_root / Utf8ToPath(ci.virtual_path);
         if (util::IsExistingRegularFile(local_file)) {
@@ -1369,9 +1373,13 @@ void TextureStudioWidget::PushLiveOverlayNow() {
     if (!has_document_ || !live_preview_enabled_ || active_key_.empty() || !processed_image_.Valid()) {
         return;
     }
+    const bool was_live = textures::LiveTextureOverlay::Global().Contains(active_key_);
     textures::LiveTextureOverlay::Global().Set(active_key_, processed_image_, active_aliases_);
     emit liveTextureChanged(QString::fromStdString(active_key_));
     UpdateHeaderInfo();
+    if (!was_live) {
+        PopulateCatalog();
+    }
 }
 
 void TextureStudioWidget::PushUndoState(const QString& label) {
@@ -1426,17 +1434,36 @@ void TextureStudioWidget::UpdateHeaderInfo() {
         return;
     }
 
-    const bool is_live = textures::LiveTextureOverlay::Global().Contains(active_key_);
+    ResourceModState mod_state = ResourceModState::Original;
+    if (!active_key_.empty()) {
+        if (textures::LiveTextureOverlay::Global().Contains(active_key_)) {
+            mod_state = ResourceModState::LiveUnsaved;
+        } else if (vfs_) {
+            bool is_ws = vfs_->IsWorkspaceOverride(active_key_);
+            if (!is_ws && !mod_rel_stem_.empty()) {
+                for (const char* ext : { ".png", ".tga", ".jpg", ".dds", ".wal", ".pcx" }) {
+                    if (vfs_->IsWorkspaceOverride(mod_rel_stem_ + ext)) {
+                        is_ws = true;
+                        break;
+                    }
+                }
+            }
+            if (is_ws) {
+                mod_state = ResourceModState::ModOverride;
+            }
+        }
+    }
+
     QString dims = QString("%1x%2").arg(processed_image_.width).arg(processed_image_.height);
     if (processed_image_.width != original_image_.width || processed_image_.height != original_image_.height) {
         dims = QString("%1x%2 -> %3x%4")
-                   .arg(original_image_.width).arg(original_image_.height)
-                   .arg(processed_image_.width).arg(processed_image_.height);
+        .arg(original_image_.width).arg(original_image_.height)
+            .arg(processed_image_.width).arg(processed_image_.height);
     }
 
     QString html = QString("<b>%1</b>  |  %2").arg(document_title_.toHtmlEscaped(), dims);
-    if (is_live) {
-        html += "  <span style='color:#4ade80;'><b>[UNSAVED LIVE IN 3D]</b></span>";
+    if (mod_state != ResourceModState::Original) {
+        html += "  " + ResourceStatusStyle::HtmlBadge(mod_state);
     } else if (dirty_) {
         html += "  <span style='color:#fbbf24;'><b>[Modified]</b></span>";
     }
@@ -1446,7 +1473,7 @@ void TextureStudioWidget::UpdateHeaderInfo() {
     doc_info_label_->setText(html);
 
     save_mod_btn_->setEnabled(true);
-    revert_btn_->setEnabled(dirty_ || is_live);
+    revert_btn_->setEnabled(dirty_ || mod_state == ResourceModState::LiveUnsaved);
 }
 
 void TextureStudioWidget::UpdateUvControlsUi() {
@@ -1476,8 +1503,8 @@ void TextureStudioWidget::UpdateUvControlsUi() {
         total_verts += sub.uvs.size();
         total_tris += sub.indices.size() / 3U;
         const QString nm = sub.name.empty()
-            ? QString("Submesh #%1").arg(i)
-            : QString::fromStdString(sub.name);
+                               ? QString("Submesh #%1").arg(i)
+                               : QString::fromStdString(sub.name);
         uv_submesh_combo_->addItem(QString("%1 (%2 verts)").arg(nm).arg(sub.uvs.size()), i);
     }
 
@@ -1591,7 +1618,7 @@ void TextureStudioWidget::OnExportToFile() {
     if (!has_document_ || !processed_image_.Valid()) return;
 
     const QString default_name = SanitizeFilename(
-        QString::fromStdString(std::string(util::FileStem(mod_rel_stem_)))) + ".png";
+                                     QString::fromStdString(std::string(util::FileStem(mod_rel_stem_)))) + ".png";
     const QString chosen = QFileDialog::getSaveFileName(
         this,
         "Export Processed Texture",
@@ -1670,9 +1697,9 @@ void TextureStudioWidget::OnSaveToModOverride() {
             textures::LiveTextureOverlay::Global().Remove(active_key_);
         }
 
-        UpdateHeaderInfo();
         emit textureSavedToMod(PathToQString(png_path), QString::fromStdString(active_key_));
         emit liveTextureChanged(QString::fromStdString(active_key_));
+        UpdateHeaderInfo();
         emit statusMessageRequested(
             QString("Saved mod override: %1%2").arg(PathToQString(png_path), extra_note), 5000);
     } catch (const std::exception& ex) {
@@ -1850,8 +1877,8 @@ void TextureStudioWidget::OnGeneratePbrMap(int map_kind) {
     if (!generated.Valid()) return;
 
     const std::filesystem::path default_path = (!mod_rel_stem_.empty())
-        ? (WorkspaceRootDir() / Utf8ToPath(mod_rel_stem_ + suffix + ".png"))
-        : (std::filesystem::current_path() / ("texture" + suffix + ".png"));
+                                                   ? (WorkspaceRootDir() / Utf8ToPath(mod_rel_stem_ + suffix + ".png"))
+                                                   : (std::filesystem::current_path() / ("texture" + suffix + ".png"));
     if (default_path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(default_path.parent_path(), ec);
@@ -1893,7 +1920,7 @@ void TextureStudioWidget::OnExportUvGuide() {
     if (uv_img.isNull()) return;
 
     const QString default_name = SanitizeFilename(
-        QString::fromStdString(std::string(util::FileStem(mod_rel_stem_)))) + "_uv.png";
+                                     QString::fromStdString(std::string(util::FileStem(mod_rel_stem_)))) + "_uv.png";
     const QString chosen = QFileDialog::getSaveFileName(
         this, "Export Transparent UV Guide", default_name, "PNG Image (*.png)");
     if (chosen.isEmpty()) return;
@@ -1983,8 +2010,8 @@ void TextureStudioWidget::OnAiProcessFinished(int exit_code, QProcess::ExitStatu
 
     if (exit_status != QProcess::NormalExit || exit_code != 0 || !QFileInfo::exists(ai_temp_out_)) {
         const QString err_txt = ai_process_
-            ? QString::fromLocal8Bit(ai_process_->readAllStandardError()).trimmed()
-            : QString{};
+                                    ? QString::fromLocal8Bit(ai_process_->readAllStandardError()).trimmed()
+                                    : QString{};
         ai_status_label_->setText(
             QString("AI upscale failed (code %1). %2").arg(exit_code).arg(err_txt.left(200)));
         return;

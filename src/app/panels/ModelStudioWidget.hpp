@@ -8,6 +8,7 @@
 #include "models/WeaponCatalog.hpp"
 #include "panels/ActorBakePanel.hpp"
 #include "panels/ResourceBrowserWidget.hpp"
+#include "panels/ResourceStatusStyle.hpp"
 #include "panels/TextureCanvasWidget.hpp"
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
@@ -113,6 +114,8 @@ private:
     void OpenSlotTextureInStudio(ModelSlot slot, const std::string& explicit_tex_path = {}, int submesh_filter = -1);
     void OnEditSelectedMaterialInStudio();
 
+    ResourceModState DetectSkinOptionState(std::string_view skin_vpath) const;
+    void RefreshSlotSkinIndicators();
     void RefreshSlotInfoUi();
     void RefreshAnimationControls();
     void RefreshExternalMd5List();
@@ -180,6 +183,7 @@ private:
     // Вкладка 1: Assembly & Calibration
     QLabel* model_stats_label_ = nullptr;
     std::array<SlotUi, kModelSlotCount> slot_ui_{};
+    std::array<ResourceModState, kModelSlotCount> slot_tex_mod_state_{};
     QComboBox* upper_clip_combo_ = nullptr;
     QWidget* head_variant_row_widget_ = nullptr;
     QComboBox* head_variant_combo_ = nullptr;
@@ -204,6 +208,8 @@ private:
     QPushButton* edit_mat_tex_btn_ = nullptr;
     QTableWidget* materials_table_ = nullptr;
     std::size_t last_missing_material_count_ = 0;
+    std::size_t last_mod_material_count_ = 0;
+    std::size_t last_live_material_count_ = 0;
 
     // Вкладка 4: Bake / Export
     ActorBakePanel* bake_panel_ = nullptr;

@@ -238,6 +238,60 @@ std::string VirtualFileSystem::FindMountPrefix(std::string_view path) const {
     return {};
 }
 
+std::string VirtualFileSystem::FindSourceLayerTag(std::string_view path) const {
+    const std::string norm = NormalizePath(path);
+    if (norm.empty()) {
+        return {};
+    }
+    for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {
+        if (!it->prefix.empty()) {
+            if (!norm.starts_with(it->prefix)) {
+                continue;
+            }
+            if (it->archive->Contains(std::string_view(norm).substr(it->prefix.size()))) {
+                return it->tag;
+            }
+        } else if (it->archive->Contains(norm)) {
+            return it->tag;
+        }
+    }
+    return {};
+}
+
+bool VirtualFileSystem::IsFromLayer(std::string_view path, std::string_view layer_tag) const {
+    if (layer_tag.empty()) {
+        return false;
+    }
+    const std::string top_tag = FindSourceLayerTag(path);
+    return !top_tag.empty() && util::EqualsIgnoreCase(top_tag, layer_tag);
+}
+
+bool VirtualFileSystem::ExistsInLayer(std::string_view path, std::string_view layer_tag) const {
+    if (layer_tag.empty()) {
+        return false;
+    }
+    const std::string norm = NormalizePath(path);
+    if (norm.empty()) {
+        return false;
+    }
+    for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {
+        if (!util::EqualsIgnoreCase(it->tag, layer_tag)) {
+            continue;
+        }
+        if (!it->prefix.empty()) {
+            if (!norm.starts_with(it->prefix)) {
+                continue;
+            }
+            if (it->archive->Contains(std::string_view(norm).substr(it->prefix.size()))) {
+                return true;
+            }
+        } else if (it->archive->Contains(norm)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<std::vector<std::byte>> VirtualFileSystem::ReadBytes(std::string_view path) const {
     const std::string norm = NormalizePath(path);
     for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {

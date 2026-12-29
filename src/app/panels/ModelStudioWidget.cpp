@@ -2,10 +2,12 @@
 #include "models/MeshSubdivider.hpp"
 #include "models/ModelLoader.hpp"
 #include "models/RtcwAssemblyResolver.hpp"
+#include "textures/LiveTextureOverlay.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
+#include <array>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -17,6 +19,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QIcon>
 #include <QMenu>
 #include <QMessageBox>
 #include <QScrollArea>
@@ -24,6 +27,7 @@
 #include <QSplitter>
 #include <QToolBar>
 #include <QVBoxLayout>
+#include <QVariant>
 
 namespace dequake::app {
 
@@ -55,6 +59,15 @@ const char* SlotShortName(ModelSlot s) noexcept {
     }
 }
 
+ResourceModState TextureOriginToModState(render::TextureSourceOrigin origin) noexcept {
+    switch (origin) {
+    case render::TextureSourceOrigin::LiveUnsaved: return ResourceModState::LiveUnsaved;
+    case render::TextureSourceOrigin::ModOverride: return ResourceModState::ModOverride;
+    case render::TextureSourceOrigin::Original:
+    default:                                       return ResourceModState::Original;
+    }
+}
+
 std::filesystem::path Utf8ToPath(std::string_view utf8) {
     if (utf8.empty()) return {};
     return std::filesystem::path(
@@ -65,6 +78,7 @@ std::filesystem::path Utf8ToPath(std::string_view utf8) {
 
 ModelStudioWidget::ModelStudioWidget(QWidget* parent)
     : QWidget(parent) {
+    slot_tex_mod_state_.fill(ResourceModState::Original);
     BuildUi();
 }
 
@@ -248,12 +262,14 @@ void ModelStudioWidget::BuildUi() {
         s_layout->setSpacing(4);
 
         auto* top_row = new QHBoxLayout();
-        slot_ui_[i].path_label = new QLabel("<empty>", slot_box);
+        slot_ui_[i].path_label = new QLabel(slot_box);
+        slot_ui_[i].path_label->setTextFormat(Qt::RichText);
+        slot_ui_[i].path_label->setText("<span style='color:#64748b;'>&lt;empty&gt;</span>");
         slot_ui_[i].path_label->setWordWrap(true);
         top_row->addWidget(slot_ui_[i].path_label, 1);
 
         slot_ui_[i].edit_tex_button = new QPushButton("Tex...", slot_box);
-        slot_ui_[i].edit_tex_button->setFixedWidth(48);
+        slot_ui_[i].edit_tex_button->setMinimumWidth(58);
         slot_ui_[i].edit_tex_button->setEnabled(false);
         slot_ui_[i].edit_tex_button->setToolTip(
             "Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)");
@@ -703,6 +719,10 @@ void ModelStudioWidget::SetVfs(
     workspace_output_dir_ = std::move(workspace_output_dir);
     tex_loader_cache_.clear();
     q4_resolver_cache_.clear();
+    slot_tex_mod_state_.fill(ResourceModState::Original);
+    last_missing_material_count_ = 0;
+    last_mod_material_count_ = 0;
+    last_live_material_count_ = 0;
     ClearHeadVariantCombo();
     ClearWeaponVariantCombo();
 
@@ -734,12 +754,14 @@ void ModelStudioWidget::RefreshModelList() {
     tex_loader_cache_.clear();
     all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
     PopulateModelList();
+    RefreshSlotSkinIndicators();
 }
 
 void ModelStudioWidget::RefreshLiveTexture(std::string_view changed_key) {
     if (viewport_) {
         viewport_->RefreshLiveTexture(changed_key);
     }
+    RefreshSlotSkinIndicators();
 }
 
 std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(
@@ -792,6 +814,11 @@ void ModelStudioWidget::PopulateModelList() {
         if (util::IsExistingRegularFile(local_file)) {
             item.disk_path = local_file;
         }
+        ResourceModState st = ResourceStatusStyle::DetectVfsState(vfs_, p, entry.source_id, false);
+        if (st == ResourceModState::Original && !item.disk_path.empty()) {
+            st = ResourceModState::ModOverride;
+        }
+        item.mod_state = st;
         items.push_back(std::move(item));
     }
 
@@ -939,6 +966,80 @@ void ModelStudioWidget::OnEditSelectedMaterialInStudio() {
     const int submesh_idx = slot_item->data(Qt::UserRole + 1).toInt();
     const std::string tex = tex_item ? tex_item->text().toStdString() : std::string{};
     OpenSlotTextureInStudio(slot, tex, submesh_idx);
+}
+
+ResourceModState ModelStudioWidget::DetectSkinOptionState(std::string_view skin_vpath) const {
+    if (skin_vpath.empty()) {
+        return ResourceModState::Original;
+    }
+
+    const bool is_skin_script = util::ToLowerAscii(skin_vpath).ends_with(".skin");
+    ResourceModState st = ResourceStatusStyle::DetectVfsState(
+        vfs_, skin_vpath, {}, !is_skin_script);
+    if (st == ResourceModState::LiveUnsaved || is_skin_script || !vfs_) {
+        return st;
+    }
+
+    const std::string norm = util::NormalizeVirtualPath(skin_vpath);
+    const std::size_t dot = norm.rfind('.');
+    const std::size_t slash = norm.rfind('/');
+    const std::string stem =
+        (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+            ? norm.substr(0, dot)
+            : norm;
+    const std::string pref = vfs_->FindMountPrefix(norm);
+    const std::string unprefixed_stem =
+        (!pref.empty() && stem.starts_with(pref)) ? stem.substr(pref.size()) : std::string{};
+
+    auto check_stem = [&](const std::string& s) -> ResourceModState {
+        if (s.empty()) return ResourceModState::Original;
+        if (textures::LiveTextureOverlay::Global().Contains(s)) {
+            return ResourceModState::LiveUnsaved;
+        }
+        static constexpr std::array<std::string_view, 5> kExts = {
+            ".png", ".tga", ".jpg", ".dds", ".pcx"
+        };
+        for (const auto ext : kExts) {
+            if (vfs_->IsWorkspaceOverride(s + std::string(ext))) {
+                return ResourceModState::ModOverride;
+            }
+        }
+        return ResourceModState::Original;
+    };
+
+    st = ResourceStatusStyle::Combine(st, check_stem(stem));
+    if (!unprefixed_stem.empty()) {
+        st = ResourceStatusStyle::Combine(st, check_stem(unprefixed_stem));
+    }
+    return st;
+}
+
+void ModelStudioWidget::RefreshSlotSkinIndicators() {
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        auto& ui = slot_ui_[i];
+        if (!ui.skin_combo || ui.skin_options.empty()) {
+            continue;
+        }
+        QSignalBlocker b(ui.skin_combo);
+        const int count = std::min(ui.skin_combo->count(), static_cast<int>(ui.skin_options.size()));
+        for (int idx = 0; idx < count; ++idx) {
+            const auto& opt = ui.skin_options[static_cast<std::size_t>(idx)];
+            const ResourceModState st = DetectSkinOptionState(opt.virtual_path);
+
+            QString text = QString::fromStdString(opt.skin_name);
+            if (st != ResourceModState::Original) {
+                text += "  " + ResourceStatusStyle::BracketTag(st);
+            }
+            ui.skin_combo->setItemText(idx, text);
+            ui.skin_combo->setItemIcon(idx, ResourceStatusStyle::DotIcon(st, 10));
+            ui.skin_combo->setItemData(
+                idx,
+                st != ResourceModState::Original
+                    ? QVariant(QBrush(ResourceStatusStyle::TextColor(st)))
+                    : QVariant(),
+                Qt::ForegroundRole);
+        }
+    }
 }
 
 void ModelStudioWidget::OnTessellationLevelChanged(int level) {
@@ -1109,6 +1210,7 @@ bool ModelStudioWidget::LoadModelIntoSlot(
                 ui.skin_combo->setCurrentIndex(active_idx);
             }
         }
+        RefreshSlotSkinIndicators();
 
         if (!defer_ui_refresh) {
             if (slot == ModelSlot::Primary || slot == ModelSlot::Upper) {
@@ -1443,7 +1545,6 @@ void ModelStudioWidget::SyncWeaponComboSelection() {
         }
     }
 
-    // Если оружие прикреплено вручную из произвольной папки — оставляем список рабочим
     weapon_variant_combo_->setCurrentIndex(0);
 }
 
@@ -1502,6 +1603,7 @@ void ModelStudioWidget::OnSlotSkinChanged(ModelSlot slot, int combo_index) {
 
 void ModelStudioWidget::OnClearSlot(ModelSlot slot) {
     viewport_->ClearSlot(slot);
+    slot_tex_mod_state_[SlotIdx(slot)] = ResourceModState::Original;
     auto& ui = slot_ui_[SlotIdx(slot)];
     ui.skin_options.clear();
     {
@@ -1531,11 +1633,37 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
         const auto asset = viewport_->SlotAsset(slot);
         auto& ui = slot_ui_[i];
         if (asset) {
-            ui.path_label->setText(QString::fromStdString(asset->source_virtual_path));
+            const ResourceModState model_state =
+                ResourceStatusStyle::DetectVfsState(vfs_, asset->source_virtual_path, {}, false);
+            const ResourceModState tex_state = slot_tex_mod_state_[i];
+
+            QString path_html = QString::fromStdString(asset->source_virtual_path).toHtmlEscaped();
+            if (model_state != ResourceModState::Original) {
+                path_html += "  " + ResourceStatusStyle::HtmlBadge(model_state);
+            }
+            ui.path_label->setText(path_html);
+
             ui.edit_tex_button->setEnabled(true);
+            ui.edit_tex_button->setIcon(ResourceStatusStyle::DotIcon(tex_state, 10));
+            if (tex_state != ResourceModState::Original) {
+                ui.edit_tex_button->setStyleSheet(
+                    QString("QPushButton { color: %1; font-weight: bold; }")
+                        .arg(ResourceStatusStyle::TextColor(tex_state).name()));
+                ui.edit_tex_button->setToolTip(
+                    QString("Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)\n%1")
+                        .arg(ResourceStatusStyle::TooltipNote(tex_state)));
+            } else {
+                ui.edit_tex_button->setStyleSheet({});
+                ui.edit_tex_button->setToolTip(
+                    "Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)");
+            }
             ui.clear_button->setEnabled(true);
         } else {
-            ui.path_label->setText("<empty>");
+            ui.path_label->setText("<span style='color:#64748b;'>&lt;empty&gt;</span>");
+            ui.edit_tex_button->setIcon(QIcon());
+            ui.edit_tex_button->setStyleSheet({});
+            ui.edit_tex_button->setToolTip(
+                "Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)");
             ui.edit_tex_button->setEnabled(false);
             ui.clear_button->setEnabled(false);
         }
@@ -1549,6 +1677,9 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
         model_stats_label_->setText("No model loaded\nDouble-click any model on the left.");
         return;
     }
+
+    const ResourceModState primary_model_state =
+        ResourceStatusStyle::DetectVfsState(vfs_, primary->source_virtual_path, {}, false);
 
     const glm::vec3 sz = primary->bounds_max - primary->bounds_min;
     const std::size_t morph_frames = primary->HasMorphFrames() ? primary->meshes[0].morph_frames.size() : 0;
@@ -1571,14 +1702,20 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
             .arg(primary->TotalTriangleCount());
     }
 
+    QString title_line = QString("<b>%1</b> (%2)")
+                             .arg(ToQString(util::FileName(primary->source_virtual_path)).toHtmlEscaped())
+                             .arg(FormatDisplayName(primary->format));
+    if (primary_model_state != ResourceModState::Original) {
+        title_line += "  " + ResourceStatusStyle::HtmlBadge(primary_model_state);
+    }
+
     QString html =
-        QString("<b>%1</b> (%2)<br>"
-                "%3<br>"
-                "Bones: %4 | Tags: %5 | Morph frames: %6<br>"
-                "Bounds size: (%7, %8, %9)<br>"
-                "Z range: [%10 .. %11]")
-            .arg(ToQString(util::FileName(primary->source_virtual_path)))
-            .arg(FormatDisplayName(primary->format))
+        QString("%1<br>"
+                "%2<br>"
+                "Bones: %3 | Tags: %4 | Morph frames: %5<br>"
+                "Bounds size: (%6, %7, %8)<br>"
+                "Z range: [%9 .. %10]")
+            .arg(title_line)
             .arg(geom_line)
             .arg(primary->bones.size())
             .arg(primary->tags.size())
@@ -1588,6 +1725,23 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
             .arg(sz.z, 0, 'f', 1)
             .arg(primary->bounds_min.z, 0, 'f', 1)
             .arg(primary->bounds_max.z, 0, 'f', 1);
+
+    if (last_mod_material_count_ > 0 || last_live_material_count_ > 0) {
+        QStringList tex_badges;
+        if (last_mod_material_count_ > 0) {
+            tex_badges.push_back(
+                QString("%1 (%2)")
+                    .arg(ResourceStatusStyle::HtmlBadge(ResourceModState::ModOverride))
+                    .arg(last_mod_material_count_));
+        }
+        if (last_live_material_count_ > 0) {
+            tex_badges.push_back(
+                QString("%1 (%2)")
+                    .arg(ResourceStatusStyle::HtmlBadge(ResourceModState::LiveUnsaved))
+                    .arg(last_live_material_count_));
+        }
+        html += "<br>Textures: " + tex_badges.join("  ");
+    }
 
     if (last_missing_material_count_ > 0) {
         html += QString("<br><span style='color:#ff5cc4;'><b>Missing textures/shaders: %1</b></span>")
@@ -1654,19 +1808,33 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
     std::size_t total_visual = 0;
     std::size_t missing_cnt = 0;
     std::size_t hidden_cnt = 0;
+    std::size_t mod_cnt = 0;
+    std::size_t live_cnt = 0;
 
+    slot_tex_mod_state_.fill(ResourceModState::Original);
     materials_table_->setRowCount(0);
     std::array<int, kModelSlotCount> submesh_counters{};
 
     for (const auto& item : all_diags) {
         const int submesh_idx = submesh_counters[SlotIdx(item.slot)]++;
         const auto& d = item.diag;
+        ResourceModState tex_state = ResourceModState::Original;
+
         if (d.is_non_visual) {
             ++hidden_cnt;
         } else {
             ++total_visual;
             if (!d.resolved) {
                 ++missing_cnt;
+            } else if (d.has_texture_path) {
+                tex_state = TextureOriginToModState(d.source_origin);
+                slot_tex_mod_state_[SlotIdx(item.slot)] = ResourceStatusStyle::Combine(
+                    slot_tex_mod_state_[SlotIdx(item.slot)], tex_state);
+                if (tex_state == ResourceModState::LiveUnsaved) {
+                    ++live_cnt;
+                } else if (tex_state == ResourceModState::ModOverride) {
+                    ++mod_cnt;
+                }
             }
         }
 
@@ -1692,6 +1860,9 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
         } else if (!d.has_texture_path) {
             status_str = "COLOR";
             status_col = QColor(200, 205, 215);
+        } else if (tex_state != ResourceModState::Original) {
+            status_str = QString("OK %1").arg(ResourceStatusStyle::BracketTag(tex_state));
+            status_col = ResourceStatusStyle::TextColor(tex_state);
         }
 
         auto* slot_item = new QTableWidgetItem(SlotShortName(item.slot));
@@ -1699,7 +1870,21 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
         slot_item->setData(Qt::UserRole + 1, submesh_idx);
         materials_table_->setItem(row, 0, slot_item);
         materials_table_->setItem(row, 1, new QTableWidgetItem(QString::fromStdString(d.submesh_name)));
-        materials_table_->setItem(row, 2, new QTableWidgetItem(shader_str));
+
+        auto* tex_item = new QTableWidgetItem(shader_str);
+        if (tex_state != ResourceModState::Original) {
+            tex_item->setIcon(ResourceStatusStyle::DotIcon(tex_state, 10));
+            tex_item->setForeground(QBrush(ResourceStatusStyle::TextColor(tex_state)));
+        }
+        QString tip = shader_str;
+        if (!d.resolved_texture_path.empty()) {
+            tip += "\nResolved: " + QString::fromStdString(d.resolved_texture_path);
+        }
+        if (const QString note = ResourceStatusStyle::TooltipNote(tex_state); !note.isEmpty()) {
+            tip += "\n" + note;
+        }
+        tex_item->setToolTip(tip);
+        materials_table_->setItem(row, 2, tex_item);
 
         auto* st_item = new QTableWidgetItem(status_str);
         st_item->setForeground(QBrush(status_col));
@@ -1707,6 +1892,9 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
     }
 
     last_missing_material_count_ = missing_cnt;
+    last_mod_material_count_ = mod_cnt;
+    last_live_material_count_ = live_cnt;
+
     if (edit_mat_tex_btn_) {
         edit_mat_tex_btn_->setEnabled(materials_table_->currentRow() >= 0);
     }
@@ -1714,14 +1902,28 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
     if (all_diags.empty()) {
         materials_summary_label_->setText("No materials loaded");
     } else {
-        materials_summary_label_->setText(
-            QString("Visual: %1 | Missing: %2 | Collision/Hidden: %3")
-                .arg(total_visual)
-                .arg(missing_cnt)
-                .arg(hidden_cnt));
+        QString summary = QString("Visual: %1 | Missing: %2 | Collision/Hidden: %3")
+        .arg(total_visual)
+            .arg(missing_cnt)
+            .arg(hidden_cnt);
+        if (mod_cnt > 0) {
+            summary += QString(" | %1 %2")
+            .arg(ResourceStatusStyle::HtmlBadge(ResourceModState::ModOverride))
+                .arg(mod_cnt);
+        }
+        if (live_cnt > 0) {
+            summary += QString(" | %1 %2")
+            .arg(ResourceStatusStyle::HtmlBadge(ResourceModState::LiveUnsaved))
+                .arg(live_cnt);
+        }
+        materials_summary_label_->setText(summary);
     }
 
     if (materials_tab_index_ >= 0 && right_tabs_) {
+        const ResourceModState tab_state = (live_cnt > 0)
+        ? ResourceModState::LiveUnsaved
+        : ((mod_cnt > 0) ? ResourceModState::ModOverride : ResourceModState::Original);
+        right_tabs_->setTabIcon(materials_tab_index_, ResourceStatusStyle::DotIcon(tab_state, 10));
         right_tabs_->setTabText(
             materials_tab_index_,
             missing_cnt > 0
@@ -1729,6 +1931,7 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
                 : QString("Materials (%1)").arg(all_diags.size()));
     }
 
+    RefreshSlotSkinIndicators();
     RefreshSlotInfoUi();
 }
 

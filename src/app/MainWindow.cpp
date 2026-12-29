@@ -2,11 +2,14 @@
 #include "config/ResourceConfig.hpp"
 #include "packaging/ModPackager.hpp"
 #include "panels/ModPackagerDialog.hpp"
+#include "panels/ResourceStatusStyle.hpp"
 #include "textures/LiveTextureOverlay.hpp"
 #include "util/PathUtil.hpp"
+#include "util/StringUtil.hpp"
 
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 
 #include <QActionGroup>
 #include <QApplication>
@@ -732,7 +735,19 @@ void MainWindow::WireMapControllerSignals() {
                 statusBar()->showMessage(msg, timeout_ms);
             });
     connect(map_doc_, &MapDocumentController::windowTitleUpdated, this, &QWidget::setWindowTitle);
-    connect(map_doc_, &MapDocumentController::patchUiStateChanged, this, &MainWindow::ApplyPatchUiState);
+    connect(map_doc_, &MapDocumentController::patchUiStateChanged, this,
+            [this, last_map = std::string{}, last_mod = false](const MapPatchUiState& st) mutable {
+                ApplyPatchUiState(st);
+                const std::string cur_map = map_doc_->CurrentMapPath();
+                const bool cur_mod = st.has_map && (st.has_entity_changes || st.has_texture_changes);
+                if (cur_map != last_map || cur_mod != last_mod) {
+                    last_map = cur_map;
+                    last_mod = cur_mod;
+                    if (map_browser_ && !bsp_entries_.empty()) {
+                        PopulateMapList();
+                    }
+                }
+            });
     connect(map_doc_, &MapDocumentController::mapStatsUpdated, this, [this](const QString& stats) {
         last_map_stats_text_ = stats;
         if (map_browser_) {
@@ -746,6 +761,9 @@ void MainWindow::WireMapControllerSignals() {
     connect(map_doc_, &MapDocumentController::previewOriginalModeChanged, this, &MainWindow::SyncPreviewOriginalUi);
     connect(map_doc_, &MapDocumentController::globalRemapEnabledChanged, this, &MainWindow::SyncGlobalRemapUi);
     connect(map_doc_, &MapDocumentController::hotReloadRequested, this, [this](const QString& reason) {
+        if (map_browser_ && !bsp_entries_.empty()) {
+            PopulateMapList();
+        }
         if (debug_bridge_dock_) {
             debug_bridge_dock_->TriggerHotReload(reason);
         }
@@ -759,6 +777,8 @@ void MainWindow::WireMapControllerSignals() {
     });
     connect(map_doc_, &MapDocumentController::vfsWorkspaceRefreshed, this, [this]() {
         RefreshAllCatalogs();
+        bsp_entries_ = vfs_.FindByExtension(".bsp");
+        PopulateMapList();
         if (texture_patch_dock_) {
             texture_patch_dock_->RefreshVfsTextureCatalog();
         }
@@ -1120,25 +1140,94 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
 }
 
 void MainWindow::PopulateMapList() {
+    if (!map_browser_) {
+        return;
+    }
+
+    const auto ws_root = EffectiveWorkspaceDir();
+    const auto ws_maps_dir = ws_root / "maps";
+
+    // Один проход по <workspace>/maps/ для быстрого поиска всех сохранённых патчей карт
+    std::unordered_set<std::string> entity_patch_stems;
+    std::unordered_set<std::string> tex_patch_stems;
+    std::unordered_set<std::string> ent_export_stems;
+
+    std::error_code ec;
+    if (std::filesystem::exists(ws_maps_dir, ec) && std::filesystem::is_directory(ws_maps_dir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(ws_maps_dir, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            const std::string fname = util::ToLowerAscii(de.path().filename().string());
+            if (fname.ends_with(".override.json") && fname.size() > 14U) {
+                entity_patch_stems.insert(fname.substr(0, fname.size() - 14U));
+            } else if (fname.ends_with(".texoverride.json") && fname.size() > 17U) {
+                tex_patch_stems.insert(fname.substr(0, fname.size() - 17U));
+            } else if (fname.ends_with(".ent") && fname.size() > 4U) {
+                ent_export_stems.insert(fname.substr(0, fname.size() - 4U));
+            }
+        }
+    }
+
+    const std::string active_map_path = map_doc_ ? map_doc_->CurrentMapPath() : std::string{};
+    const MapPatchUiState ui_state = map_doc_ ? map_doc_->PatchUiState() : MapPatchUiState{};
+
     std::vector<ResourceBrowserItem> items;
     items.reserve(bsp_entries_.size());
 
-    const auto ws_root = EffectiveWorkspaceDir();
     for (const auto& entry : bsp_entries_) {
+        const std::string stem = util::ToLowerAscii(util::FileStem(entry.virtual_path));
+        const auto local_bsp = ws_root / PathFromUtf8(entry.virtual_path);
+        const bool has_local_bsp = util::IsExistingRegularFile(local_bsp);
+        const bool has_ws_bsp = has_local_bsp ||
+                                (ResourceStatusStyle::DetectVfsState(&vfs_, entry.virtual_path, entry.source_id, false) ==
+                                 ResourceModState::ModOverride);
+
+        const bool has_ent_patch = entity_patch_stems.contains(stem);
+        const bool has_tex_patch = tex_patch_stems.contains(stem);
+        const bool has_ent_file = ent_export_stems.contains(stem);
+        const bool is_active = !active_map_path.empty() && (entry.virtual_path == active_map_path);
+        const bool has_active_changes = is_active && (ui_state.has_entity_changes || ui_state.has_texture_changes);
+        const bool is_modified = has_ws_bsp || has_ent_patch || has_tex_patch || has_ent_file || has_active_changes;
+
         ResourceBrowserItem item;
         item.id = entry.virtual_path;
         item.tree_path = entry.virtual_path;
         item.source_badge = entry.source_id;
         item.editable = false;
-        const auto local_bsp = ws_root / PathFromUtf8(entry.virtual_path);
-        if (util::IsExistingRegularFile(local_bsp)) {
+        item.mod_state = is_modified ? ResourceModState::ModOverride : ResourceModState::Original;
+
+        if (has_local_bsp) {
             item.disk_path = local_bsp;
+        } else if (has_ent_patch) {
+            item.disk_path = ws_maps_dir / PathFromUtf8(stem + ".override.json");
+        } else if (has_tex_patch) {
+            item.disk_path = ws_maps_dir / PathFromUtf8(stem + ".texoverride.json");
+        } else if (has_ent_file) {
+            item.disk_path = ws_maps_dir / PathFromUtf8(stem + ".ent");
         }
+
+        std::string tip = entry.virtual_path + " [" + entry.source_id + "]";
+        if (is_modified) {
+            std::string details;
+            auto push_detail = [&](std::string_view part) {
+                if (!details.empty()) details += ", ";
+                details.append(part);
+            };
+            if (has_ws_bsp)    push_detail(".bsp");
+            if (has_ent_patch) push_detail("entities (.override.json)");
+            if (has_tex_patch) push_detail("textures (.texoverride.json)");
+            if (has_ent_file)  push_detail(".ent");
+            if (has_active_changes && !has_ent_patch && !has_tex_patch) {
+                push_detail("unsaved map patch");
+            }
+            tip += "\nOverrides: " + details;
+        }
+        item.tooltip = std::move(tip);
+
         items.push_back(std::move(item));
     }
 
     map_browser_->SetResources(std::move(items));
-    map_browser_->SetActiveId(map_doc_->CurrentMapPath());
+    map_browser_->SetActiveId(active_map_path);
 }
 
 void MainWindow::OnActorBaked(

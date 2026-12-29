@@ -1,5 +1,7 @@
 #pragma once
 
+#include "panels/ResourceStatusStyle.hpp"
+
 #include <cstddef>
 #include <filesystem>
 #include <string>
@@ -26,6 +28,7 @@ struct ResourceBrowserItem {
     std::string tooltip;              // Подсказка при наведении
     std::filesystem::path disk_path;  // Путь на диске (если ресурс редактируемый / локальный)
     bool editable = false;            // Можно ли переименовывать, перемещать и удалять
+    ResourceModState mod_state = ResourceModState::Original; // Единый статус модификации (Original / MOD / LIVE)
 };
 
 struct ResourceFolderEntry {
@@ -51,9 +54,10 @@ struct ResourceBrowserCapabilities {
     QString count_prefix = "Items";
 };
 
-// Общий виджет обзора ресурсов (карты, модели, диалоги):
+// Общий виджет обзора ресурсов (карты, модели, диалоги, текстуры, звуки):
 // по умолчанию отображает дерево папок, поддерживает переключение в плоский список,
-// живой фильтр с авторазворотом веток и полное контекстное меню для файлов и папок.
+// живой фильтр с авторазворотом веток, фильтр только модифицированных файлов
+// и единую цветовую индикацию модифицированных файлов и их родительских папок.
 class ResourceBrowserWidget final : public QWidget {
     Q_OBJECT
 
@@ -70,6 +74,9 @@ public:
 
     void SetTreeMode(bool tree_mode);
     bool IsTreeMode() const noexcept { return tree_mode_; }
+
+    void SetModifiedOnly(bool modified_only);
+    bool IsModifiedOnly() const noexcept { return modified_only_; }
 
     void SetResources(
         std::vector<ResourceBrowserItem> items,
@@ -139,11 +146,13 @@ private:
     std::vector<ResourceFolderEntry> explicit_folders_;
     std::string active_id_;
     bool tree_mode_ = true; // Дерево с папками включено по умолчанию
+    bool modified_only_ = false;
     bool rebuilding_ = false;
     std::unordered_set<std::string> expanded_folders_;
 
     QHBoxLayout* top_filter_row_ = nullptr;
     QLineEdit* filter_edit_ = nullptr;
+    QToolButton* modified_only_btn_ = nullptr;
     QToolButton* tree_mode_btn_ = nullptr;
 
     QHBoxLayout* count_row_ = nullptr;

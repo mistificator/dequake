@@ -286,6 +286,11 @@ std::vector<MaterialDiagnostic> ModelRenderer::GetModelDiagnostics(ModelId id) c
             d.is_non_visual = (sub.material_index < gpu.material_non_visual.size())
                                   ? gpu.material_non_visual[sub.material_index]
                                   : false;
+            if (!d.is_non_visual && d.has_texture_path && d.resolved) {
+                const auto info = texture_cache_.LookupAssetInfo(mat.diffuse_texture_path, gpu.asset_dir);
+                d.resolved_texture_path = info.resolved_vpath;
+                d.source_origin = info.origin;
+            }
         }
         out.push_back(std::move(d));
     }

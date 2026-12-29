@@ -1,5 +1,6 @@
 #include "DialogueEditorWidget.hpp"
 #include "DialoguePlaytestDialog.hpp"
+#include "panels/ResourceStatusStyle.hpp"
 #include "patches/PatchKeys.h"
 #include "rpg/DialogueEngine.hpp"
 #include "textures/TextureLoader.hpp"
@@ -903,6 +904,9 @@ void DialogueEditorWidget::PopulateDialogueBrowser() {
         item.disk_path = e.disk_path;
         item.editable = !e.disk_path.empty() && util::IsExistingRegularFile(e.disk_path);
         item.source_badge = item.editable ? std::string{} : std::string("archive");
+        item.mod_state = item.editable
+                             ? ResourceModState::ModOverride
+                             : ResourceStatusStyle::DetectVfsState(vfs_, e.vfs_path, {}, false);
         item.tooltip = item.editable
                            ? ("dialogues/" + e.id + ".dlg.json\n" + util::PathToUtf8(e.disk_path))
                            : ("dialogues/" + e.id + " (read-only archive)");
@@ -2090,12 +2094,20 @@ void DialogueEditorWidget::UpdateDirtyUi() {
         dialogue_id_edit_->setStyleSheet({});
     }
 
+    const bool is_workspace_file =
+        (!current_save_path_.empty() && util::IsExistingRegularFile(current_save_path_)) ||
+        (vfs_ && vfs_->IsWorkspaceOverride("dialogues/" + file_id + ".dlg.json"));
+
     dlg_browser_->SetActiveId(file_id);
-    active_file_label_->setText(
-        QString("%1%2  (%3)")
-            .arg(QString::fromStdString(file_id))
-            .arg(dirty_ ? " *" : "")
-            .arg(PathToQString(current_save_path_)));
+    QString header_html = QString("%1%2")
+                              .arg(QString::fromStdString(file_id).toHtmlEscaped())
+                              .arg(dirty_ ? " *" : "");
+    if (is_workspace_file) {
+        header_html += "  " + ResourceStatusStyle::HtmlBadge(ResourceModState::ModOverride);
+    }
+    header_html += QString("  <span style='color:#94a3b8; font-weight:normal;'>(%1)</span>")
+                       .arg(PathToQString(current_save_path_).toHtmlEscaped());
+    active_file_label_->setText(header_html);
 }
 
 } // namespace dequake::app

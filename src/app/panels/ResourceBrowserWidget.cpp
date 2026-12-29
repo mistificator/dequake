@@ -56,6 +56,38 @@ std::string ParentFolderOf(std::string_view norm_path) {
     return (slash == std::string_view::npos) ? std::string{} : std::string(norm_path.substr(0, slash));
 }
 
+QString FormatItemBadgeSuffix(const ResourceBrowserItem& item, bool show_source_badge) {
+    const QString mod_tag = ResourceStatusStyle::BracketTag(item.mod_state);
+    const QString qsrc = QString::fromStdString(item.source_badge);
+
+    if (item.mod_state == ResourceModState::Original) {
+        return (show_source_badge && !qsrc.isEmpty()) ? QString("  [%1]").arg(qsrc) : QString{};
+    }
+
+    // Не дублируем [workspace] [MOD] или [LIVE*] [LIVE] — оставляем чистую единую метку
+    const bool redundant_src =
+        qsrc.isEmpty() ||
+        ResourceStatusStyle::IsWorkspaceSourceId(item.source_badge) ||
+        qsrc.compare("MOD", Qt::CaseInsensitive) == 0 ||
+        qsrc.compare("LIVE", Qt::CaseInsensitive) == 0 ||
+        qsrc.compare("LIVE*", Qt::CaseInsensitive) == 0;
+
+    if (show_source_badge && !redundant_src) {
+        return QString("  [%1] %2").arg(qsrc, mod_tag);
+    }
+    return QString("  %1").arg(mod_tag);
+}
+
+QString FormatItemTooltip(const ResourceBrowserItem& item, const QString& fallback_text) {
+    QString tip = item.tooltip.empty() ? fallback_text : QString::fromStdString(item.tooltip);
+    const QString mod_note = ResourceStatusStyle::TooltipNote(item.mod_state);
+    if (!mod_note.isEmpty() && !tip.contains(mod_note, Qt::CaseInsensitive)) {
+        if (!tip.isEmpty()) tip += '\n';
+        tip += mod_note;
+    }
+    return tip;
+}
+
 } // namespace
 
 ResourceBrowserWidget::ResourceBrowserWidget(QWidget* parent)
@@ -75,6 +107,17 @@ void ResourceBrowserWidget::BuildUi() {
     filter_edit_->setPlaceholderText("Filter...");
     filter_edit_->setClearButtonEnabled(true);
     top_filter_row_->addWidget(filter_edit_, 1);
+
+    modified_only_btn_ = new QToolButton(this);
+    modified_only_btn_->setCheckable(true);
+    modified_only_btn_->setChecked(false);
+    modified_only_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    modified_only_btn_->setIcon(ResourceStatusStyle::DotIcon(ResourceModState::ModOverride, 10));
+    modified_only_btn_->setText("Mod");
+    modified_only_btn_->setToolTip("Show only modified files (MOD in workspace / unsaved LIVE)");
+    modified_only_btn_->setAutoRaise(false);
+    modified_only_btn_->setFixedHeight(24);
+    top_filter_row_->addWidget(modified_only_btn_);
 
     tree_mode_btn_ = new QToolButton(this);
     tree_mode_btn_->setCheckable(true);
@@ -133,6 +176,10 @@ void ResourceBrowserWidget::BuildUi() {
         emit filterTextChanged(text);
     });
 
+    connect(modified_only_btn_, &QToolButton::toggled, this, [this](bool checked) {
+        SetModifiedOnly(checked);
+    });
+
     connect(tree_mode_btn_, &QToolButton::toggled, this, [this](bool checked) {
         SetTreeMode(checked);
     });
@@ -184,7 +231,7 @@ void ResourceBrowserWidget::SetTreeMode(bool tree_mode) {
     if (tree_mode_ == tree_mode) {
         return;
     }
-    if (tree_mode_ && filter_edit_->text().trimmed().isEmpty()) {
+    if (tree_mode_ && filter_edit_->text().trimmed().isEmpty() && !modified_only_) {
         SnapshotExpandedFolders();
     }
     tree_mode_ = tree_mode;
@@ -199,10 +246,25 @@ void ResourceBrowserWidget::SetTreeMode(bool tree_mode) {
     RebuildView();
 }
 
+void ResourceBrowserWidget::SetModifiedOnly(bool modified_only) {
+    if (modified_only_ == modified_only) {
+        return;
+    }
+    if (tree_mode_ && filter_edit_->text().trimmed().isEmpty() && !modified_only_) {
+        SnapshotExpandedFolders();
+    }
+    modified_only_ = modified_only;
+    {
+        QSignalBlocker b(modified_only_btn_);
+        modified_only_btn_->setChecked(modified_only_);
+    }
+    RebuildView();
+}
+
 void ResourceBrowserWidget::SetResources(
     std::vector<ResourceBrowserItem> items,
     std::vector<ResourceFolderEntry> explicit_folders) {
-    if (tree_mode_ && filter_edit_->text().trimmed().isEmpty()) {
+    if (tree_mode_ && filter_edit_->text().trimmed().isEmpty() && !modified_only_) {
         SnapshotExpandedFolders();
     }
     items_ = std::move(items);
@@ -327,7 +389,6 @@ void ResourceBrowserWidget::SnapshotExpandedFolders() {
 
 void ResourceBrowserWidget::RestoreExpandedFolders() {
     if (expanded_folders_.empty()) {
-        // При первом заполнении автоматически раскрываем 1-й уровень, если корневых папок немного
         if (tree_->topLevelItemCount() <= 4) {
             for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
                 QTreeWidgetItem* top = tree_->topLevelItem(i);
@@ -387,7 +448,7 @@ void ResourceBrowserWidget::RebuildView() {
     ApplyActiveStyling();
 
     if (tree_mode_) {
-        if (!needle.isEmpty()) {
+        if (!needle.isEmpty() || modified_only_) {
             tree_->expandAll();
         } else {
             RestoreExpandedFolders();
@@ -413,15 +474,43 @@ void ResourceBrowserWidget::RebuildView() {
 
     rebuilding_ = false;
 
-    count_label_->setText(
-        QString("%1: %2 / %3")
-            .arg(caps_.count_prefix)
-            .arg(shown)
-            .arg(items_.size()));
+    int total_mod = 0;
+    int total_live = 0;
+    for (const auto& item : items_) {
+        if (item.mod_state == ResourceModState::ModOverride) ++total_mod;
+        else if (item.mod_state == ResourceModState::LiveUnsaved) ++total_live;
+    }
+
+    QString count_text = QString("%1: %2 / %3")
+                             .arg(caps_.count_prefix)
+                             .arg(shown)
+                             .arg(items_.size());
+    if (total_live > 0 && total_mod > 0) {
+        count_text += QString("  (%1 mod, %2 live)").arg(total_mod).arg(total_live);
+    } else if (total_live > 0) {
+        count_text += QString("  (%1 live)").arg(total_live);
+    } else if (total_mod > 0) {
+        count_text += QString("  (%1 mod)").arg(total_mod);
+    }
+    count_label_->setText(count_text);
+
+    const ResourceModState btn_state = (total_live > 0)
+                                           ? ResourceModState::LiveUnsaved
+                                           : ResourceModState::ModOverride;
+    modified_only_btn_->setIcon(ResourceStatusStyle::DotIcon(btn_state, 10));
 }
 
 void ResourceBrowserWidget::BuildFlatItems(const QString& needle, int& out_shown) {
     const QIcon file_icon = style()->standardIcon(QStyle::SP_FileIcon);
+    const QIcon file_icon_mod = ResourceStatusStyle::DecorateIcon(file_icon, ResourceModState::ModOverride);
+    const QIcon file_icon_live = ResourceStatusStyle::DecorateIcon(file_icon, ResourceModState::LiveUnsaved);
+
+    auto icon_for = [&](ResourceModState st) -> const QIcon& {
+        if (st == ResourceModState::LiveUnsaved) return file_icon_live;
+        if (st == ResourceModState::ModOverride) return file_icon_mod;
+        return file_icon;
+    };
+
     std::vector<const ResourceBrowserItem*> sorted;
     sorted.reserve(items_.size());
     for (const auto& item : items_) {
@@ -433,35 +522,36 @@ void ResourceBrowserWidget::BuildFlatItems(const QString& needle, int& out_shown
     });
 
     for (const auto* item : sorted) {
+        if (modified_only_ && item->mod_state == ResourceModState::Original) {
+            continue;
+        }
         const std::string& full_path = item->tree_path.empty() ? item->id : item->tree_path;
         const QString qpath = QString::fromStdString(full_path);
         const QString qsrc = QString::fromStdString(item->source_badge);
+        const QString qtag = ResourceStatusStyle::BracketTag(item->mod_state);
         if (!needle.isEmpty() &&
             !qpath.contains(needle, Qt::CaseInsensitive) &&
-            !qsrc.contains(needle, Qt::CaseInsensitive)) {
+            !qsrc.contains(needle, Qt::CaseInsensitive) &&
+            !qtag.contains(needle, Qt::CaseInsensitive)) {
             continue;
         }
 
-        QString label = qpath;
-        if (caps_.show_source_badge && !qsrc.isEmpty()) {
-            label += QString("  [%1]").arg(qsrc);
-        }
+        const QString label = qpath + FormatItemBadgeSuffix(*item, caps_.show_source_badge);
 
         auto* node = new QTreeWidgetItem(tree_);
         node->setText(0, label);
-        node->setIcon(0, file_icon);
+        node->setIcon(0, icon_for(item->mod_state));
         node->setData(0, kRoleId, QString::fromStdString(item->id));
         node->setData(0, kRoleIsFolder, false);
         node->setData(0, kRoleEditable, item->editable);
         if (!item->disk_path.empty()) {
             node->setData(0, kRoleDiskPath, PathToQString(item->disk_path));
         }
-        if (!item->tooltip.empty()) {
-            node->setToolTip(0, QString::fromStdString(item->tooltip));
-        } else {
-            node->setToolTip(0, label);
-        }
-        if (!item->editable && caps_.allow_delete) {
+        node->setToolTip(0, FormatItemTooltip(*item, label));
+
+        if (item->mod_state != ResourceModState::Original) {
+            node->setForeground(0, ResourceStatusStyle::TextColor(item->mod_state));
+        } else if (!item->editable && caps_.allow_delete) {
             node->setForeground(0, QColor(148, 163, 184));
         }
         ++out_shown;
@@ -470,7 +560,23 @@ void ResourceBrowserWidget::BuildFlatItems(const QString& needle, int& out_shown
 
 void ResourceBrowserWidget::BuildTreeItems(const QString& needle, int& out_shown) {
     const QIcon dir_icon = style()->standardIcon(QStyle::SP_DirIcon);
+    const QIcon dir_icon_mod = ResourceStatusStyle::DecorateIcon(dir_icon, ResourceModState::ModOverride);
+    const QIcon dir_icon_live = ResourceStatusStyle::DecorateIcon(dir_icon, ResourceModState::LiveUnsaved);
+
     const QIcon file_icon = style()->standardIcon(QStyle::SP_FileIcon);
+    const QIcon file_icon_mod = ResourceStatusStyle::DecorateIcon(file_icon, ResourceModState::ModOverride);
+    const QIcon file_icon_live = ResourceStatusStyle::DecorateIcon(file_icon, ResourceModState::LiveUnsaved);
+
+    auto file_icon_for = [&](ResourceModState st) -> const QIcon& {
+        if (st == ResourceModState::LiveUnsaved) return file_icon_live;
+        if (st == ResourceModState::ModOverride) return file_icon_mod;
+        return file_icon;
+    };
+    auto dir_icon_for = [&](ResourceModState st) -> const QIcon& {
+        if (st == ResourceModState::LiveUnsaved) return dir_icon_live;
+        if (st == ResourceModState::ModOverride) return dir_icon_mod;
+        return dir_icon;
+    };
 
     struct FolderMeta {
         std::filesystem::path disk_path;
@@ -502,6 +608,7 @@ void ResourceBrowserWidget::BuildTreeItems(const QString& needle, int& out_shown
     }
 
     std::unordered_map<std::string, QTreeWidgetItem*> folder_nodes;
+    std::unordered_map<std::string, ResourceModState> folder_mod_state;
 
     auto ensure_folder_node = [&](const std::vector<std::string>& segments, std::size_t depth) -> QTreeWidgetItem* {
         QTreeWidgetItem* parent = nullptr;
@@ -538,26 +645,28 @@ void ResourceBrowserWidget::BuildTreeItems(const QString& needle, int& out_shown
         return parent;
     };
 
-    // 1. Сначала создаём явные (в том числе пустые) папки, отсортированные по пути
-    std::vector<std::string> sorted_folders;
-    sorted_folders.reserve(explicit_folders_.size());
-    for (const auto& f : explicit_folders_) {
-        const std::string norm = util::NormalizeVirtualPath(f.path);
-        if (norm.empty()) continue;
-        if (!needle.isEmpty() && !QString::fromStdString(norm).contains(needle, Qt::CaseInsensitive)) {
-            continue;
+    // 1. Сначала создаём явные (в том числе пустые) папки, если не включён фильтр "только модифицированные"
+    if (!modified_only_) {
+        std::vector<std::string> sorted_folders;
+        sorted_folders.reserve(explicit_folders_.size());
+        for (const auto& f : explicit_folders_) {
+            const std::string norm = util::NormalizeVirtualPath(f.path);
+            if (norm.empty()) continue;
+            if (!needle.isEmpty() && !QString::fromStdString(norm).contains(needle, Qt::CaseInsensitive)) {
+                continue;
+            }
+            sorted_folders.push_back(norm);
         }
-        sorted_folders.push_back(norm);
-    }
-    std::sort(sorted_folders.begin(), sorted_folders.end());
-    for (const auto& fp : sorted_folders) {
-        const auto segs = SplitPathSegments(fp);
-        if (!segs.empty()) {
-            ensure_folder_node(segs, segs.size());
+        std::sort(sorted_folders.begin(), sorted_folders.end());
+        for (const auto& fp : sorted_folders) {
+            const auto segs = SplitPathSegments(fp);
+            if (!segs.empty()) {
+                ensure_folder_node(segs, segs.size());
+            }
         }
     }
 
-    // 2. Затем вставляем отфильтрованные файлы (сортировка: папки выше файлов)
+    // 2. Вставляем отфильтрованные файлы и распространяем статус модификации вверх по папкам
     std::vector<const ResourceBrowserItem*> sorted_items;
     sorted_items.reserve(items_.size());
     for (const auto& item : items_) {
@@ -573,51 +682,77 @@ void ResourceBrowserWidget::BuildTreeItems(const QString& needle, int& out_shown
     });
 
     for (const auto* item : sorted_items) {
+        if (modified_only_ && item->mod_state == ResourceModState::Original) {
+            continue;
+        }
         const std::string norm_path = util::NormalizeVirtualPath(
             item->tree_path.empty() ? item->id : item->tree_path);
         const QString qfull = QString::fromStdString(norm_path);
         const QString qsrc = QString::fromStdString(item->source_badge);
+        const QString qtag = ResourceStatusStyle::BracketTag(item->mod_state);
         if (!needle.isEmpty() &&
             !qfull.contains(needle, Qt::CaseInsensitive) &&
-            !qsrc.contains(needle, Qt::CaseInsensitive)) {
+            !qsrc.contains(needle, Qt::CaseInsensitive) &&
+            !qtag.contains(needle, Qt::CaseInsensitive)) {
             continue;
         }
 
         const auto segs = SplitPathSegments(norm_path);
         QTreeWidgetItem* parent = (segs.size() > 1U)
-            ? ensure_folder_node(segs, segs.size() - 1U)
-            : nullptr;
+                                      ? ensure_folder_node(segs, segs.size() - 1U)
+                                      : nullptr;
 
         const std::string leaf = !item->display_name.empty()
-            ? item->display_name
-            : (segs.empty() ? item->id : segs.back());
+                                     ? item->display_name
+                                     : (segs.empty() ? item->id : segs.back());
 
-        QString label = QString::fromStdString(leaf);
-        if (caps_.show_source_badge && !qsrc.isEmpty()) {
-            label += QString("  [%1]").arg(qsrc);
-        }
+        const QString label = QString::fromStdString(leaf) + FormatItemBadgeSuffix(*item, caps_.show_source_badge);
 
         QTreeWidgetItem* node = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(tree_);
         node->setText(0, label);
-        node->setIcon(0, file_icon);
+        node->setIcon(0, file_icon_for(item->mod_state));
         node->setData(0, kRoleId, QString::fromStdString(item->id));
         node->setData(0, kRoleIsFolder, false);
         node->setData(0, kRoleEditable, item->editable);
         if (!item->disk_path.empty()) {
             node->setData(0, kRoleDiskPath, PathToQString(item->disk_path));
         }
-        if (!item->tooltip.empty()) {
-            node->setToolTip(0, QString::fromStdString(item->tooltip));
-        } else {
-            node->setToolTip(0, qsrc.isEmpty() ? qfull : QString("%1  [%2]").arg(qfull, qsrc));
-        }
-        if (!item->editable && caps_.allow_delete) {
+
+        const QString fallback_tip = qsrc.isEmpty() ? qfull : QString("%1  [%2]").arg(qfull, qsrc);
+        node->setToolTip(0, FormatItemTooltip(*item, fallback_tip));
+
+        if (item->mod_state != ResourceModState::Original) {
+            node->setForeground(0, ResourceStatusStyle::TextColor(item->mod_state));
+
+            // Наследуем маркер модификации на все родительские папки (LIVE > MOD)
+            std::string cur_folder = ParentFolderOf(norm_path);
+            while (!cur_folder.empty()) {
+                auto& fstate = folder_mod_state[cur_folder];
+                fstate = ResourceStatusStyle::Combine(fstate, item->mod_state);
+                cur_folder = ParentFolderOf(cur_folder);
+            }
+        } else if (!item->editable && caps_.allow_delete) {
             node->setForeground(0, QColor(148, 163, 184));
         }
         ++out_shown;
     }
 
-    // Упорядочиваем дочерние элементы внутри каждой ветки: сначала папки, затем файлы
+    // 3. Применяем единую цветную точку и подсветку на папки, содержащие изменённые файлы
+    for (const auto& [folder_path, st] : folder_mod_state) {
+        if (st == ResourceModState::Original) continue;
+        if (const auto it = folder_nodes.find(folder_path); it != folder_nodes.end() && it->second) {
+            QTreeWidgetItem* fnode = it->second;
+            fnode->setIcon(0, dir_icon_for(st));
+            fnode->setForeground(0, ResourceStatusStyle::TextColor(st));
+            const QString cur_tip = fnode->toolTip(0);
+            const QString note = (st == ResourceModState::LiveUnsaved)
+                                     ? QStringLiteral("Contains unsaved live edits (Texture Studio)")
+                                     : QStringLiteral("Contains modified mod files (workspace)");
+            fnode->setToolTip(0, cur_tip.isEmpty() ? note : (cur_tip + "\n" + note));
+        }
+    }
+
+    // 4. Упорядочиваем дочерние элементы внутри каждой ветки: сначала папки, затем файлы
     auto reorder_children = [](auto&& self, QTreeWidgetItem* parent_item, QTreeWidget* root_tree) -> void {
         const int cnt = parent_item ? parent_item->childCount() : root_tree->topLevelItemCount();
         std::vector<QTreeWidgetItem*> folders;
@@ -708,14 +843,14 @@ void ResourceBrowserWidget::OnContextMenu(const QPoint& pos) {
                                                  : std::filesystem::path{};
 
     const QString target_folder = is_empty
-        ? QString{}
-        : (is_folder ? id : QString::fromStdString(ParentFolderOf(util::NormalizeVirtualPath(
-              [&]() {
-                  if (const auto* it = FindItemById(id.toStdString())) {
-                      return it->tree_path.empty() ? it->id : it->tree_path;
-                  }
-                  return id.toStdString();
-              }()))));
+                                      ? QString{}
+                                      : (is_folder ? id : QString::fromStdString(ParentFolderOf(util::NormalizeVirtualPath(
+                                                              [&]() {
+                                                                  if (const auto* it = FindItemById(id.toStdString())) {
+                                                                      return it->tree_path.empty() ? it->id : it->tree_path;
+                                                                  }
+                                                                  return id.toStdString();
+                                                              }()))));
 
     if (!is_empty && !is_folder) {
         // --- Меню для файла ---

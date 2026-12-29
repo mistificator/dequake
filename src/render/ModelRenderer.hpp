@@ -46,9 +46,11 @@ struct MaterialDiagnostic {
     std::string submesh_name;
     std::string material_name;
     std::string texture_path;
+    std::string resolved_texture_path;
     bool has_texture_path = false;
     bool resolved = true;
     bool is_non_visual = false;
+    TextureSourceOrigin source_origin = TextureSourceOrigin::Original;
 };
 
 class ModelRenderer : protected QOpenGLFunctions_4_5_Core {

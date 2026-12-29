@@ -56,6 +56,7 @@ add_executable(dequake_studio
     panels/TextureCanvasWidget.cpp
     panels/TextureStudioWidget.hpp
     panels/TextureStudioWidget.cpp
+    panels/ResourceStatusStyle.hpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc
 )
 

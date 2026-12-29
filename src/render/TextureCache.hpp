@@ -2,6 +2,7 @@
 
 #include "textures/TextureLoader.hpp"
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -9,6 +10,17 @@
 #include <QOpenGLFunctions_4_5_Core>
 
 namespace dequake::render {
+
+enum class TextureSourceOrigin : std::uint8_t {
+    Original = 0,
+    ModOverride = 1,
+    LiveUnsaved = 2
+};
+
+struct CachedTextureInfo {
+    TextureSourceOrigin origin = TextureSourceOrigin::Original;
+    std::string resolved_vpath;
+};
 
 struct TextureCacheRefreshResult {
     bool any_updated = false;
@@ -35,6 +47,10 @@ public:
                           const textures::TextureLoader* loader,
                           bool prefer_hd);
 
+    // Возвращает фактический путь и источник (Original / MOD / LIVE) загруженной текстуры модели
+    CachedTextureInfo LookupAssetInfo(std::string_view raw_texture_path,
+                                      std::string_view asset_dir) const;
+
     // Точечно перезаливает GPU-текстуры, совпавшие с changed_key (или все, если changed_key пустой),
     // без пересоздания VBO/EBO и без потери остальных текстур кэша
     TextureCacheRefreshResult RefreshMatchingTextures(
@@ -50,12 +66,20 @@ private:
     struct CachedEntry {
         GLuint tex_id = 0;
         bool is_world = false;
+        std::string loader_prefix;
         std::string raw_path;
         std::string asset_dir;
+        std::string resolved_vpath;
         std::string resolved_canon;
+        TextureSourceOrigin origin = TextureSourceOrigin::Original;
     };
 
+    static std::string MakeAssetCacheKey(std::string_view raw_texture_path, std::string_view asset_dir);
     static bool EntryMatchesKey(const CachedEntry& entry, const std::string& target_canon);
+    static TextureSourceOrigin ClassifyTextureOrigin(
+        const textures::TextureLoader* loader,
+        std::string_view resolved_vpath,
+        bool loaded_ok);
 
     GLuint CreateTextureFromRgba(const textures::RgbaImage& img);
     void UploadRgbaToTexture(GLuint tex_id, const textures::RgbaImage& img);

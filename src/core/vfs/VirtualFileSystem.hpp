@@ -32,6 +32,13 @@ public:
 
     bool Exists(std::string_view path) const;
     std::string FindMountPrefix(std::string_view path) const;
+
+    // Возвращает tag самого верхнего слоя, содержащего path (напр. "workspace"), или пустую строку
+    std::string FindSourceLayerTag(std::string_view path) const;
+    bool IsFromLayer(std::string_view path, std::string_view layer_tag) const;
+    bool ExistsInLayer(std::string_view path, std::string_view layer_tag) const;
+    bool IsWorkspaceOverride(std::string_view path) const { return IsFromLayer(path, "workspace"); }
+
     std::optional<std::vector<std::byte>> ReadBytes(std::string_view path) const;
     std::optional<std::string> ReadText(std::string_view path) const;
 
