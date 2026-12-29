@@ -18,6 +18,7 @@ enum class DialogueActionType : std::uint8_t {
     SetDisposition,
     SetSkin,
     SetNode,
+    SetDialogue,
     FireTarget,
     GiveQ2Item,
     PlaySound,
@@ -41,7 +42,7 @@ struct DialogueAction {
 struct DialogueChoice {
     std::string text;
     std::string condition;
-    std::string next;
+    std::string next; // "node_id", "exit" или внешний переход "other_dialogue@node_id"
     std::vector<DialogueAction> actions;
 };
 
@@ -60,11 +61,19 @@ struct DialogueNode {
     bool has_editor_pos = false;
 };
 
+// Правило автоматического перенаправления при входе в диалог (например, ctx:in_combat -> vance/combat)
+struct DialogueRedirect {
+    std::string condition;
+    std::string dialogue_id;
+    std::string start_node; // Опционально: конкретный узел в целевом диалоге
+};
+
 struct DialogueAsset {
     std::string id;
     std::string default_speaker;
     std::string default_portrait;
     std::string start_node = "start";
+    std::vector<DialogueRedirect> redirects;
     std::unordered_map<std::string, DialogueNode> nodes;
 };
 
@@ -74,6 +83,8 @@ struct DialogueNpcEffect {
     int disposition = 0;
     bool has_skinnum = false;
     std::int32_t skinnum = 0;
+    bool has_dialogue_id = false;
+    std::string dialogue_id;
     bool has_next_node = false;
     std::string next_node;
     int squad_change = 0; // 0 = нет, +1 = join_squad, -1 = leave_squad

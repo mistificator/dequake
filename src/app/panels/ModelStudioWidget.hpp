@@ -5,6 +5,7 @@
 #include "models/Q3AnimConfig.hpp"
 #include "models/Q3SkinParser.hpp"
 #include "models/Q4AssemblyResolver.hpp"
+#include "models/WeaponCatalog.hpp"
 #include "panels/ActorBakePanel.hpp"
 #include "panels/ResourceBrowserWidget.hpp"
 #include "textures/TextureLoader.hpp"
@@ -91,6 +92,12 @@ private:
     void PopulateHeadVariantCombo(std::vector<HeadVariantOption> options, int initial_index = 0);
     void ClearHeadVariantCombo();
     void OnHeadVariantChanged(int combo_index);
+
+    void RefreshWeaponVariantList(bool auto_select_default = false, bool defer_ui_refresh = false);
+    void SyncWeaponComboSelection();
+    void ClearWeaponVariantCombo();
+    void OnWeaponVariantChanged(int combo_index);
+
     void OnSlotSkinChanged(ModelSlot slot, int combo_index);
     void OnClearSlot(ModelSlot slot);
     void OnTessellationLevelChanged(int level);
@@ -166,6 +173,8 @@ private:
     QWidget* head_variant_row_widget_ = nullptr;
     QComboBox* head_variant_combo_ = nullptr;
     std::vector<HeadVariantOption> head_variant_options_;
+    QComboBox* weapon_variant_combo_ = nullptr;
+    std::vector<models::WeaponAttachmentOption> weapon_variant_options_;
     QDoubleSpinBox* scale_spin_ = nullptr;
     QDoubleSpinBox* z_offset_spin_ = nullptr;
     QDoubleSpinBox* yaw_spin_ = nullptr;

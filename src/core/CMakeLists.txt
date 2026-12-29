@@ -147,6 +147,8 @@ add_library(dequake_core STATIC
     models/Md5Writer.cpp
     models/MeshSubdivider.hpp
     models/MeshSubdivider.cpp
+    models/WeaponCatalog.hpp
+    models/WeaponCatalog.cpp
     packaging/ModPackager.hpp
     packaging/ModPackager.cpp
 )

@@ -63,6 +63,7 @@ struct BanterZoneDirective {
     std::string npc_id;
     std::string text;
     std::string sound;
+    std::string set_dialogue;
     std::string set_node;
     std::string condition;
 };

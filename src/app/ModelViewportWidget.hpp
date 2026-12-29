@@ -29,7 +29,7 @@ enum class ModelSlot : std::size_t {
     Primary = 0, // Базовая модель (или lower.md3 в Quake III / body.mds в RTCW)
     Upper,       // Торс upper.md3 (крепится к tag_torso)
     Head,        // Голова head.md3 / head.mdc / Q4 head (крепится к tag_head / кости шеи)
-    Weapon,      // Оружие (крепится к tag_weapon / кости кисти)
+    Weapon,      // Оружие (крепится к tag_weapon / кости кисти либо синхронный Q2 VWeap)
     Count
 };
 
@@ -38,6 +38,7 @@ constexpr std::size_t kModelSlotCount = static_cast<std::size_t>(ModelSlot::Coun
 struct SlotAttachment {
     std::string joint_name;
     glm::vec3 local_offset{ 0.0f };
+    bool sync_with_primary = false;
 };
 
 struct SlotMaterialDiagnostic {
@@ -171,11 +172,12 @@ private:
 
     void RebuildSlotDisplayAsset(ModelSlot slot);
     void ReuploadAllSlotsToGpu();
+    void SyncWeaponWithPrimary() noexcept;
     void EvaluateAllPoses();
     void UpdateSlotTransforms();
-    void AutoAdjustFloorForPrimaryImpl();
     void TickFrame();
 
+    static bool IsSyncedVWeap(const SlotState& primary, const SlotState& weapon) noexcept;
     static std::optional<glm::mat4> FindAttachmentMatrix(
         const SlotState& parent_slot,
         std::string_view joint_or_tag_name);

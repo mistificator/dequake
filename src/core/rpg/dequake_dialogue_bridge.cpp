@@ -49,6 +49,8 @@ void FillCEffects(
         out.disposition = ne.disposition;
         out.has_skinnum = ne.has_skinnum ? 1 : 0;
         out.skinnum = ne.skinnum;
+        out.has_dialogue_id = ne.has_dialogue_id ? 1 : 0;
+        CopyTruncated(out.dialogue_id, sizeof(out.dialogue_id), ne.dialogue_id);
         out.has_next_node = ne.has_next_node ? 1 : 0;
         CopyTruncated(out.next_node, sizeof(out.next_node), ne.next_node);
         out.squad_change = ne.squad_change;

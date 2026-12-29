@@ -92,6 +92,7 @@ void ModelViewportWidget::EndBatchUpdate(bool reset_camera) {
         AutoAdjustFloorForPrimary();
     }
 
+    SyncWeaponWithPrimary();
     EvaluateAllPoses();
     UpdateSlotTransforms();
 
@@ -146,6 +147,7 @@ void ModelViewportWidget::SetSlotModel(
         AutoAdjustFloorForPrimary();
     }
 
+    SyncWeaponWithPrimary();
     EvaluateAllPoses();
     UpdateSlotTransforms();
 
@@ -165,6 +167,10 @@ void ModelViewportWidget::SetSlotModel(
 void ModelViewportWidget::SetSlotAttachment(ModelSlot slot, const SlotAttachment& attachment) {
     slots_[SlotIdx(slot)].attachment = attachment;
     if (!in_batch_update_) {
+        if (slot == ModelSlot::Weapon) {
+            SyncWeaponWithPrimary();
+            EvaluateAllPoses();
+        }
         UpdateSlotTransforms();
         update();
     }
@@ -331,6 +337,7 @@ void ModelViewportWidget::SetTessellationLevel(int level) {
         ReuploadAllSlotsToGpu();
         doneCurrent();
     }
+    SyncWeaponWithPrimary();
     EvaluateAllPoses();
     UpdateSlotTransforms();
     emit materialDiagnosticsUpdated();
@@ -366,6 +373,9 @@ void ModelViewportWidget::SetSlotClip(ModelSlot slot, int clip_index) {
     }
     st.clip_index = clip_index;
     st.time_sec = 0.0;
+    if (slot == ModelSlot::Primary) {
+        SyncWeaponWithPrimary();
+    }
     if (!in_batch_update_) {
         EvaluateAllPoses();
         UpdateSlotTransforms();
@@ -383,6 +393,7 @@ void ModelViewportWidget::SetPlaying(bool playing) {
 
 void ModelViewportWidget::SetLooping(bool loop) {
     looping_ = loop;
+    SyncWeaponWithPrimary();
     EvaluateAllPoses();
     UpdateSlotTransforms();
     emit playbackUpdated(CurrentPlaybackInfo());
@@ -410,6 +421,7 @@ void ModelViewportWidget::SeekTimeSec(double time_sec) {
         st.time_sec = (sdur > 0.0) ? std::fmod(primary.time_sec, sdur) : 0.0;
     }
 
+    SyncWeaponWithPrimary();
     EvaluateAllPoses();
     UpdateSlotTransforms();
     emit playbackUpdated(CurrentPlaybackInfo());
@@ -647,6 +659,7 @@ void ModelViewportWidget::initializeGL() {
 
     gl_initialized_ = true;
     ReuploadAllSlotsToGpu();
+    SyncWeaponWithPrimary();
     EvaluateAllPoses();
     UpdateSlotTransforms();
 
@@ -730,6 +743,75 @@ void ModelViewportWidget::ReuploadAllSlotsToGpu() {
     }
 }
 
+bool ModelViewportWidget::IsSyncedVWeap(const SlotState& primary, const SlotState& weapon) noexcept {
+    if (!primary.asset || !weapon.asset) {
+        return false;
+    }
+    if (weapon.attachment.sync_with_primary) {
+        return true;
+    }
+    // Автодетекция Quake II VWeap при ручном креплении через "+ Weapon" / ПКМ
+    if (primary.asset->format == models::ModelFormat::Md2 &&
+        weapon.asset->format == models::ModelFormat::Md2 &&
+        weapon.attachment.joint_name.empty()) {
+        return true;
+    }
+    return false;
+}
+
+void ModelViewportWidget::SyncWeaponWithPrimary() noexcept {
+    const auto& primary = slots_[SlotIdx(ModelSlot::Primary)];
+    auto& weapon = slots_[SlotIdx(ModelSlot::Weapon)];
+    if (!IsSyncedVWeap(primary, weapon)) {
+        return;
+    }
+
+    if (primary.clip_index < 0 ||
+        static_cast<std::size_t>(primary.clip_index) >= primary.asset->animations.size()) {
+        weapon.clip_index = -1;
+        weapon.time_sec = 0.0;
+        return;
+    }
+
+    const auto& pclip = primary.asset->animations[static_cast<std::size_t>(primary.clip_index)];
+    int matched = -1;
+
+    // 1. Поиск клипа по имени (stand, run, attack, crwalk...)
+    for (std::size_t i = 0; i < weapon.asset->animations.size(); ++i) {
+        if (util::EqualsIgnoreCase(weapon.asset->animations[i].name, pclip.name)) {
+            matched = static_cast<int>(i);
+            break;
+        }
+    }
+
+    // 2. Фоллбэк для морф-моделей Q2 с нестандартными именами кадров: по start_frame
+    if (matched < 0 && pclip.kind == models::AnimationKind::VertexMorph) {
+        for (std::size_t i = 0; i < weapon.asset->animations.size(); ++i) {
+            const auto& wclip = weapon.asset->animations[i];
+            if (wclip.kind == models::AnimationKind::VertexMorph &&
+                wclip.start_frame == pclip.start_frame) {
+                matched = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
+    // 3. Резерв: тот же индекс клипа в пределах диапазона
+    if (matched < 0 && !weapon.asset->animations.empty()) {
+        matched = std::min(primary.clip_index, static_cast<int>(weapon.asset->animations.size()) - 1);
+    }
+
+    weapon.clip_index = matched;
+    const double wdur = ClipDurationSec(*weapon.asset, weapon.clip_index);
+    if (wdur > 1e-5) {
+        weapon.time_sec = looping_
+                              ? std::fmod(primary.time_sec, wdur)
+                              : std::clamp(primary.time_sec, 0.0, wdur);
+    } else {
+        weapon.time_sec = 0.0;
+    }
+}
+
 void ModelViewportWidget::EvaluateAllPoses() {
     for (auto& st : slots_) {
         const auto& eval_asset = st.display_asset ? st.display_asset : st.asset;
@@ -737,6 +819,23 @@ void ModelViewportWidget::EvaluateAllPoses() {
             continue;
         }
         st.pose = render::ModelAnimator::Evaluate(*eval_asset, st.clip_index, st.time_sec, looping_);
+    }
+
+    // Жёсткая покадровая синхронизация Q2 VWeap (w_*.md2 / weapon.md2) по абсолютному кадру тела
+    const auto& primary = slots_[SlotIdx(ModelSlot::Primary)];
+    auto& weapon = slots_[SlotIdx(ModelSlot::Weapon)];
+    if (IsSyncedVWeap(primary, weapon)) {
+        const auto& p_eval = primary.display_asset ? primary.display_asset : primary.asset;
+        const auto& w_eval = weapon.display_asset ? weapon.display_asset : weapon.asset;
+        if (p_eval && w_eval && p_eval->HasMorphFrames() && w_eval->HasMorphFrames()) {
+            const std::size_t w_frames = w_eval->meshes[0].morph_frames.size();
+            if (primary.pose.morph_frame0 < w_frames && primary.pose.morph_frame1 < w_frames) {
+                weapon.pose.morph_frame0 = primary.pose.morph_frame0;
+                weapon.pose.morph_frame1 = primary.pose.morph_frame1;
+                weapon.pose.morph_blend = primary.pose.morph_blend;
+                weapon.pose.has_morph = primary.pose.has_morph;
+            }
+        }
     }
 }
 
@@ -824,17 +923,22 @@ void ModelViewportWidget::UpdateSlotTransforms() {
     }
 
     if (weapon.asset) {
-        const SlotState* parent = upper.asset ? &upper : (primary.asset ? &primary : nullptr);
-        if (!parent) {
-            weapon.world_transform = root;
-        } else {
-            const std::string_view target = weapon.attachment.joint_name.empty()
-            ? std::string_view("tag_weapon")
-            : std::string_view(weapon.attachment.joint_name);
-            const auto attach = FindAttachmentMatrix(*parent, target);
+        if (IsSyncedVWeap(primary, weapon)) {
             const glm::mat4 off = glm::translate(glm::mat4(1.0f), weapon.attachment.local_offset);
-            weapon.world_transform = attach ? (parent->world_transform * (*attach) * off)
-                                            : (parent->world_transform * off);
+            weapon.world_transform = primary.world_transform * off;
+        } else {
+            const SlotState* parent = upper.asset ? &upper : (primary.asset ? &primary : nullptr);
+            if (!parent) {
+                weapon.world_transform = root;
+            } else {
+                const std::string_view target = weapon.attachment.joint_name.empty()
+                ? std::string_view("tag_weapon")
+                : std::string_view(weapon.attachment.joint_name);
+                const auto attach = FindAttachmentMatrix(*parent, target);
+                const glm::mat4 off = glm::translate(glm::mat4(1.0f), weapon.attachment.local_offset);
+                weapon.world_transform = attach ? (parent->world_transform * (*attach) * off)
+                                                : (parent->world_transform * off);
+            }
         }
     }
 }
@@ -863,7 +967,15 @@ void ModelViewportWidget::TickFrame() {
     bool any_animated = false;
     if (playing_) {
         const double step = static_cast<double>(dt) * static_cast<double>(playback_speed_);
-        for (auto& st : slots_) {
+        const bool synced_wep = IsSyncedVWeap(
+            slots_[SlotIdx(ModelSlot::Primary)],
+            slots_[SlotIdx(ModelSlot::Weapon)]);
+
+        for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+            if (synced_wep && i == SlotIdx(ModelSlot::Weapon)) {
+                continue;
+            }
+            auto& st = slots_[i];
             if (!st.asset || st.clip_index < 0) {
                 continue;
             }
@@ -883,6 +995,9 @@ void ModelViewportWidget::TickFrame() {
         }
 
         if (any_animated) {
+            if (synced_wep) {
+                SyncWeaponWithPrimary();
+            }
             EvaluateAllPoses();
             UpdateSlotTransforms();
             emit playbackUpdated(CurrentPlaybackInfo());

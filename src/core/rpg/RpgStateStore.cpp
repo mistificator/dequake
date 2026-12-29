@@ -1,6 +1,7 @@
 #include "rpg/RpgStateStore.hpp"
 #include "patches/PatchKeys.h"
 #include "util/ParseUtil.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -142,8 +143,21 @@ private:
         if (lower == "false")        { out_num = 0; return true; }
         if (lower == "hero_created") { out_num = store_.IsHeroCreated() ? 1 : 0; return true; }
 
+        if (lower.starts_with("ctx:")) {
+            out_num = store_.GetContextFlag(lower.substr(4U)) ? 1 : 0;
+            return true;
+        }
+        if (lower.starts_with("map:")) {
+            out_num = (store_.CurrentMap() == lower.substr(4U)) ? 1 : 0;
+            return true;
+        }
         if (lower.starts_with("flag:")) {
-            out_num = store_.GetFlag(lower.substr(5U)) ? 1 : 0;
+            const std::string_view key = std::string_view(lower).substr(5U);
+            bool val = store_.GetFlag(key) || store_.GetContextFlag(key);
+            if (!val && key.starts_with("ctx_")) {
+                val = store_.GetContextFlag(key.substr(4U));
+            }
+            out_num = val ? 1 : 0;
             return true;
         }
         if (lower.starts_with("var:")) {
@@ -195,7 +209,7 @@ private:
         }
 
         out_str = lower;
-        out_num = store_.GetFlag(lower) ? 1 : 0;
+        out_num = (store_.GetFlag(lower) || store_.GetContextFlag(lower)) ? 1 : 0;
         return false;
     }
 
@@ -263,6 +277,7 @@ RpgStateStore& RpgStateStore::Global() {
 void RpgStateStore::ResetCampaign() {
     hero_ = RpgHeroProfile{};
     squad_members_.clear();
+    context_flags_.clear();
     flags_.clear();
     vars_.clear();
     inventory_.clear();
@@ -273,6 +288,7 @@ void RpgStateStore::ResetCampaign() {
 }
 
 void RpgStateStore::ResetLevel() {
+    context_flags_.clear();
     level_snapshots_.clear();
 }
 
@@ -421,6 +437,21 @@ void RpgStateStore::SetSquadOrder(std::string_view npc_id, RpgSquadOrder order) 
     }
 }
 
+void RpgStateStore::SetContextFlag(std::string_view name, bool value) {
+    const std::string k = NormalizeKey(name);
+    if (!k.empty()) context_flags_[k] = value;
+}
+
+bool RpgStateStore::GetContextFlag(std::string_view name) const noexcept {
+    const std::string k = NormalizeKey(name);
+    if (const auto it = context_flags_.find(k); it != context_flags_.end()) return it->second;
+    return false;
+}
+
+void RpgStateStore::ClearContextFlags() noexcept {
+    context_flags_.clear();
+}
+
 void RpgStateStore::SetFlag(std::string_view name, bool value) {
     const std::string k = NormalizeKey(name);
     if (!k.empty()) flags_[k] = value;
@@ -535,6 +566,22 @@ void RpgStateStore::SetNpcSkinnum(std::string_view npc_id, std::int32_t skinnum)
     st.has_skinnum = true;
 }
 
+void RpgStateStore::SetNpcDialogue(
+    std::string_view npc_id,
+    std::string_view dialogue_id,
+    std::string_view node_id) {
+    if (npc_id.empty()) return;
+    const std::string norm_dlg = util::NormalizeVirtualPath(util::TrimAscii(dialogue_id));
+    const std::string norm_node = NormalizeKey(node_id);
+    auto& st = GetOrCreateNpc(npc_id);
+    st.dialogue_id = norm_dlg;
+    st.dialogue_node = norm_node;
+    if (auto* sq = FindSquadMemberMut(npc_id)) {
+        sq->dialogue_id = norm_dlg;
+        sq->dialogue_node = norm_node;
+    }
+}
+
 void RpgStateStore::SetNpcDialogueNode(std::string_view npc_id, std::string_view node_id) {
     if (npc_id.empty()) return;
     const std::string norm = NormalizeKey(node_id);
@@ -627,6 +674,7 @@ std::string RpgStateStore::SerializeCampaignJson() const {
             { "provoked", n.provoked },
             { "skinnum", n.skinnum },
             { "has_skinnum", n.has_skinnum },
+            { "dialogue_id", n.dialogue_id },
             { "dialogue_node", n.dialogue_node }
         };
     }
@@ -663,7 +711,7 @@ bool RpgStateStore::DeserializeCampaignJson(std::string_view json_text) {
             m.custom_model = item.value("custom_model", std::string{});
             m.model2 = item.value("model2", std::string{});
             m.skinnum = item.value("skinnum", 0);
-            m.dialogue_id = item.value("dialogue_id", std::string{});
+            m.dialogue_id = util::NormalizeVirtualPath(item.value("dialogue_id", std::string{}));
             m.dialogue_node = item.value("dialogue_node", std::string{});
             m.ai_flags = item.value("ai_flags", 0);
             m.health = item.value("health", 100);
@@ -719,6 +767,7 @@ bool RpgStateStore::DeserializeCampaignJson(std::string_view json_text) {
             n.provoked = nj.value("provoked", false);
             n.skinnum = nj.value("skinnum", 0);
             n.has_skinnum = nj.value("has_skinnum", false);
+            n.dialogue_id = util::NormalizeVirtualPath(nj.value("dialogue_id", std::string{}));
             n.dialogue_node = nj.value("dialogue_node", std::string{});
             named_npcs_[n.npc_id] = std::move(n);
         }
@@ -813,7 +862,7 @@ bool RpgStateStore::DeserializeLevelJson(std::string_view json_text) {
             s.edict_num = item.value("edict_num", 0);
             if (s.edict_num <= 0) continue;
             s.npc_id = item.value("npc_id", std::string{});
-            s.dialogue_id = item.value("dialogue_id", std::string{});
+            s.dialogue_id = util::NormalizeVirtualPath(item.value("dialogue_id", std::string{}));
             s.dialogue_node = item.value("dialogue_node", std::string{});
             s.disposition = item.value("disposition", DEQUAKE_DISP_DEFAULT);
             s.immortal = item.value("immortal", false);

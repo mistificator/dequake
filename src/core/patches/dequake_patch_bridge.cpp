@@ -162,6 +162,7 @@ int dequake_patch_entities(
                     dequake::util::CopyTruncated(dst.npc_id, sizeof(dst.npc_id), src.npc_id);
                     dequake::util::CopyTruncated(dst.text, sizeof(dst.text), src.text);
                     dequake::util::CopyTruncated(dst.sound, sizeof(dst.sound), src.sound);
+                    dequake::util::CopyTruncated(dst.set_dialogue, sizeof(dst.set_dialogue), src.set_dialogue);
                     dequake::util::CopyTruncated(dst.set_node, sizeof(dst.set_node), src.set_node);
                     dequake::util::CopyTruncated(dst.condition, sizeof(dst.condition), src.condition);
                 }

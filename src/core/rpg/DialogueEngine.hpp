@@ -20,6 +20,7 @@ struct DialogueSession {
     int panel_height = 112;
     std::int32_t npc_edict_num = 0;
     std::string npc_id;
+    std::vector<std::filesystem::path> search_dirs;
     DialogueAsset asset;
     std::string current_node_id;
     int selected_choice = 0;
@@ -32,8 +33,15 @@ class DialogueEngine {
 public:
     static constexpr std::size_t kMaxSafeLayoutBytes = 980U;
     static constexpr std::size_t kDialogueMaxLines = 5U;
+    static constexpr int kMaxRedirectDepth = 4;
 
     static std::string_view ActionTypeName(DialogueActionType type) noexcept;
+
+    // Разбирает внешний переход вида "other_dialogue@node_id" (или "other_dialogue@")
+    static bool ParseExternalTarget(
+        std::string_view next_expr,
+        std::string& out_dialogue_id,
+        std::string& out_node_id);
 
     static std::filesystem::path FindDialogueFile(
         std::string_view dialogue_id,
@@ -76,7 +84,8 @@ public:
         std::int32_t npc_edict_num,
         std::string_view npc_id,
         RpgStateStore& store,
-        DialogueExecutionEffects& out_effects);
+        DialogueExecutionEffects& out_effects,
+        std::vector<std::filesystem::path> search_dirs = {});
 
     static bool MoveSelection(
         DialogueSession& session,

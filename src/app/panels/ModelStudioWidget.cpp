@@ -38,7 +38,7 @@ const char* SlotDisplayName(ModelSlot s) noexcept {
     case ModelSlot::Primary: return "Primary / Lower";
     case ModelSlot::Upper:   return "Upper (tag_torso)";
     case ModelSlot::Head:    return "Head (tag_head)";
-    case ModelSlot::Weapon:  return "Weapon (tag_weapon)";
+    case ModelSlot::Weapon:  return "Weapon (tag_weapon / VWeap)";
     case ModelSlot::Count:
     default:                 return "Slot";
     }
@@ -147,7 +147,7 @@ void ModelStudioWidget::BuildUi() {
     auto_assemble_check_ = new QCheckBox("Auto-Assemble", model_browser_);
     auto_assemble_check_->setChecked(true);
     auto_assemble_check_->setToolTip(
-        "Automatically assemble Q3 (lower+upper+head), Q4 (body+def_head) and RTCW (body.mds+head.mdc)");
+        "Automatically assemble Q2 (body+VWeap), Q3 (lower+upper+head), Q4 (body+def_head) and RTCW (body.mds+head.mdc)");
     model_browser_->AddCountBarWidget(auto_assemble_check_);
 
     left_layout->addWidget(model_browser_, 1);
@@ -236,7 +236,7 @@ void ModelStudioWidget::BuildUi() {
     info_layout->addWidget(model_stats_label_);
     asm_layout->addWidget(info_group);
 
-    auto* slots_group = new QGroupBox("Assembly Slots & Skins (Q3 / Q4 / RTCW)", asm_widget);
+    auto* slots_group = new QGroupBox("Assembly Slots & Skins (Q2 / Q3 / Q4 / RTCW)", asm_widget);
     auto* slots_layout = new QVBoxLayout(slots_group);
     slots_layout->setSpacing(6);
 
@@ -257,6 +257,16 @@ void ModelStudioWidget::BuildUi() {
         slot_ui_[i].clear_button->setEnabled(false);
         top_row->addWidget(slot_ui_[i].clear_button);
         s_layout->addLayout(top_row);
+
+        if (slot == ModelSlot::Weapon) {
+            auto* wep_row = new QHBoxLayout();
+            wep_row->addWidget(new QLabel("Weapon:", slot_box));
+            weapon_variant_combo_ = new QComboBox(slot_box);
+            weapon_variant_combo_->setEnabled(false);
+            weapon_variant_combo_->addItem("<None>", -1);
+            wep_row->addWidget(weapon_variant_combo_, 1);
+            s_layout->addLayout(wep_row);
+        }
 
         auto* skin_row = new QHBoxLayout();
         skin_row->addWidget(new QLabel("Skin:", slot_box));
@@ -553,6 +563,8 @@ void ModelStudioWidget::BuildUi() {
 
     connect(head_variant_combo_, &QComboBox::currentIndexChanged,
             this, &ModelStudioWidget::OnHeadVariantChanged);
+    connect(weapon_variant_combo_, &QComboBox::currentIndexChanged,
+            this, &ModelStudioWidget::OnWeaponVariantChanged);
 
     // Таймлайн
     connect(play_pause_btn_, &QPushButton::clicked, this, [this]() {
@@ -647,6 +659,7 @@ void ModelStudioWidget::SetVfs(
     tex_loader_cache_.clear();
     q4_resolver_cache_.clear();
     ClearHeadVariantCombo();
+    ClearWeaponVariantCombo();
 
     if (tess_toolbar_combo_) {
         QSignalBlocker b(tess_toolbar_combo_);
@@ -850,7 +863,8 @@ void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
     viewport_->SetModelYawOffset(0.0f);
     viewport_->ResetPreviewColorGrade();
 
-    if (auto_assemble_check_ && auto_assemble_check_->isChecked()) {
+    const bool auto_asm = auto_assemble_check_ && auto_assemble_check_->isChecked();
+    if (auto_asm) {
         if (models::RtcwAssemblyResolver::IsRtcwCharacterPath(*vfs_, virtual_path)) {
             AutoAssembleRtcwFrom(virtual_path);
             return;
@@ -875,10 +889,22 @@ void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
     }
 
     ClearHeadVariantCombo();
-    viewport_->ClearAllSlots();
+    ClearWeaponVariantCombo();
     markers_.clear();
     RebuildMarkersTable();
-    LoadModelIntoSlot(ModelSlot::Primary, virtual_path, true);
+
+    viewport_->BeginBatchUpdate();
+    viewport_->ClearAllSlots();
+    const bool primary_ok = LoadModelIntoSlot(ModelSlot::Primary, virtual_path, false, {}, true);
+    if (primary_ok) {
+        RefreshWeaponVariantList(auto_asm, true);
+    }
+    viewport_->EndBatchUpdate(true);
+
+    RefreshSlotInfoUi();
+    RefreshAnimationControls();
+    RefreshExternalMd5List();
+    SyncBakePanel(true);
 }
 
 bool ModelStudioWidget::LoadModelIntoSlot(
@@ -929,6 +955,11 @@ bool ModelStudioWidget::LoadModelIntoSlot(
         }
 
         if (!defer_ui_refresh) {
+            if (slot == ModelSlot::Primary || slot == ModelSlot::Upper) {
+                RefreshWeaponVariantList(false, false);
+            } else if (slot == ModelSlot::Weapon) {
+                SyncWeaponComboSelection();
+            }
             RefreshSlotInfoUi();
             RefreshAnimationControls();
             if (slot == ModelSlot::Primary) {
@@ -964,6 +995,7 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
     const bool has_head = vfs_->Exists(head_path);
 
     ClearHeadVariantCombo();
+    ClearWeaponVariantCombo();
     markers_.clear();
     RebuildMarkersTable();
 
@@ -983,6 +1015,7 @@ void ModelStudioWidget::AutoAssembleQ3From(const std::string& virtual_path) {
         LoadModelIntoSlot(ModelSlot::Primary, virtual_path, false, {}, true);
     }
 
+    RefreshWeaponVariantList(false, true);
     viewport_->EndBatchUpdate(true);
 
     RefreshSlotInfoUi();
@@ -1020,6 +1053,7 @@ void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
     }
 
     ClearHeadVariantCombo();
+    ClearWeaponVariantCombo();
     markers_.clear();
     RebuildMarkersTable();
 
@@ -1040,12 +1074,16 @@ void ModelStudioWidget::AutoAssembleQ4From(const std::string& virtual_path) {
                             ? std::string(util::FileName(h.head_mesh_path))
                             : (h.entity_def_name + " (" + std::string(util::FileName(h.head_mesh_path)) + ")");
             opt.mesh_path = h.head_mesh_path;
-            opt.attachment = SlotAttachment{ h.head_joint, h.head_offset };
+            opt.attachment = SlotAttachment{ h.head_joint, h.head_offset, false };
             options.push_back(std::move(opt));
         }
 
         LoadModelIntoSlot(ModelSlot::Head, options[0].mesh_path, false, options[0].attachment, true);
         PopulateHeadVariantCombo(std::move(options), 0);
+    }
+
+    if (body_ok) {
+        RefreshWeaponVariantList(true, true);
     }
 
     viewport_->EndBatchUpdate(true);
@@ -1069,6 +1107,7 @@ void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
     const auto plan = models::RtcwAssemblyResolver::ResolveFrom(*vfs_, virtual_path);
     if (!plan) {
         ClearHeadVariantCombo();
+        ClearWeaponVariantCombo();
         viewport_->ClearAllSlots();
         markers_.clear();
         RebuildMarkersTable();
@@ -1077,6 +1116,7 @@ void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
     }
 
     ClearHeadVariantCombo();
+    ClearWeaponVariantCombo();
     markers_.clear();
     RebuildMarkersTable();
 
@@ -1097,7 +1137,7 @@ void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
                 HeadVariantOption opt;
                 opt.label = h.label;
                 opt.mesh_path = h.head_mesh_path;
-                opt.attachment = SlotAttachment{ h.attach_tag, h.head_offset };
+                opt.attachment = SlotAttachment{ h.attach_tag, h.head_offset, false };
                 options.push_back(std::move(opt));
             }
 
@@ -1105,6 +1145,10 @@ void ModelStudioWidget::AutoAssembleRtcwFrom(const std::string& virtual_path) {
                 ModelSlot::Head, options[0].mesh_path, false, options[0].attachment, true);
             PopulateHeadVariantCombo(std::move(options), 0);
         }
+    }
+
+    if (body_ok) {
+        RefreshWeaponVariantList(false, true);
     }
 
     int idle_clip = -1;
@@ -1179,6 +1223,104 @@ void ModelStudioWidget::OnHeadVariantChanged(int combo_index) {
     LoadModelIntoSlot(ModelSlot::Head, opt.mesh_path, false, opt.attachment, false);
 }
 
+void ModelStudioWidget::RefreshWeaponVariantList(bool auto_select_default, bool defer_ui_refresh) {
+    if (!vfs_ || !weapon_variant_combo_) {
+        ClearWeaponVariantCombo();
+        return;
+    }
+
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        ClearWeaponVariantCombo();
+        return;
+    }
+
+    const auto upper = viewport_->SlotAsset(ModelSlot::Upper);
+    weapon_variant_options_ = models::WeaponCatalog::FindWeaponsForModel(*vfs_, *primary, upper.get());
+
+    {
+        QSignalBlocker blocker(weapon_variant_combo_);
+        weapon_variant_combo_->clear();
+        weapon_variant_combo_->addItem(
+            weapon_variant_options_.empty() ? "<No compatible weapons>" : "<None>",
+            -1);
+        for (std::size_t i = 0; i < weapon_variant_options_.size(); ++i) {
+            weapon_variant_combo_->addItem(
+                QString::fromStdString(weapon_variant_options_[i].label),
+                static_cast<int>(i));
+        }
+        weapon_variant_combo_->setEnabled(!weapon_variant_options_.empty());
+    }
+
+    if (auto_select_default && !viewport_->SlotAsset(ModelSlot::Weapon)) {
+        const int def_idx = models::WeaponCatalog::PickDefaultWeaponIndex(*primary, weapon_variant_options_);
+        if (def_idx >= 0 && static_cast<std::size_t>(def_idx) < weapon_variant_options_.size()) {
+            const auto& opt = weapon_variant_options_[static_cast<std::size_t>(def_idx)];
+            const SlotAttachment att{ opt.attach_joint, glm::vec3(0.0f), opt.sync_with_primary };
+            LoadModelIntoSlot(ModelSlot::Weapon, opt.mesh_path, false, att, defer_ui_refresh);
+        }
+    }
+
+    SyncWeaponComboSelection();
+}
+
+void ModelStudioWidget::SyncWeaponComboSelection() {
+    if (!weapon_variant_combo_) {
+        return;
+    }
+
+    QSignalBlocker blocker(weapon_variant_combo_);
+    const auto wep = viewport_->SlotAsset(ModelSlot::Weapon);
+    if (!wep) {
+        weapon_variant_combo_->setCurrentIndex(0);
+        return;
+    }
+
+    const std::string cur_path = util::NormalizeVirtualPath(wep->source_virtual_path);
+    for (std::size_t i = 0; i < weapon_variant_options_.size(); ++i) {
+        if (util::EqualsIgnoreCase(weapon_variant_options_[i].mesh_path, cur_path)) {
+            const int cidx = weapon_variant_combo_->findData(static_cast<int>(i));
+            if (cidx >= 0) {
+                weapon_variant_combo_->setCurrentIndex(cidx);
+                return;
+            }
+        }
+    }
+
+    // Если оружие прикреплено вручную из произвольной папки — оставляем список рабочим
+    weapon_variant_combo_->setCurrentIndex(0);
+}
+
+void ModelStudioWidget::ClearWeaponVariantCombo() {
+    weapon_variant_options_.clear();
+    if (weapon_variant_combo_) {
+        QSignalBlocker blocker(weapon_variant_combo_);
+        weapon_variant_combo_->clear();
+        weapon_variant_combo_->addItem("<None>", -1);
+        weapon_variant_combo_->setEnabled(false);
+    }
+}
+
+void ModelStudioWidget::OnWeaponVariantChanged(int combo_index) {
+    if (!weapon_variant_combo_ || combo_index < 0) {
+        return;
+    }
+    const int opt_idx = weapon_variant_combo_->itemData(combo_index).toInt();
+    if (opt_idx < 0) {
+        if (viewport_->SlotAsset(ModelSlot::Weapon)) {
+            OnClearSlot(ModelSlot::Weapon);
+        }
+        return;
+    }
+    if (static_cast<std::size_t>(opt_idx) >= weapon_variant_options_.size()) {
+        return;
+    }
+
+    const auto& opt = weapon_variant_options_[static_cast<std::size_t>(opt_idx)];
+    const SlotAttachment att{ opt.attach_joint, glm::vec3(0.0f), opt.sync_with_primary };
+    LoadModelIntoSlot(ModelSlot::Weapon, opt.mesh_path, false, att, false);
+}
+
 void ModelStudioWidget::OnSlotSkinChanged(ModelSlot slot, int combo_index) {
     if (!vfs_) {
         return;
@@ -1213,6 +1355,11 @@ void ModelStudioWidget::OnClearSlot(ModelSlot slot) {
     }
     if (slot == ModelSlot::Primary || slot == ModelSlot::Head) {
         ClearHeadVariantCombo();
+    }
+    if (slot == ModelSlot::Primary) {
+        ClearWeaponVariantCombo();
+    } else if (slot == ModelSlot::Weapon) {
+        SyncWeaponComboSelection();
     }
     RefreshSlotInfoUi();
     RefreshAnimationControls();

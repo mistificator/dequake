@@ -56,6 +56,7 @@ private:
     QLineEdit* zone_npc_edit_ = nullptr;
     QLineEdit* zone_text_edit_ = nullptr;
     QLineEdit* zone_sound_edit_ = nullptr;
+    QLineEdit* zone_set_dialogue_edit_ = nullptr;
     QLineEdit* zone_set_node_edit_ = nullptr;
     QPushButton* zone_apply_btn_ = nullptr;
     QPushButton* zone_clear_btn_ = nullptr;

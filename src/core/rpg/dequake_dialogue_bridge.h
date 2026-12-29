@@ -18,6 +18,8 @@ typedef struct DequakeDialogueNpcEffect {
     int disposition;
     int has_skinnum;
     int32_t skinnum;
+    int has_dialogue_id;
+    char dialogue_id[64];
     int has_next_node;
     char next_node[64];
     int squad_change;       /* 0 = нет, +1 = join_squad, -1 = leave_squad */

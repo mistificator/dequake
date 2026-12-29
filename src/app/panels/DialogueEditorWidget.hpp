@@ -78,6 +78,7 @@ private:
     void OnReloadDialogue();
     void OnOpenExternalJson(const std::string& explicit_entry_id = {});
     void OnPlaytestDialogue();
+    void OnEditRedirects();
 
     void OnAddNode();
     void OnRenameNode();
@@ -88,6 +89,7 @@ private:
     const DialogueEntry* FindEntryById(std::string_view id) const noexcept;
     std::string CurrentFileStemId() const;
     std::filesystem::path ResolveDiskPathForId(std::string_view id) const;
+    std::vector<std::filesystem::path> CollectDialogueSearchDirs() const;
     const rpg::DialogueNode* CurrentNode() const noexcept;
 
     std::filesystem::path WorkspaceRootDir() const;
@@ -124,6 +126,7 @@ private:
     QLineEdit* default_speaker_edit_ = nullptr;
     QComboBox* default_portrait_combo_ = nullptr;
     QComboBox* start_node_combo_ = nullptr;
+    QPushButton* redirects_btn_ = nullptr;
     QLabel* portrait_preview_label_ = nullptr;
 
     QTabWidget* nodes_view_tabs_ = nullptr;

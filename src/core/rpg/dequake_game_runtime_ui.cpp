@@ -4,6 +4,7 @@
 #include "rpg/RpgStateStore.hpp"
 #include "util/MathUtil.hpp"
 #include "util/ParseUtil.hpp"
+#include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
 #include <algorithm>
@@ -20,6 +21,7 @@ using util::AnglesToForward;
 using util::CopyTruncated;
 using util::EqualsIgnoreCase;
 using util::Length3D;
+using util::NormalizeVirtualPath;
 using util::ParseInt;
 using util::SafeView;
 using util::ToLowerAscii;
@@ -120,6 +122,7 @@ void CloseAllModalsForPlayer(int player_idx) {
         dequake_dlg_close(player_idx - 1);
     }
     ui->journal_open = false;
+    rpg::RpgStateStore::Global().ClearContextFlags();
 
     if (s.ops.clear_layout) s.ops.clear_layout(player_idx);
     if (s.ops.restore_player_overlay) s.ops.restore_player_overlay(player_idx, ui->holstered ? 1 : 0);
@@ -207,8 +210,25 @@ void ApplyDialogueEffects(int player_idx, int npc_idx, const DequakeDialogueEffe
                 }
             }
         }
+        if (ne.has_dialogue_id) {
+            const std::string norm_dlg = NormalizeVirtualPath(ne.dialogue_id);
+            CopyTruncated(slot.dialogue_id, sizeof(slot.dialogue_id), norm_dlg);
+            if (!ne.has_next_node) {
+                slot.dialogue_node[0] = '\0';
+            }
+            if (auto* sq = rpg::RpgStateStore::Global().FindSquadMemberMut(slot.npc_id)) {
+                sq->dialogue_id = norm_dlg;
+                if (!ne.has_next_node) {
+                    sq->dialogue_node.clear();
+                }
+            }
+            RefreshNpcDisplayName(slot);
+        }
         if (ne.has_next_node) {
             CopyTruncated(slot.dialogue_node, sizeof(slot.dialogue_node), ne.next_node);
+            if (auto* sq = rpg::RpgStateStore::Global().FindSquadMemberMut(slot.npc_id)) {
+                sq->dialogue_node = ToLowerTrimmed(ne.next_node);
+            }
             RefreshNpcDisplayName(slot);
         }
         if (ne.squad_change > 0) {
@@ -259,8 +279,22 @@ bool OpenDialogueWithNpc(int player_idx, int npc_idx, const char* override_dialo
     }
     if (!dlg_id || dlg_id[0] == '\0') return false;
 
+    auto& store = rpg::RpgStateStore::Global();
+    store.ClearContextFlags();
+    const bool in_combat = s.ops.has_hostiles_nearby &&
+                           (s.ops.has_hostiles_nearby(npc_idx > 0 ? npc_idx : player_idx, 768.0f) != 0);
+    store.SetContextFlag("in_combat", in_combat);
+    if (npc_idx > 0 && static_cast<std::size_t>(npc_idx) < s.npc_slots.size()) {
+        const auto& sl = s.npc_slots[static_cast<std::size_t>(npc_idx)];
+        store.SetContextFlag("in_squad", sl.ai.in_squad);
+        const bool low_hp = sl.ai_initialized && (sl.ai.max_hp > 0) &&
+                            (sl.ai.real_hp * 2 < sl.ai.max_hp);
+        store.SetContextFlag("npc_low_hp", low_hp);
+    }
+
     DequakeDialogueEffects eff{};
     if (!dequake_dlg_open(player_idx - 1, dlg_id, start_node, npc_idx, npc_id, raw_dirs, dir_count, &eff)) {
+        store.ClearContextFlags();
         return false;
     }
 
@@ -735,7 +769,6 @@ void dequake_rt_on_client_begin(int player_idx) {
     if (!ValidPlayerIdx(player_idx)) return;
     auto& store = dequake::rpg::RpgStateStore::Global();
 
-    // Мягкий старт без всплывающего окна: подхватываем ник и скин игрока из Quake II
     if (!store.IsHeroCreated() && player_idx == 1) {
         char nick[48]{};
         char skin[96]{};
@@ -829,7 +862,6 @@ int dequake_rt_on_client_command(int player_idx) {
     const std::string cmd = ToLowerTrimmed(SafeView(s.ops.argv(0)));
     if (cmd.empty()) return 0;
 
-    // Консольные команды доступны всегда
     if (cmd == "dq_ai") {
         const std::string arg1 = (s.ops.argc && s.ops.argc() > 1)
         ? ToLowerTrimmed(SafeView(s.ops.argv(1)))

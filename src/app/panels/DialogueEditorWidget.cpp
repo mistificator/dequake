@@ -127,12 +127,201 @@ std::string LeafNameOf(std::string_view rel_id) {
     return (slash == std::string_view::npos) ? std::string(rel_id) : std::string(rel_id.substr(slash + 1U));
 }
 
+QString SummarizeRedirect(const rpg::DialogueRedirect& r) {
+    const QString cond = r.condition.empty()
+    ? QString("always")
+    : QString::fromStdString(r.condition);
+    QString target = r.dialogue_id.empty()
+                         ? QString("(empty)")
+                         : QString::fromStdString(r.dialogue_id);
+    if (!r.start_node.empty()) {
+        target += "@" + QString::fromStdString(r.start_node);
+    }
+    return QString("if %1  ->  %2").arg(cond, target);
+}
+
+bool EditRedirectsDialog(
+    QWidget* parent,
+    const QString& dialogue_id,
+    const std::vector<std::string>& available_dialogues,
+    std::vector<rpg::DialogueRedirect>& in_out_redirects) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QString("Entry Redirects — %1").arg(dialogue_id));
+    dlg.resize(680, 420);
+
+    std::vector<rpg::DialogueRedirect> working = in_out_redirects;
+    bool syncing = false;
+
+    auto* root = new QVBoxLayout(&dlg);
+    auto* hint = new QLabel(
+        "Evaluated top-to-bottom when talking to this NPC. First matching rule opens target dialogue.\n"
+        "Examples: ctx:in_combat  |  !flag:met_vance  |  map:base2 && ctx:in_squad  |  ctx:npc_low_hp",
+        &dlg);
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: #94a3b8; font-size: 11px;");
+    root->addWidget(hint);
+
+    auto* split = new QSplitter(Qt::Horizontal, &dlg);
+    root->addWidget(split, 1);
+
+    auto* left = new QWidget(split);
+    auto* left_lay = new QVBoxLayout(left);
+    left_lay->setContentsMargins(0, 0, 0, 0);
+
+    auto* list = new QListWidget(left);
+    left_lay->addWidget(list, 1);
+
+    auto* list_btns = new QHBoxLayout();
+    auto* add_btn = new QPushButton("+ Add", left);
+    auto* del_btn = new QPushButton("Del", left);
+    auto* up_btn  = new QPushButton("Up", left);
+    auto* dn_btn  = new QPushButton("Dn", left);
+    list_btns->addWidget(add_btn);
+    list_btns->addWidget(del_btn);
+    list_btns->addWidget(up_btn);
+    list_btns->addWidget(dn_btn);
+    left_lay->addLayout(list_btns);
+
+    auto* right = new QGroupBox("Redirect Rule Details", split);
+    auto* form = new QFormLayout(right);
+    form->setSpacing(6);
+
+    auto* cond_combo = new QComboBox(right);
+    cond_combo->setEditable(true);
+    cond_combo->setInsertPolicy(QComboBox::NoInsert);
+    cond_combo->addItems({
+        "ctx:in_combat",
+        "!flag:met_npc",
+        "ctx:in_squad",
+        "ctx:npc_low_hp",
+        "map:base1",
+        ""
+    });
+    cond_combo->lineEdit()->setPlaceholderText("Condition (empty = always redirect)");
+    form->addRow("Condition:", cond_combo);
+
+    auto* target_combo = new QComboBox(right);
+    target_combo->setEditable(true);
+    target_combo->setInsertPolicy(QComboBox::NoInsert);
+    for (const auto& did : available_dialogues) {
+        if (!util::EqualsIgnoreCase(did, dialogue_id.toStdString())) {
+            target_combo->addItem(QString::fromStdString(did));
+        }
+    }
+    target_combo->lineEdit()->setPlaceholderText("e.g. vance/combat");
+    form->addRow("Target Dialogue:", target_combo);
+
+    auto* node_edit = new QLineEdit(right);
+    node_edit->setPlaceholderText("Optional start node (empty = default start_node)");
+    form->addRow("Start Node (opt):", node_edit);
+
+    split->setStretchFactor(0, 2);
+    split->setStretchFactor(1, 3);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    root->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    auto rebuild_list = [&](int select_row) {
+        QSignalBlocker lb(list);
+        list->clear();
+        for (const auto& r : working) {
+            list->addItem(SummarizeRedirect(r));
+        }
+        if (select_row >= 0 && select_row < static_cast<int>(working.size())) {
+            list->setCurrentRow(select_row);
+        } else if (!working.empty()) {
+            list->setCurrentRow(0);
+        }
+    };
+
+    auto load_selected = [&]() {
+        const int r = list->currentRow();
+        const bool valid = (r >= 0 && r < static_cast<int>(working.size()));
+        right->setEnabled(valid);
+        if (!valid) return;
+
+        syncing = true;
+        const auto& red = working[static_cast<std::size_t>(r)];
+        cond_combo->setCurrentText(QString::fromStdString(red.condition));
+        target_combo->setCurrentText(QString::fromStdString(red.dialogue_id));
+        node_edit->setText(QString::fromStdString(red.start_node));
+        syncing = false;
+    };
+
+    auto save_selected = [&]() {
+        if (syncing) return;
+        const int r = list->currentRow();
+        if (r < 0 || r >= static_cast<int>(working.size())) return;
+        auto& red = working[static_cast<std::size_t>(r)];
+        red.condition = cond_combo->currentText().trimmed().toStdString();
+        red.dialogue_id = util::NormalizeVirtualPath(target_combo->currentText().trimmed().toStdString());
+        red.start_node = util::ToLowerTrimmed(node_edit->text().toStdString());
+        if (QListWidgetItem* it = list->item(r)) {
+            it->setText(SummarizeRedirect(red));
+        }
+    };
+
+    QObject::connect(list, &QListWidget::currentRowChanged, &dlg, [&](int) { load_selected(); });
+    QObject::connect(cond_combo, &QComboBox::currentTextChanged, &dlg, [&](const QString&) { save_selected(); });
+    QObject::connect(target_combo, &QComboBox::currentTextChanged, &dlg, [&](const QString&) { save_selected(); });
+    QObject::connect(node_edit, &QLineEdit::textChanged, &dlg, [&](const QString&) { save_selected(); });
+
+    QObject::connect(add_btn, &QPushButton::clicked, &dlg, [&]() {
+        rpg::DialogueRedirect r;
+        r.condition = "ctx:in_combat";
+        if (target_combo->count() > 0) {
+            r.dialogue_id = target_combo->itemText(0).toStdString();
+        }
+        working.push_back(std::move(r));
+        const int idx = static_cast<int>(working.size()) - 1;
+        rebuild_list(idx);
+        load_selected();
+    });
+    QObject::connect(del_btn, &QPushButton::clicked, &dlg, [&]() {
+        const int r = list->currentRow();
+        if (r < 0 || r >= static_cast<int>(working.size())) return;
+        working.erase(working.begin() + r);
+        rebuild_list(std::min(r, static_cast<int>(working.size()) - 1));
+        load_selected();
+    });
+    QObject::connect(up_btn, &QPushButton::clicked, &dlg, [&]() {
+        const int r = list->currentRow();
+        if (r <= 0 || r >= static_cast<int>(working.size())) return;
+        std::swap(working[static_cast<std::size_t>(r)], working[static_cast<std::size_t>(r - 1)]);
+        rebuild_list(r - 1);
+        load_selected();
+    });
+    QObject::connect(dn_btn, &QPushButton::clicked, &dlg, [&]() {
+        const int r = list->currentRow();
+        if (r < 0 || r + 1 >= static_cast<int>(working.size())) return;
+        std::swap(working[static_cast<std::size_t>(r)], working[static_cast<std::size_t>(r + 1)]);
+        rebuild_list(r + 1);
+        load_selected();
+    });
+
+    rebuild_list(0);
+    load_selected();
+
+    if (dlg.exec() == QDialog::Accepted) {
+        working.erase(
+            std::remove_if(working.begin(), working.end(), [](const rpg::DialogueRedirect& r) {
+                return r.dialogue_id.empty();
+            }),
+            working.end());
+        in_out_redirects = std::move(working);
+        return true;
+    }
+    return false;
+}
+
 struct DialogueRefHit {
     std::string rel_file;
     int count = 0;
 };
 
-// Ищет (и опционально переписывает) ссылки dequake_dialogue в maps/*.override.json и remap_rules.json
+// Ищет (и опционально переписывает) ссылки dequake_dialogue и dequake_zone_set_dialogue в maps/*.override.json и remap_rules.json
 std::vector<DialogueRefHit> ScanOrRewriteDialogueReferences(
     const std::filesystem::path& workspace_root,
     std::string_view old_key,
@@ -164,7 +353,10 @@ std::vector<DialogueRefHit> ScanOrRewriteDialogueReferences(
         auto check_props = [&](nlohmann::json& obj) {
             if (!obj.is_object()) return;
             for (auto& [k, v] : obj.items()) {
-                if (!util::EqualsIgnoreCase(k, DEQ_KEY_DIALOGUE) || !v.is_string()) continue;
+                const bool is_dlg_key =
+                    util::EqualsIgnoreCase(k, DEQ_KEY_DIALOGUE) ||
+                    util::EqualsIgnoreCase(k, DEQ_KEY_ZONE_SET_DIALOGUE);
+                if (!is_dlg_key || !v.is_string()) continue;
                 const std::string val_norm = util::NormalizeVirtualPath(v.get<std::string>());
                 if (is_folder_prefix) {
                     if (val_norm.starts_with(old_prefix)) {
@@ -293,7 +485,7 @@ void DialogueEditorWidget::BuildUi() {
 
     playtest_btn_ = new QPushButton("Playtest Dialogue...", left_panel);
     playtest_btn_->setEnabled(false);
-    playtest_btn_->setToolTip("Simulate dialogue with live RPG flags, variables, templates and sounds");
+    playtest_btn_->setToolTip("Simulate dialogue with live RPG flags, variables, context, redirects and external jumps");
     left_lay->addWidget(playtest_btn_);
 
     // === 2. Средняя колонка: метаданные, List / Visual Graph, валидация ===
@@ -334,8 +526,14 @@ void DialogueEditorWidget::BuildUi() {
     default_portrait_combo_->setMinimumContentsLength(12);
     meta_form->addRow("Portrait:", default_portrait_combo_);
 
+    auto* start_row = new QHBoxLayout();
     start_node_combo_ = new QComboBox(meta_group);
-    meta_form->addRow("Start Node:", start_node_combo_);
+    start_row->addWidget(start_node_combo_, 1);
+    redirects_btn_ = new QPushButton("Entry Redirects (0)...", meta_group);
+    redirects_btn_->setEnabled(false);
+    redirects_btn_->setToolTip("Conditional auto-routing to other dialogues (e.g. ctx:in_combat -> combat_dlg)");
+    start_row->addWidget(redirects_btn_);
+    meta_form->addRow("Start Node:", start_row);
     meta_hbox->addLayout(meta_form, 1);
 
     portrait_preview_label_ = new QLabel("No\nPortrait", meta_group);
@@ -425,6 +623,7 @@ void DialogueEditorWidget::BuildUi() {
     connect(save_dlg_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::SaveCurrentDialogue);
     connect(reload_dlg_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnReloadDialogue);
     connect(playtest_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnPlaytestDialogue);
+    connect(redirects_btn_, &QPushButton::clicked, this, &DialogueEditorWidget::OnEditRedirects);
     connect(change_id_btn_, &QPushButton::clicked, this, [this]() {
         OnRenameDialogue(CurrentFileStemId());
     });
@@ -530,6 +729,29 @@ std::filesystem::path DialogueEditorWidget::WorkspaceDialoguesRootDir() const {
 std::filesystem::path DialogueEditorWidget::WorkspaceDialoguePath(std::string_view id) const {
     const std::string norm = util::NormalizeVirtualPath(id);
     return WorkspaceDialoguesRootDir() / Utf8ToPath(norm + ".dlg.json");
+}
+
+std::vector<std::filesystem::path> DialogueEditorWidget::CollectDialogueSearchDirs() const {
+    std::vector<std::filesystem::path> dirs;
+    const auto ws = WorkspaceRootDir();
+    if (!ws.empty()) {
+        dirs.push_back(ws);
+    }
+    if (!current_save_path_.empty()) {
+        std::filesystem::path cur = current_save_path_.parent_path();
+        while (!cur.empty() && cur != cur.parent_path()) {
+            if (util::EqualsIgnoreCase(cur.filename().string(), DEQ_DIALOGUES_DIR)) {
+                const auto root_cand = cur.parent_path();
+                if (!root_cand.empty() &&
+                    std::find(dirs.begin(), dirs.end(), root_cand) == dirs.end()) {
+                    dirs.push_back(root_cand);
+                }
+                break;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    return dirs;
 }
 
 const DialogueEditorWidget::DialogueEntry* DialogueEditorWidget::FindEntryById(std::string_view id) const noexcept {
@@ -669,7 +891,12 @@ void DialogueEditorWidget::PopulateDialogueBrowser() {
     std::vector<ResourceBrowserItem> items;
     items.reserve(entries_.size());
 
+    std::vector<std::string> all_ids;
+    all_ids.reserve(entries_.size());
+
     for (const auto& e : entries_) {
+        all_ids.push_back(e.id);
+
         ResourceBrowserItem item;
         item.id = e.id;
         item.tree_path = e.id;
@@ -684,6 +911,9 @@ void DialogueEditorWidget::PopulateDialogueBrowser() {
 
     dlg_browser_->SetResources(std::move(items), folder_entries_);
     dlg_browser_->SetActiveId(CurrentFileStemId());
+    if (node_editor_) {
+        node_editor_->SetAvailableDialogues(all_ids);
+    }
 }
 
 void DialogueEditorWidget::PopulatePortraitCombos() {
@@ -948,11 +1178,11 @@ void DialogueEditorWidget::OnRenameDialogue(const std::string& explicit_entry_id
             file_names.push_back(QString("%1 (%2)").arg(QString::fromStdString(h.rel_file)).arg(h.count));
         }
         update_refs_check->setText(
-            QString("Update %1 'dequake_dialogue' reference(s) in: %2")
+            QString("Update %1 dialogue reference(s) in: %2")
                 .arg(total_refs).arg(file_names.join(", ")));
         update_refs_check->setChecked(true);
     } else {
-        update_refs_check->setText("Update 'dequake_dialogue' references in maps/*.override.json (none found)");
+        update_refs_check->setText("Update dialogue references in maps/*.override.json (none found)");
         update_refs_check->setChecked(false);
         update_refs_check->setEnabled(false);
     }
@@ -1152,7 +1382,7 @@ void DialogueEditorWidget::OnMoveDialogue(const std::string& explicit_entry_id) 
         int total_refs = 0;
         for (const auto& h : refs) total_refs += h.count;
         update_refs_check->setText(
-            QString("Update %1 'dequake_dialogue' reference(s) in maps/ and remap_rules.json").arg(total_refs));
+            QString("Update %1 dialogue reference(s) in maps/ and remap_rules.json").arg(total_refs));
         update_refs_check->setChecked(true);
     } else {
         update_refs_check->setText("Update map references (none found)");
@@ -1320,7 +1550,7 @@ void DialogueEditorWidget::OnRenameFolder(const std::string& folder_path) {
         int total_refs = 0;
         for (const auto& h : refs) total_refs += h.count;
         update_refs_check->setText(
-            QString("Update %1 'dequake_dialogue' reference(s) under this folder in maps/").arg(total_refs));
+            QString("Update %1 dialogue reference(s) under this folder in maps/").arg(total_refs));
         update_refs_check->setChecked(true);
     } else {
         update_refs_check->setText("Update map references under this folder (none found)");
@@ -1496,8 +1726,31 @@ void DialogueEditorWidget::OnPlaytestDialogue() {
     rpg::RpgStateStore init_state = playtest_state_provider_
                                         ? playtest_state_provider_()
                                         : playtest_initial_state_;
-    DialoguePlaytestDialog dlg(*current_asset_, vfs_, std::move(init_state), this);
+    DialoguePlaytestDialog dlg(
+        *current_asset_, vfs_, std::move(init_state), this, CollectDialogueSearchDirs());
     dlg.exec();
+}
+
+void DialogueEditorWidget::OnEditRedirects() {
+    if (!current_asset_) return;
+
+    std::vector<std::string> all_ids;
+    all_ids.reserve(entries_.size());
+    for (const auto& e : entries_) {
+        all_ids.push_back(e.id);
+    }
+
+    if (EditRedirectsDialog(
+            this,
+            QString::fromStdString(CurrentFileStemId()),
+            all_ids,
+            current_asset_->redirects)) {
+        dirty_ = true;
+        redirects_btn_->setText(QString("Entry Redirects (%1)...").arg(current_asset_->redirects.size()));
+        RefreshGraphView();
+        RefreshValidationAndPortrait();
+        UpdateDirtyUi();
+    }
 }
 
 void DialogueEditorWidget::PopulateNodeList(const std::string& select_node_id) {
@@ -1570,6 +1823,9 @@ void DialogueEditorWidget::SyncControlsAndNodeEditor() {
     default_speaker_edit_->setEnabled(has_asset);
     default_portrait_combo_->setEnabled(has_asset);
     start_node_combo_->setEnabled(has_asset);
+    redirects_btn_->setEnabled(has_asset);
+    redirects_btn_->setText(
+        QString("Entry Redirects (%1)...").arg(has_asset ? current_asset_->redirects.size() : 0U));
     add_node_btn_->setEnabled(has_asset);
     rename_node_btn_->setEnabled(has_node);
     delete_node_btn_->setEnabled(has_node && current_asset_->nodes.size() > 1U);
@@ -1694,6 +1950,19 @@ void DialogueEditorWidget::OnDeleteNode() {
 
 void DialogueEditorWidget::OnJumpToNodeRequested(const QString& target_node_id) {
     if (!current_asset_) return;
+
+    std::string ext_dlg, ext_node;
+    if (rpg::DialogueEngine::ParseExternalTarget(target_node_id.toStdString(), ext_dlg, ext_node)) {
+        if (OpenDialogueById(ext_dlg)) {
+            if (!ext_node.empty() && current_asset_ && current_asset_->nodes.contains(ext_node)) {
+                PopulateNodeList(ext_node);
+                graph_view_->SelectNode(ext_node, true);
+                SyncControlsAndNodeEditor();
+            }
+        }
+        return;
+    }
+
     const std::string target = util::ToLowerTrimmed(target_node_id.toStdString());
     if (target.empty() || target == "exit" || target == "close" || target == "end") return;
 

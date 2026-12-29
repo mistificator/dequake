@@ -54,7 +54,7 @@ typedef struct DequakeEntityDirective {
     int has_anim_layout;
     char npc_id[64];           /* Глобальный ID именного NPC (dequake_npc_id) */
     int has_npc_id;
-    char dialogue_id[64];      /* ID файла диалога (dequake_dialogue) */
+    char dialogue_id[64];      /* ID файла диалога (dequake_dialogue или из RpgStateStore) */
     int has_dialogue_id;
     char dialogue_node[64];    /* Текущий узел диалога (из RpgStateStore) */
     int has_dialogue_node;
@@ -74,6 +74,7 @@ typedef struct DequakeBanterZone {
     char npc_id[64];           /* Какой напарник должен быть рядом (пусто -> любой из отряда) */
     char text[192];            /* Фраза в HUD (поддерживает {player_name}, {g:m|f}) */
     char sound[128];           /* Опциональный звук озвучки */
+    char set_dialogue[64];     /* Опциональное переключение dialogue_id у напарника */
     char set_node[64];         /* Опциональное переключение dialogue_node у напарника */
     char condition[160];       /* Опциональное условие RpgStateStore (dequake_spawn_if) */
 } DequakeBanterZone;

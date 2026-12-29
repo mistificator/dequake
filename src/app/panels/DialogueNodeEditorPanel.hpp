@@ -33,6 +33,7 @@ public:
     void SetPlaytestStateProvider(std::function<rpg::RpgStateStore()> provider);
     void SetPlaytestInitialState(rpg::RpgStateStore state);
     void SetAvailablePortraits(const std::vector<std::string>& portraits);
+    void SetAvailableDialogues(const std::vector<std::string>& dialogue_ids);
     void SetNodeIds(const std::vector<std::string>& node_ids);
 
     void SetContext(rpg::DialogueAsset* asset, const std::string& node_id);
@@ -51,6 +52,7 @@ signals:
 
 private:
     void BuildUi();
+    void RebuildNextTargetCombo();
     void PopulateNodeFields();
     void PopulateChoicesTable(int select_row = -1);
     void PopulateSelectedChoiceEditor();
@@ -78,6 +80,7 @@ private:
     rpg::DialogueAsset* asset_ = nullptr;
     std::string current_node_id_;
     std::vector<std::string> node_ids_;
+    std::vector<std::string> available_dialogues_;
     int selected_choice_row_ = -1;
     bool updating_ui_ = false;
 

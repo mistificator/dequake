@@ -1,5 +1,6 @@
 #include "DialoguePlaytestDialog.hpp"
 #include "patches/dequake_patch_bridge.h"
+#include "util/StringUtil.hpp"
 
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -26,14 +27,16 @@ DialoguePlaytestDialog::DialoguePlaytestDialog(
     rpg::DialogueAsset asset,
     const vfs::VirtualFileSystem* vfs,
     rpg::RpgStateStore initial_state,
-    QWidget* parent)
+    QWidget* parent,
+    std::vector<std::filesystem::path> search_dirs)
     : QDialog(parent)
     , asset_(std::move(asset))
     , initial_state_(std::move(initial_state))
     , state_(initial_state_)
-    , vfs_(vfs) {
+    , vfs_(vfs)
+    , search_dirs_(std::move(search_dirs)) {
     setWindowTitle(QString("Dialogue Playtest — %1").arg(QString::fromStdString(asset_.id)));
-    resize(920, 620);
+    resize(960, 660);
     BuildUi();
     StartSession(false);
 }
@@ -50,7 +53,8 @@ void DialoguePlaytestDialog::BuildUi() {
     node_badge_label_->setStyleSheet("font-weight: bold; color: #93c5fd;");
     top_bar->addWidget(node_badge_label_, 1);
 
-    auto* gender_btn = new QPushButton("Hero: Male", this);
+    const bool init_female = (state_.Hero().gender == rpg::RpgHeroGender::Female);
+    auto* gender_btn = new QPushButton(init_female ? "Hero: Female" : "Hero: Male", this);
     gender_btn->setToolTip("Toggle simulated hero gender to test {g:male|female} templates and hero_gender conditions.");
     top_bar->addWidget(gender_btn);
 
@@ -69,6 +73,33 @@ void DialoguePlaytestDialog::BuildUi() {
     top_bar->addWidget(reset_btn);
     top_bar->addWidget(close_btn);
     root->addLayout(top_bar);
+
+    // Строка симуляции временного контекста мира (для redirects и условий ctx:* / map:*)
+    auto* ctx_bar = new QHBoxLayout();
+    auto* ctx_lbl = new QLabel("World Context:", this);
+    ctx_lbl->setStyleSheet("color: #94a3b8; font-weight: bold;");
+    ctx_bar->addWidget(ctx_lbl);
+
+    ctx_combat_check_ = new QCheckBox("In Combat (ctx:in_combat)", this);
+    ctx_combat_check_->setChecked(state_.GetContextFlag("in_combat"));
+    ctx_bar->addWidget(ctx_combat_check_);
+
+    ctx_squad_check_ = new QCheckBox("In Squad (ctx:in_squad)", this);
+    ctx_squad_check_->setChecked(state_.GetContextFlag("in_squad"));
+    ctx_bar->addWidget(ctx_squad_check_);
+
+    ctx_low_hp_check_ = new QCheckBox("NPC Low HP (ctx:npc_low_hp)", this);
+    ctx_low_hp_check_->setChecked(state_.GetContextFlag("npc_low_hp"));
+    ctx_bar->addWidget(ctx_low_hp_check_);
+
+    ctx_bar->addSpacing(8);
+    ctx_bar->addWidget(new QLabel("Map:", this));
+    ctx_map_edit_ = new QLineEdit(QString::fromStdString(state_.CurrentMap()), this);
+    ctx_map_edit_->setPlaceholderText("e.g. base1, base2");
+    ctx_map_edit_->setMaximumWidth(130);
+    ctx_bar->addWidget(ctx_map_edit_);
+    ctx_bar->addStretch(1);
+    root->addLayout(ctx_bar);
 
     auto* split = new QSplitter(Qt::Horizontal, this);
     root->addWidget(split, 1);
@@ -157,6 +188,16 @@ void DialoguePlaytestDialog::BuildUi() {
         RefreshStateInspector();
     });
 
+    auto on_ctx_changed = [this]() {
+        SyncContextFlagsToState();
+        RefreshView();
+        RefreshStateInspector();
+    };
+    connect(ctx_combat_check_, &QCheckBox::toggled, this, [on_ctx_changed](bool) { on_ctx_changed(); });
+    connect(ctx_squad_check_, &QCheckBox::toggled, this, [on_ctx_changed](bool) { on_ctx_changed(); });
+    connect(ctx_low_hp_check_, &QCheckBox::toggled, this, [on_ctx_changed](bool) { on_ctx_changed(); });
+    connect(ctx_map_edit_, &QLineEdit::textChanged, this, [on_ctx_changed](const QString&) { on_ctx_changed(); });
+
     connect(show_locked_check_, &QCheckBox::toggled, this, [this](bool) { RefreshView(); });
     connect(restart_btn, &QPushButton::clicked, this, [this]() { StartSession(false); });
     connect(reset_btn, &QPushButton::clicked, this, [this]() { StartSession(true); });
@@ -165,6 +206,15 @@ void DialoguePlaytestDialog::BuildUi() {
     connect(quick_flag_edit_, &QLineEdit::returnPressed, this, &DialoguePlaytestDialog::OnAddQuickFlag);
     connect(var_btn, &QPushButton::clicked, this, &DialoguePlaytestDialog::OnAddQuickVar);
     connect(quick_var_edit_, &QLineEdit::returnPressed, this, &DialoguePlaytestDialog::OnAddQuickVar);
+}
+
+void DialoguePlaytestDialog::SyncContextFlagsToState() {
+    state_.SetContextFlag("in_combat", ctx_combat_check_ && ctx_combat_check_->isChecked());
+    state_.SetContextFlag("in_squad", ctx_squad_check_ && ctx_squad_check_->isChecked());
+    state_.SetContextFlag("npc_low_hp", ctx_low_hp_check_ && ctx_low_hp_check_->isChecked());
+    if (ctx_map_edit_) {
+        state_.SetCurrentMap(ctx_map_edit_->text().trimmed().toStdString());
+    }
 }
 
 void DialoguePlaytestDialog::StartSession(bool reset_state) {
@@ -177,9 +227,66 @@ void DialoguePlaytestDialog::StartSession(bool reset_state) {
         effects_log_->appendPlainText("--- Dialogue session started ---");
     }
 
+    SyncContextFlagsToState();
+
     rpg::DialogueExecutionEffects eff;
-    const bool ok = rpg::DialogueEngine::OpenSessionFromAsset(
-        session_, asset_, {}, 1, asset_.id, state_, eff);
+    bool ok = false;
+
+    // 1. Если ранее выполнилось set_dialogue на другой файл — открываем его при повторном разговоре
+    if (const auto* npc_st = state_.FindNpc(asset_.id);
+        npc_st && !npc_st->dialogue_id.empty() && !util::EqualsIgnoreCase(npc_st->dialogue_id, asset_.id)) {
+        if (!search_dirs_.empty()) {
+            ok = rpg::DialogueEngine::OpenSession(
+                session_, npc_st->dialogue_id, npc_st->dialogue_node, 1, asset_.id,
+                search_dirs_, state_, eff);
+            if (ok) {
+                effects_log_->appendPlainText(
+                    QString("[switched] NPC active dialogue -> '%1' (node '%2')")
+                        .arg(QString::fromStdString(session_.asset.id),
+                             QString::fromStdString(session_.current_node_id)));
+            } else {
+                effects_log_->appendPlainText(
+                    QString("[WARN] set_dialogue target '%1' not found on disk; falling back to '%2'.")
+                        .arg(QString::fromStdString(npc_st->dialogue_id),
+                             QString::fromStdString(asset_.id)));
+            }
+        }
+    }
+
+    // 2. Проверяем Entry Redirects на редактируемом ассете в памяти (поддерживает несохранённые правки)
+    if (!ok && !asset_.redirects.empty() && !search_dirs_.empty()) {
+        for (const auto& red : asset_.redirects) {
+            if (red.dialogue_id.empty()) continue;
+            if (!red.condition.empty() && !state_.EvaluateCondition(red.condition)) continue;
+            if (util::EqualsIgnoreCase(red.dialogue_id, asset_.id) && red.start_node.empty()) continue;
+
+            if (rpg::DialogueEngine::OpenSession(
+                    session_, red.dialogue_id, red.start_node, 1, asset_.id,
+                    search_dirs_, state_, eff)) {
+                effects_log_->appendPlainText(
+                    QString("[redirect] (%1) -> '%2'%3")
+                        .arg(red.condition.empty() ? QString("always") : QString::fromStdString(red.condition))
+                        .arg(QString::fromStdString(session_.asset.id))
+                        .arg(session_.current_node_id.empty()
+                                 ? QString{}
+                                 : QString("@%1").arg(QString::fromStdString(session_.current_node_id))));
+                ok = true;
+                break;
+            } else {
+                effects_log_->appendPlainText(
+                    QString("[redirect WARN] matched '%1' -> '%2', file not found in search dirs.")
+                        .arg(QString::fromStdString(red.condition),
+                             QString::fromStdString(red.dialogue_id)));
+            }
+        }
+    }
+
+    // 3. Базовое открытие текущего ассета из памяти (с сохранением search_dirs_ для переходов other_dlg@node)
+    if (!ok) {
+        ok = rpg::DialogueEngine::OpenSessionFromAsset(
+            session_, asset_, {}, 1, asset_.id, state_, eff, search_dirs_);
+    }
+
     if (!ok) {
         effects_log_->appendPlainText("[ERROR] Failed to open dialogue session (no nodes?).");
     } else {
@@ -227,7 +334,14 @@ void DialoguePlaytestDialog::LogEffects(const rpg::DialogueExecutionEffects& eff
             effects_log_->appendPlainText(
                 QString("[set_skin] %1 -> #%2").arg(who).arg(ne.skinnum));
         }
-        if (ne.has_next_node) {
+        if (ne.has_dialogue_id) {
+            const QString node_suffix = ne.next_node.empty()
+            ? QString{}
+            : QString("@%1").arg(QString::fromStdString(ne.next_node));
+            effects_log_->appendPlainText(
+                QString("[set_dialogue] %1 -> '%2'%3")
+                    .arg(who, QString::fromStdString(ne.dialogue_id), node_suffix));
+        } else if (ne.has_next_node) {
             effects_log_->appendPlainText(
                 QString("[set_node] %1 -> '%2'").arg(who, QString::fromStdString(ne.next_node)));
         }
@@ -259,7 +373,8 @@ void DialoguePlaytestDialog::RefreshView() {
     if (!session_.active || !node) {
         node_badge_label_->setText("Session closed (click 'Restart (keep state)' to talk again)");
         speaker_label_->setText("[Dialogue Closed]");
-        dialogue_text_label_->setText("Dialogue finished. Use 'Restart (keep state)' to test set_node / follow-up greeting.");
+        dialogue_text_label_->setText(
+            "Dialogue finished. Use 'Restart (keep state)' to test set_dialogue / set_node / redirects.");
         choices_layout_->addStretch(1);
         return;
     }
@@ -270,7 +385,8 @@ void DialoguePlaytestDialog::RefreshView() {
     const std::string& portrait = node->portrait.empty() ? session_.asset.default_portrait : node->portrait;
 
     node_badge_label_->setText(
-        QString("Active Node: '%1'%2")
+        QString("Dialogue: '%1'  |  Node: '%2'%3")
+            .arg(QString::fromStdString(session_.asset.id))
             .arg(QString::fromStdString(node->id))
             .arg(portrait.empty() ? QString{} : QString("  |  Portrait: %1").arg(QString::fromStdString(portrait))));
     speaker_label_->setText(QString::fromStdString(speaker));
@@ -318,13 +434,33 @@ void DialoguePlaytestDialog::RefreshView() {
 }
 
 void DialoguePlaytestDialog::RefreshStateInspector() {
-    state_view_->setPlainText(QString::fromStdString(state_.FormatStatusReport()));
+    QString text = QString::fromStdString(state_.FormatStatusReport());
+    text += QString("\n[Context] map='%1'  in_combat=%2  in_squad=%3  npc_low_hp=%4\n")
+                .arg(QString::fromStdString(state_.CurrentMap()))
+                .arg(state_.GetContextFlag("in_combat") ? 1 : 0)
+                .arg(state_.GetContextFlag("in_squad") ? 1 : 0)
+                .arg(state_.GetContextFlag("npc_low_hp") ? 1 : 0);
+
+    if (const auto* npc = state_.FindNpc(asset_.id)) {
+        text += QString("[NPC '%1'] dialogue='%2'  node='%3'\n")
+        .arg(QString::fromStdString(npc->npc_id),
+             QString::fromStdString(npc->dialogue_id),
+             QString::fromStdString(npc->dialogue_node));
+    }
+    state_view_->setPlainText(text);
 }
 
 void DialoguePlaytestDialog::OnPickChoice(int visible_idx) {
+    const std::string prev_dlg = session_.asset.id;
     rpg::DialogueExecutionEffects eff;
     if (rpg::DialogueEngine::Choose(session_, visible_idx, state_, eff)) {
         effects_log_->appendPlainText(QString("> Chose option #%1").arg(visible_idx + 1));
+        if (session_.active && !util::EqualsIgnoreCase(prev_dlg, session_.asset.id)) {
+            effects_log_->appendPlainText(
+                QString("[transition] switched to dialogue '%1' (node '%2')")
+                    .arg(QString::fromStdString(session_.asset.id),
+                         QString::fromStdString(session_.current_node_id)));
+        }
         LogEffects(eff);
     }
     RefreshView();

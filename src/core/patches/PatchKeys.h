@@ -36,6 +36,7 @@
 #define DEQ_KEY_BANTER_NPC             "dequake_banter_npc"
 #define DEQ_KEY_BANTER_TEXT            "dequake_banter_text"
 #define DEQ_KEY_BANTER_SOUND           "dequake_banter_sound"
+#define DEQ_KEY_ZONE_SET_DIALOGUE      "dequake_zone_set_dialogue"
 #define DEQ_KEY_ZONE_SET_NODE          "dequake_zone_set_node"
 
 /* Битовые флаги ИИ напарников и NPC (dequake_ai_flags) */

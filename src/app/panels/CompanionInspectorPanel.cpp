@@ -99,6 +99,9 @@ void CompanionInspectorPanel::BuildUi() {
     zone_sound_edit_ = new QLineEdit(zone_group_);
     zone_sound_edit_->setPlaceholderText("e.g. misc/talk1.wav");
 
+    zone_set_dialogue_edit_ = new QLineEdit(zone_group_);
+    zone_set_dialogue_edit_->setPlaceholderText("Optional dialogue_id (e.g. vance/base2)");
+
     zone_set_node_edit_ = new QLineEdit(zone_group_);
     zone_set_node_edit_->setPlaceholderText("Optional dialogue node to unlock");
 
@@ -106,6 +109,7 @@ void CompanionInspectorPanel::BuildUi() {
     form->addRow("NPC ID:", zone_npc_edit_);
     form->addRow("Phrase:", zone_text_edit_);
     form->addRow("Sound:", zone_sound_edit_);
+    form->addRow("Set Dialogue:", zone_set_dialogue_edit_);
     form->addRow("Set Node:", zone_set_node_edit_);
     z_lay->addLayout(form);
 
@@ -160,6 +164,8 @@ void CompanionInspectorPanel::SetEntity(const bsp::Entity* entity, bool read_onl
     const bool has_zone_keys =
         entity->FindProperty(DEQ_KEY_ZONE_RADIUS).has_value() ||
         entity->FindProperty(DEQ_KEY_BANTER_TEXT).has_value() ||
+        entity->FindProperty(DEQ_KEY_ZONE_SET_DIALOGUE).has_value() ||
+        entity->FindProperty(DEQ_KEY_ZONE_SET_NODE).has_value() ||
         low_cls == "info_notnull" ||
         low_cls == "target_speaker" ||
         low_cls.starts_with("trigger_");
@@ -188,6 +194,7 @@ void CompanionInspectorPanel::SetEntity(const bsp::Entity* entity, bool read_onl
     zone_npc_edit_->setText(ToQString(entity->FindProperty(DEQ_KEY_BANTER_NPC).value_or("")));
     zone_text_edit_->setText(ToQString(entity->FindProperty(DEQ_KEY_BANTER_TEXT).value_or("")));
     zone_sound_edit_->setText(ToQString(entity->FindProperty(DEQ_KEY_BANTER_SOUND).value_or("")));
+    zone_set_dialogue_edit_->setText(ToQString(entity->FindProperty(DEQ_KEY_ZONE_SET_DIALOGUE).value_or("")));
     zone_set_node_edit_->setText(ToQString(entity->FindProperty(DEQ_KEY_ZONE_SET_NODE).value_or("")));
 
     const bool editable = !read_only_;
@@ -261,6 +268,7 @@ void CompanionInspectorPanel::ApplyBanterZoneFromUi() {
     apply_str(DEQ_KEY_BANTER_NPC, zone_npc_edit_->text());
     apply_str(DEQ_KEY_BANTER_TEXT, zone_text_edit_->text());
     apply_str(DEQ_KEY_BANTER_SOUND, zone_sound_edit_->text());
+    apply_str(DEQ_KEY_ZONE_SET_DIALOGUE, zone_set_dialogue_edit_->text());
     apply_str(DEQ_KEY_ZONE_SET_NODE, zone_set_node_edit_->text());
 }
 
@@ -271,6 +279,7 @@ void CompanionInspectorPanel::ClearBanterZone() {
     zone_npc_edit_->clear();
     zone_text_edit_->clear();
     zone_sound_edit_->clear();
+    zone_set_dialogue_edit_->clear();
     zone_set_node_edit_->clear();
     updating_ui_ = false;
 
@@ -278,6 +287,7 @@ void CompanionInspectorPanel::ClearBanterZone() {
     emit propertyRemoveRequested(entity_index_, DEQ_KEY_BANTER_NPC);
     emit propertyRemoveRequested(entity_index_, DEQ_KEY_BANTER_TEXT);
     emit propertyRemoveRequested(entity_index_, DEQ_KEY_BANTER_SOUND);
+    emit propertyRemoveRequested(entity_index_, DEQ_KEY_ZONE_SET_DIALOGUE);
     emit propertyRemoveRequested(entity_index_, DEQ_KEY_ZONE_SET_NODE);
 }
 

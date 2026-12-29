@@ -44,6 +44,7 @@ bool IsCustomRuntimeKey(std::string_view key) noexcept {
            util::EqualsIgnoreCase(key, DEQ_KEY_BANTER_NPC) ||
            util::EqualsIgnoreCase(key, DEQ_KEY_BANTER_TEXT) ||
            util::EqualsIgnoreCase(key, DEQ_KEY_BANTER_SOUND) ||
+           util::EqualsIgnoreCase(key, DEQ_KEY_ZONE_SET_DIALOGUE) ||
            util::EqualsIgnoreCase(key, DEQ_KEY_ZONE_SET_NODE);
 }
 
@@ -234,9 +235,10 @@ bool IsBanterZoneEntity(const bsp::Entity& ent) noexcept {
     const auto rad = ent.FindProperty(DEQ_KEY_ZONE_RADIUS);
     if (!rad || rad->empty()) return false;
     const bool has_text = ent.FindProperty(DEQ_KEY_BANTER_TEXT).has_value();
+    const bool has_dlg = ent.FindProperty(DEQ_KEY_ZONE_SET_DIALOGUE).has_value();
     const bool has_node = ent.FindProperty(DEQ_KEY_ZONE_SET_NODE).has_value();
     const bool has_snd = ent.FindProperty(DEQ_KEY_BANTER_SOUND).has_value();
-    return has_text || has_node || has_snd;
+    return has_text || has_dlg || has_node || has_snd;
 }
 
 // Отфильтровывает сущности с ложным dequake_spawn_if (кроме зон фраз, которые проверяют условие динамически),
@@ -331,6 +333,9 @@ void ExtractAndStripDirectives(
             if (const auto snd = ent.FindProperty(DEQ_KEY_BANTER_SOUND); snd && !snd->empty()) {
                 z.sound = util::NormalizeVirtualPath(*snd);
             }
+            if (const auto sd = ent.FindProperty(DEQ_KEY_ZONE_SET_DIALOGUE); sd && !sd->empty()) {
+                z.set_dialogue = util::NormalizeVirtualPath(util::TrimAscii(*sd));
+            }
             if (const auto sn = ent.FindProperty(DEQ_KEY_ZONE_SET_NODE); sn && !sn->empty()) {
                 z.set_node = util::ToLowerTrimmed(*sn);
             }
@@ -413,7 +418,7 @@ void ExtractAndStripDirectives(
         }
 
         if (const auto dlg_prop = ent.FindProperty(DEQ_KEY_DIALOGUE); dlg_prop && !dlg_prop->empty()) {
-            dir.dialogue_id = util::ToLowerTrimmed(*dlg_prop);
+            dir.dialogue_id = util::NormalizeVirtualPath(util::TrimAscii(*dlg_prop));
             dir.has_dialogue_id = !dir.dialogue_id.empty();
         }
 
@@ -483,6 +488,10 @@ void ExtractAndStripDirectives(
                 if (saved->has_skinnum) {
                     dir.skinnum = saved->skinnum;
                     dir.has_skinnum = true;
+                }
+                if (!saved->dialogue_id.empty()) {
+                    dir.dialogue_id = saved->dialogue_id;
+                    dir.has_dialogue_id = true;
                 }
                 if (!saved->dialogue_node.empty()) {
                     dir.dialogue_node = saved->dialogue_node;

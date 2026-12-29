@@ -83,6 +83,7 @@ struct RpgNamedNpcState {
     bool provoked = false;
     std::int32_t skinnum = 0;
     bool has_skinnum = false;
+    std::string dialogue_id;
     std::string dialogue_node;
 };
 
@@ -143,6 +144,11 @@ public:
     void SetSquadOrderAll(RpgSquadOrder order);
     void SetSquadOrder(std::string_view npc_id, RpgSquadOrder order);
 
+    // --- Временные контекстные флаги (не сохраняются в сейв; для ctx:in_combat, ctx:in_squad, ctx:npc_low_hp) ---
+    void SetContextFlag(std::string_view name, bool value);
+    bool GetContextFlag(std::string_view name) const noexcept;
+    void ClearContextFlags() noexcept;
+
     // --- Глобальное состояние кампании ---
     void SetFlag(std::string_view name, bool value);
     bool GetFlag(std::string_view name) const noexcept;
@@ -169,6 +175,7 @@ public:
     void SetNpcDead(std::string_view npc_id, bool dead);
     void SetNpcProvoked(std::string_view npc_id, bool provoked);
     void SetNpcSkinnum(std::string_view npc_id, std::int32_t skinnum);
+    void SetNpcDialogue(std::string_view npc_id, std::string_view dialogue_id, std::string_view node_id = {});
     void SetNpcDialogueNode(std::string_view npc_id, std::string_view node_id);
     const RpgNamedNpcState* FindNpc(std::string_view npc_id) const noexcept;
 
@@ -232,6 +239,7 @@ private:
     RpgHeroProfile hero_;
     std::vector<RpgSquadMember> squad_members_;
 
+    std::unordered_map<std::string, bool> context_flags_;
     std::unordered_map<std::string, bool> flags_;
     std::unordered_map<std::string, std::int32_t> vars_;
     std::unordered_map<std::string, std::int32_t> inventory_;

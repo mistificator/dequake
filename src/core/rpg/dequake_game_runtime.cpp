@@ -19,6 +19,7 @@ using util::CopyTruncated;
 using util::Dist3D;
 using util::EqualsIgnoreCase;
 using util::IsExistingRegularFile;
+using util::NormalizeVirtualPath;
 using util::PathFromUtf8;
 using util::SafeView;
 using util::StepAngleTowardsDeg;
@@ -189,11 +190,24 @@ void UpdateBanterZones() {
         store.SetFlag(flag_key, true);
 
         auto& slot = s.npc_slots[static_cast<std::size_t>(speaker_idx)];
-        if (z.spec.set_node[0] != '\0') {
+        bool name_dirty = false;
+        if (z.spec.set_dialogue[0] != '\0') {
+            const std::string norm_dlg = NormalizeVirtualPath(z.spec.set_dialogue);
+            CopyTruncated(slot.dialogue_id, sizeof(slot.dialogue_id), norm_dlg);
+            const std::string norm_node = ToLowerTrimmed(SafeView(z.spec.set_node));
+            CopyTruncated(slot.dialogue_node, sizeof(slot.dialogue_node), norm_node);
+            if (slot.npc_id[0] != '\0') {
+                store.SetNpcDialogue(slot.npc_id, norm_dlg, norm_node);
+            }
+            name_dirty = true;
+        } else if (z.spec.set_node[0] != '\0') {
             CopyTruncated(slot.dialogue_node, sizeof(slot.dialogue_node), z.spec.set_node);
             if (slot.npc_id[0] != '\0') {
                 store.SetNpcDialogueNode(slot.npc_id, z.spec.set_node);
             }
+            name_dirty = true;
+        }
+        if (name_dirty) {
             RefreshNpcDisplayName(slot);
         }
 
@@ -209,7 +223,7 @@ void UpdateBanterZones() {
             std::snprintf(line, sizeof(line), "%s: %s", who, expanded.c_str());
             PrintClient(1, line);
             PrintCenter(1, line);
-        } else if (z.spec.set_node[0] != '\0') {
+        } else if (z.spec.set_dialogue[0] != '\0' || z.spec.set_node[0] != '\0') {
             char line[128]{};
             const char* who = slot.display_name[0] ? slot.display_name : slot.npc_id;
             std::snprintf(line, sizeof(line), "[%s wants to talk]", who);
@@ -1122,7 +1136,6 @@ void dequake_rt_on_run_frame_post(int main_loop) {
             continue;
         }
 
-        // Защита от actor_setskin / actor_pain / actor_die
         const bool fix_model = (slot.locked_modelindex > 0 && info.modelindex != slot.locked_modelindex);
         const bool fix_skin  = (slot.locked_skinnum >= 0 && info.skinnum != slot.locked_skinnum);
         if ((fix_model || fix_skin) && s.ops.set_edict_model) {
@@ -1182,7 +1195,6 @@ void dequake_rt_on_run_frame_post(int main_loop) {
                     }
                 }
 
-                // Для простых союзных NPC (без CompanionAi) — базовый поиск только видимых целей
                 if (!slot.ai_initialized && step_10hz && info.enemy_idx <= 0 && s.ops.set_monster_enemy) {
                     int best_enemy = 0;
                     float best_dist = DEQ_FRIENDLY_SEARCH_RANGE;

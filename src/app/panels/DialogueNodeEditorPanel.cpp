@@ -8,7 +8,9 @@
 #include <utility>
 
 #include <QAbstractItemView>
+#include <QBrush>
 #include <QCheckBox>
+#include <QColor>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -25,66 +27,84 @@ namespace dequake::app {
 
 namespace {
 
+std::string NormalizeNextTargetExpr(std::string_view raw) {
+    std::string ext_dlg, ext_node;
+    if (rpg::DialogueEngine::ParseExternalTarget(raw, ext_dlg, ext_node)) {
+        return ext_node.empty() ? (ext_dlg + "@") : (ext_dlg + "@" + ext_node);
+    }
+    const std::string local = util::ToLowerTrimmed(raw);
+    return local.empty() ? std::string("exit") : local;
+}
+
 QString SummarizeAction(const rpg::DialogueAction& act) {
     using T = rpg::DialogueActionType;
     switch (act.type) {
-        case T::SetFlag:
-            return QString("set_flag  %1 = %2")
-                .arg(QString::fromStdString(act.key))
-                .arg(act.bool_value ? "true" : "false");
-        case T::SetVar:
-            return QString("set_var  %1 = %2")
-                .arg(QString::fromStdString(act.key))
-                .arg(act.int_value);
-        case T::AddVar:
-            return QString("add_var  %1 %2%3")
-                .arg(QString::fromStdString(act.key))
-                .arg(act.int_value >= 0 ? "+" : "")
-                .arg(act.int_value);
-        case T::GiveItem:
-            return QString("give_item  %1 x%2")
-                .arg(QString::fromStdString(act.key))
-                .arg(std::max<std::int32_t>(1, act.int_value));
-        case T::TakeItem:
-            return QString("take_item  %1 x%2")
-                .arg(QString::fromStdString(act.key))
-                .arg(std::max<std::int32_t>(1, act.int_value));
-        case T::SetQuest:
-            return QString("set_quest  %1 (stage %2, %3)")
-                .arg(QString::fromStdString(act.key))
-                .arg(act.int_value)
-                .arg(QString::fromStdString(act.status.empty() ? "active" : act.status));
-        case T::SetDisposition:
-            return QString("set_disposition  [%1] -> %2")
-                .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
-                .arg(QString::fromStdString(act.text));
-        case T::SetSkin:
-            return QString("set_skin  [%1] -> #%2")
-                .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
-                .arg(act.int_value);
-        case T::SetNode:
-            return QString("set_node  [%1] -> %2")
-                .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
-                .arg(QString::fromStdString(act.text));
-        case T::FireTarget:
-            return QString("fire_target  %1").arg(QString::fromStdString(act.target));
-        case T::GiveQ2Item:
-            return QString("give_q2_item  %1 x%2")
-                .arg(QString::fromStdString(act.key))
-                .arg(std::max<std::int32_t>(1, act.int_value));
-        case T::PlaySound:
-            return QString("play_sound  %1").arg(QString::fromStdString(act.text));
-        case T::Print:
-            return QString("print  \"%1\"").arg(QString::fromStdString(act.text));
-        case T::JoinSquad:
-            return QString("join_squad  [%1]")
-                .arg(QString::fromStdString(act.target.empty() ? "self" : act.target));
-        case T::LeaveSquad:
-            return QString("leave_squad  [%1]")
-                .arg(QString::fromStdString(act.target.empty() ? "self" : act.target));
-        case T::None:
-        default:
-            return "none";
+    case T::SetFlag:
+        return QString("set_flag  %1 = %2")
+            .arg(QString::fromStdString(act.key))
+            .arg(act.bool_value ? "true" : "false");
+    case T::SetVar:
+        return QString("set_var  %1 = %2")
+            .arg(QString::fromStdString(act.key))
+            .arg(act.int_value);
+    case T::AddVar:
+        return QString("add_var  %1 %2%3")
+            .arg(QString::fromStdString(act.key))
+            .arg(act.int_value >= 0 ? "+" : "")
+            .arg(act.int_value);
+    case T::GiveItem:
+        return QString("give_item  %1 x%2")
+            .arg(QString::fromStdString(act.key))
+            .arg(std::max<std::int32_t>(1, act.int_value));
+    case T::TakeItem:
+        return QString("take_item  %1 x%2")
+            .arg(QString::fromStdString(act.key))
+            .arg(std::max<std::int32_t>(1, act.int_value));
+    case T::SetQuest:
+        return QString("set_quest  %1 (stage %2, %3)")
+            .arg(QString::fromStdString(act.key))
+            .arg(act.int_value)
+            .arg(QString::fromStdString(act.status.empty() ? "active" : act.status));
+    case T::SetDisposition:
+        return QString("set_disposition  [%1] -> %2")
+            .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
+            .arg(QString::fromStdString(act.text));
+    case T::SetSkin:
+        return QString("set_skin  [%1] -> #%2")
+            .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
+            .arg(act.int_value);
+    case T::SetNode:
+        return QString("set_node  [%1] -> %2")
+            .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
+            .arg(QString::fromStdString(act.text));
+    case T::SetDialogue: {
+        const QString node_part = act.key.empty()
+        ? QString{}
+        : QString("@%1").arg(QString::fromStdString(act.key));
+        return QString("set_dialogue  [%1] -> %2%3")
+            .arg(QString::fromStdString(act.target.empty() ? "self" : act.target))
+            .arg(QString::fromStdString(act.text))
+            .arg(node_part);
+    }
+    case T::FireTarget:
+        return QString("fire_target  %1").arg(QString::fromStdString(act.target));
+    case T::GiveQ2Item:
+        return QString("give_q2_item  %1 x%2")
+            .arg(QString::fromStdString(act.key))
+            .arg(std::max<std::int32_t>(1, act.int_value));
+    case T::PlaySound:
+        return QString("play_sound  %1").arg(QString::fromStdString(act.text));
+    case T::Print:
+        return QString("print  \"%1\"").arg(QString::fromStdString(act.text));
+    case T::JoinSquad:
+        return QString("join_squad  [%1]")
+            .arg(QString::fromStdString(act.target.empty() ? "self" : act.target));
+    case T::LeaveSquad:
+        return QString("leave_squad  [%1]")
+            .arg(QString::fromStdString(act.target.empty() ? "self" : act.target));
+    case T::None:
+    default:
+        return "none";
     }
 }
 
@@ -92,12 +112,13 @@ bool EditActionsListDialog(
     QWidget* parent,
     const QString& title,
     const std::vector<std::string>& node_ids,
+    const std::vector<std::string>& dialogue_ids,
     std::vector<rpg::DialogueAction>& in_out_actions) {
     using T = rpg::DialogueActionType;
 
     QDialog dlg(parent);
     dlg.setWindowTitle(title);
-    dlg.resize(640, 460);
+    dlg.resize(660, 470);
 
     std::vector<rpg::DialogueAction> working = in_out_actions;
     bool syncing = false;
@@ -129,22 +150,23 @@ bool EditActionsListDialog(
     form->setSpacing(6);
 
     auto* type_combo = new QComboBox(right);
-    static constexpr std::array<std::pair<const char*, T>, 15> kTypes = {{
-        { "set_flag (bool)",            T::SetFlag },
-        { "set_var (int)",              T::SetVar },
-        { "add_var (+/- int)",          T::AddVar },
-        { "give_item (RPG item)",       T::GiveItem },
-        { "take_item (RPG item)",       T::TakeItem },
-        { "set_quest (Quest Log)",      T::SetQuest },
-        { "set_disposition (NPC AI)",   T::SetDisposition },
-        { "set_skin (MD2 skinnum)",     T::SetSkin },
-        { "set_node (Next greeting)",   T::SetNode },
-        { "join_squad (Add companion)", T::JoinSquad },
-        { "leave_squad (Dismiss NPC)",  T::LeaveSquad },
-        { "fire_target (Map trigger)",  T::FireTarget },
-        { "give_q2_item (Ammo/Wep)",    T::GiveQ2Item },
-        { "play_sound (.wav)",          T::PlaySound },
-        { "print (HUD message)",        T::Print }
+    static constexpr std::array<std::pair<const char*, T>, 16> kTypes = {{
+        { "set_flag (bool)",                T::SetFlag },
+        { "set_var (int)",                  T::SetVar },
+        { "add_var (+/- int)",              T::AddVar },
+        { "give_item (RPG item)",           T::GiveItem },
+        { "take_item (RPG item)",           T::TakeItem },
+        { "set_quest (Quest Log)",          T::SetQuest },
+        { "set_disposition (NPC AI)",       T::SetDisposition },
+        { "set_skin (MD2 skinnum)",         T::SetSkin },
+        { "set_node (Next greeting)",       T::SetNode },
+        { "set_dialogue (Switch NPC file)", T::SetDialogue },
+        { "join_squad (Add companion)",     T::JoinSquad },
+        { "leave_squad (Dismiss NPC)",      T::LeaveSquad },
+        { "fire_target (Map trigger)",      T::FireTarget },
+        { "give_q2_item (Ammo/Wep)",        T::GiveQ2Item },
+        { "play_sound (.wav)",              T::PlaySound },
+        { "print (HUD message)",            T::Print }
     }};
     for (const auto& [label, val] : kTypes) {
         type_combo->addItem(label, static_cast<int>(val));
@@ -202,16 +224,16 @@ bool EditActionsListDialog(
 
     auto update_field_visibility = [&](T type) {
         const bool need_key    = (type == T::SetFlag || type == T::SetVar || type == T::AddVar ||
-                                  type == T::GiveItem || type == T::TakeItem || type == T::SetQuest ||
-                                  type == T::GiveQ2Item);
+                               type == T::GiveItem || type == T::TakeItem || type == T::SetQuest ||
+                               type == T::SetDialogue || type == T::GiveQ2Item);
         const bool need_target = (type == T::SetDisposition || type == T::SetSkin ||
-                                  type == T::SetNode || type == T::FireTarget ||
-                                  type == T::JoinSquad || type == T::LeaveSquad);
+                                  type == T::SetNode || type == T::SetDialogue ||
+                                  type == T::FireTarget || type == T::JoinSquad || type == T::LeaveSquad);
         const bool need_text   = (type == T::SetDisposition || type == T::SetNode ||
-                                  type == T::PlaySound || type == T::Print);
+                                type == T::SetDialogue || type == T::PlaySound || type == T::Print);
         const bool need_int    = (type == T::SetVar || type == T::AddVar || type == T::GiveItem ||
-                                  type == T::TakeItem || type == T::SetQuest || type == T::SetSkin ||
-                                  type == T::GiveQ2Item);
+                               type == T::TakeItem || type == T::SetQuest || type == T::SetSkin ||
+                               type == T::GiveQ2Item);
         const bool need_bool   = (type == T::SetFlag);
         const bool need_quest  = (type == T::SetQuest);
 
@@ -224,14 +246,20 @@ bool EditActionsListDialog(
         set_row_visible(title_label, title_edit, need_quest);
         set_row_visible(summary_label, summary_edit, need_quest);
 
-        if (type == T::GiveQ2Item) {
-            key_edit->setPlaceholderText("e.g. ammo_shells, weapon_shotgun, health");
-        } else if (type == T::SetQuest) {
-            key_edit->setPlaceholderText("e.g. q_reactor");
-        } else if (type == T::GiveItem || type == T::TakeItem) {
-            key_edit->setPlaceholderText("e.g. keycard_red, data_chip");
+        if (type == T::SetDialogue) {
+            key_label->setText("Start Node (opt):");
+            key_edit->setPlaceholderText("Optional node in target dialogue (empty = default start_node)");
         } else {
-            key_edit->setPlaceholderText("e.g. met_vance, rep_marines");
+            key_label->setText("Key / Item / Quest:");
+            if (type == T::GiveQ2Item) {
+                key_edit->setPlaceholderText("e.g. ammo_shells, weapon_shotgun, health");
+            } else if (type == T::SetQuest) {
+                key_edit->setPlaceholderText("e.g. q_reactor");
+            } else if (type == T::GiveItem || type == T::TakeItem) {
+                key_edit->setPlaceholderText("e.g. keycard_red, data_chip");
+            } else {
+                key_edit->setPlaceholderText("e.g. met_vance, rep_marines");
+            }
         }
 
         if (type == T::FireTarget) {
@@ -239,6 +267,12 @@ bool EditActionsListDialog(
         } else {
             target_edit->setPlaceholderText("self (or specific dequake_npc_id)");
         }
+
+        if (type == T::SetDialogue)        text_label->setText("Target Dialogue:");
+        else if (type == T::SetNode)       text_label->setText("Next Node:");
+        else if (type == T::SetDisposition) text_label->setText("Disposition:");
+        else if (type == T::PlaySound)     text_label->setText("Sound Path:");
+        else                               text_label->setText("Value / Text / Sound:");
 
         QSignalBlocker tb(text_combo);
         const QString prev_txt = text_combo->currentText();
@@ -248,6 +282,10 @@ bool EditActionsListDialog(
         } else if (type == T::SetNode) {
             for (const auto& nid : node_ids) {
                 text_combo->addItem(QString::fromStdString(nid));
+            }
+        } else if (type == T::SetDialogue) {
+            for (const auto& did : dialogue_ids) {
+                text_combo->addItem(QString::fromStdString(did));
             }
         } else if (type == T::PlaySound) {
             text_combo->addItems({ "misc/talk1.wav", "misc/talk.wav", "misc/keytry.wav" });
@@ -300,7 +338,9 @@ bool EditActionsListDialog(
         a.type = static_cast<T>(type_combo->currentData().toInt());
         a.key = key_edit->text().trimmed().toStdString();
         a.target = target_edit->text().trimmed().toStdString();
-        a.text = text_combo->currentText().trimmed().toStdString();
+        a.text = (a.type == T::SetDialogue)
+                     ? util::NormalizeVirtualPath(text_combo->currentText().trimmed().toStdString())
+                     : text_combo->currentText().trimmed().toStdString();
         a.int_value = int_spin->value();
         a.bool_value = bool_check->isChecked();
         a.status = status_combo->currentText().toStdString();
@@ -463,7 +503,7 @@ void DialogueNodeEditorPanel::BuildUi() {
     ch_form->addRow("Reply:", choice_text_edit_);
 
     choice_cond_edit_ = new QLineEdit(choices_group);
-    choice_cond_edit_->setPlaceholderText("Optional condition (e.g. !flag:met_doc && in_squad:corp_vance)");
+    choice_cond_edit_->setPlaceholderText("Optional condition (e.g. !flag:met_doc && ctx:in_combat)");
     ch_form->addRow("Condition:", choice_cond_edit_);
 
     auto* next_row = new QHBoxLayout();
@@ -471,10 +511,12 @@ void DialogueNodeEditorPanel::BuildUi() {
     choice_next_combo_->setEditable(true);
     choice_next_combo_->setInsertPolicy(QComboBox::NoInsert);
     choice_next_combo_->addItem("exit");
+    choice_next_combo_->setToolTip("Local node id, 'exit', or external jump 'other_dialogue@node_id'");
     next_row->addWidget(choice_next_combo_, 1);
 
     choice_jump_btn_ = new QPushButton("Go ->", choices_group);
     choice_jump_btn_->setFixedWidth(52);
+    choice_jump_btn_->setToolTip("Jump to target node (or open target dialogue if other_dlg@node)");
     next_row->addWidget(choice_jump_btn_);
 
     choice_actions_btn_ = new QPushButton("Actions (0)...", choices_group);
@@ -555,8 +597,18 @@ void DialogueNodeEditorPanel::SetAvailablePortraits(const std::vector<std::strin
     node_portrait_combo_->setCurrentText(cur);
 }
 
+void DialogueNodeEditorPanel::SetAvailableDialogues(const std::vector<std::string>& dialogue_ids) {
+    available_dialogues_ = dialogue_ids;
+    RebuildNextTargetCombo();
+}
+
 void DialogueNodeEditorPanel::SetNodeIds(const std::vector<std::string>& node_ids) {
     node_ids_ = node_ids;
+    RebuildNextTargetCombo();
+}
+
+void DialogueNodeEditorPanel::RebuildNextTargetCombo() {
+    if (!choice_next_combo_) return;
     const QString cur = choice_next_combo_->currentText();
     QSignalBlocker b(choice_next_combo_);
     choice_next_combo_->clear();
@@ -564,13 +616,22 @@ void DialogueNodeEditorPanel::SetNodeIds(const std::vector<std::string>& node_id
     for (const auto& nid : node_ids_) {
         choice_next_combo_->addItem(QString::fromStdString(nid));
     }
+    const std::string self_id = asset_ ? util::NormalizeVirtualPath(asset_->id) : std::string{};
+    for (const auto& did : available_dialogues_) {
+        if (!self_id.empty() && util::EqualsIgnoreCase(did, self_id)) continue;
+        choice_next_combo_->addItem(QString::fromStdString(did + "@start"));
+    }
     choice_next_combo_->setCurrentText(cur.isEmpty() ? QString("exit") : cur);
 }
 
 void DialogueNodeEditorPanel::SetContext(rpg::DialogueAsset* asset, const std::string& node_id) {
-    const bool changed_node = (asset_ != asset) || (current_node_id_ != node_id);
+    const bool changed_asset = (asset_ != asset);
+    const bool changed_node = changed_asset || (current_node_id_ != node_id);
     asset_ = asset;
     current_node_id_ = node_id;
+    if (changed_asset) {
+        RebuildNextTargetCombo();
+    }
     if (changed_node) {
         selected_choice_row_ = -1;
     }
@@ -678,6 +739,10 @@ void DialogueNodeEditorPanel::PopulateChoicesTable(int select_row) {
             const QString next_str = QString::fromStdString(ch.next.empty() ? "exit" : ch.next);
             auto* next_item = new QTableWidgetItem(
                 ch.actions.empty() ? next_str : QString("%1 [%2 act]").arg(next_str).arg(ch.actions.size()));
+            std::string ext_dlg, ext_node;
+            if (rpg::DialogueEngine::ParseExternalTarget(ch.next, ext_dlg, ext_node)) {
+                next_item->setForeground(QBrush(QColor("#5eead4")));
+            }
             choices_table_->setItem(r, 3, next_item);
         }
 
@@ -749,8 +814,7 @@ void DialogueNodeEditorPanel::ApplySelectedChoiceFromUi() {
 
     ch->text = choice_text_edit_->text().toStdString();
     ch->condition = choice_cond_edit_->text().trimmed().toStdString();
-    ch->next = util::ToLowerTrimmed(choice_next_combo_->currentText().toStdString());
-    if (ch->next.empty()) ch->next = "exit";
+    ch->next = NormalizeNextTargetExpr(choice_next_combo_->currentText().toStdString());
 
     if (selected_choice_row_ >= 0 && selected_choice_row_ < choices_table_->rowCount()) {
         if (auto* it = choices_table_->item(selected_choice_row_, 1)) {
@@ -762,6 +826,12 @@ void DialogueNodeEditorPanel::ApplySelectedChoiceFromUi() {
         if (auto* it = choices_table_->item(selected_choice_row_, 3)) {
             const QString next_str = QString::fromStdString(ch->next);
             it->setText(ch->actions.empty() ? next_str : QString("%1 [%2 act]").arg(next_str).arg(ch->actions.size()));
+            std::string ext_dlg, ext_node;
+            if (rpg::DialogueEngine::ParseExternalTarget(ch->next, ext_dlg, ext_node)) {
+                it->setForeground(QBrush(QColor("#5eead4")));
+            } else {
+                it->setForeground(QBrush());
+            }
         }
     }
 
@@ -792,6 +862,7 @@ void DialogueNodeEditorPanel::OnEditNodeOnEnterActions() {
             this,
             QString("On-Enter Actions for '%1'").arg(QString::fromStdString(node->id)),
             node_ids_,
+            available_dialogues_,
             node->on_enter)) {
         node_on_enter_btn_->setText(QString("On Enter Actions (%1)...").arg(node->on_enter.size()));
         RefreshPreview();
@@ -846,6 +917,7 @@ void DialogueNodeEditorPanel::OnEditSelectedChoiceActions() {
             this,
             QString("Actions for Choice #%1").arg(selected_choice_row_ + 1),
             node_ids_,
+            available_dialogues_,
             ch->actions)) {
         PopulateChoicesTable(selected_choice_row_);
         RefreshPreview();
@@ -855,7 +927,7 @@ void DialogueNodeEditorPanel::OnEditSelectedChoiceActions() {
 
 void DialogueNodeEditorPanel::OnJumpToChoiceTarget() {
     if (!asset_) return;
-    const std::string target = util::ToLowerTrimmed(choice_next_combo_->currentText().toStdString());
+    const std::string target = NormalizeNextTargetExpr(choice_next_combo_->currentText().toStdString());
     if (target.empty() || target == "exit" || target == "close" || target == "end") {
         return;
     }
@@ -880,8 +952,8 @@ void DialogueNodeEditorPanel::RefreshPreview() {
     const std::string& portrait = node->portrait.empty() ? asset_->default_portrait : node->portrait;
 
     const rpg::RpgStateStore preview_store = playtest_state_provider_
-        ? playtest_state_provider_()
-        : playtest_initial_state_;
+                                                 ? playtest_state_provider_()
+                                                 : playtest_initial_state_;
 
     const std::string expanded_speaker = preview_store.ExpandTextTemplates(speaker);
     const std::string expanded_text = preview_store.ExpandTextTemplates(node->text);
@@ -891,7 +963,7 @@ void DialogueNodeEditorPanel::RefreshPreview() {
                        .arg(QString::fromStdString(expanded_speaker).toHtmlEscaped());
     if (!portrait.empty()) {
         html += QString("  <span style='color:#93c5fd;'>[pic: %1]</span>")
-                    .arg(QString::fromStdString(portrait).toHtmlEscaped());
+        .arg(QString::fromStdString(portrait).toHtmlEscaped());
     }
     html += "<br><br>";
 
@@ -912,6 +984,11 @@ void DialogueNodeEditorPanel::RefreshPreview() {
             if (!ch.condition.empty()) {
                 line += QString(" <span style='color:#fbbf24;'>[if]</span>");
             }
+            std::string ext_dlg, ext_node;
+            if (rpg::DialogueEngine::ParseExternalTarget(ch.next, ext_dlg, ext_node)) {
+                line += QString(" <span style='color:#5eead4;'>[-&gt; %1]</span>")
+                .arg(QString::fromStdString(ext_dlg).toHtmlEscaped());
+            }
             if (is_sel) {
                 html += "<span style='color:#6ee787;'>" + prefix + line + "</span><br>";
             } else {
@@ -920,7 +997,7 @@ void DialogueNodeEditorPanel::RefreshPreview() {
         }
         if (node->choices.size() > 5U) {
             html += QString("<span style='color:#9aa4b2;'>... (+%1 more scrolled with wheel)</span>")
-                        .arg(node->choices.size() - 5U);
+            .arg(node->choices.size() - 5U);
         }
     }
     q2_preview_label_->setText(html);
