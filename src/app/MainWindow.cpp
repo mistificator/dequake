@@ -631,6 +631,8 @@ void MainWindow::WireMapControllerSignals() {
             map_browser_->SetActiveId(map_doc_->CurrentMapPath());
         }
     });
+    connect(map_browser_, &ResourceBrowserWidget::diskResourceDeleted,
+            this, &MainWindow::OnWorkspaceResourceDeleted);
 
     // 2. Вьюпорт <-> инспектор сущностей <-> инспектор текстур
     connect(viewport_, &ViewportWidget::renderError, this, [this](const QString& msg) {
@@ -728,6 +730,8 @@ void MainWindow::WireMapControllerSignals() {
             map_doc_, &MapDocumentController::ExportTexturesToMod);
     connect(texture_patch_dock_, &TexturePatchDock::editTextureInStudioRequested,
             this, &MainWindow::OnEditWorldTextureInStudio);
+    connect(texture_patch_dock_, &TexturePatchDock::workspaceResourceDeleted,
+            this, &MainWindow::OnWorkspaceResourceDeleted);
 
     // 5. Обратные сигналы MapDocumentController -> MainWindow
     connect(map_doc_, &MapDocumentController::statusMessageRequested, this,
@@ -804,6 +808,8 @@ void MainWindow::WireMapControllerSignals() {
     connect(model_studio_, &ModelStudioWidget::actorBaked, this, &MainWindow::OnActorBaked);
     connect(model_studio_, &ModelStudioWidget::editTextureInStudioRequested,
             this, &MainWindow::OnEditModelTextureInStudio);
+    connect(model_studio_, &ModelStudioWidget::workspaceResourceDeleted,
+            this, &MainWindow::OnWorkspaceResourceDeleted);
 
     dialogue_editor_->SetPlaytestStateProvider([this]() {
         return world_sim_dock_ ? world_sim_dock_->State() : rpg::RpgStateStore{};
@@ -845,11 +851,15 @@ void MainWindow::WireMapControllerSignals() {
             this, &MainWindow::OnLiveTextureChanged);
     connect(texture_studio_, &TextureStudioWidget::textureSavedToMod,
             this, &MainWindow::OnTextureSavedToMod);
+    connect(texture_studio_, &TextureStudioWidget::workspaceResourceDeleted,
+            this, &MainWindow::OnWorkspaceResourceDeleted);
 
     connect(sound_browser_dock_, &SoundBrowserDock::statusMessageRequested, this,
             [this](const QString& msg, int timeout_ms) {
                 statusBar()->showMessage(msg, timeout_ms);
             });
+    connect(sound_browser_dock_, &SoundBrowserDock::workspaceResourceDeleted,
+            this, &MainWindow::OnWorkspaceResourceDeleted);
     connect(sound_browser_dock_, &SoundBrowserDock::assignToDialogueNodeRequested, this,
             [this](const QString& q2_sound_path) {
                 workspace_tabs_->setCurrentIndex(TabDialogueEditor);
@@ -1099,7 +1109,7 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         dialogue_editor_->SetVfs(&vfs_, workspace_output_dir_);
         texture_studio_->SetVfs(&vfs_, workspace_output_dir_);
         sound_browser_dock_->SetVfs(&vfs_, workspace_output_dir_);
-        texture_patch_dock_->SetVfs(&vfs_);
+        texture_patch_dock_->SetVfs(&vfs_, workspace_output_dir_);
         UpdateTextureStudioTabBadge();
 
         bsp_entries_ = vfs_.FindByExtension(".bsp");
@@ -1246,7 +1256,7 @@ void MainWindow::OnActorBaked(
     dialogue_editor_->SetVfs(&vfs_, workspace_output_dir_);
     texture_studio_->SetVfs(&vfs_, workspace_output_dir_);
     sound_browser_dock_->SetVfs(&vfs_, workspace_output_dir_);
-    texture_patch_dock_->RefreshVfsTextureCatalog();
+    texture_patch_dock_->SetVfs(&vfs_, workspace_output_dir_);
 
     if (map_doc_->HasMap()) {
         map_doc_->RebuildActiveEntities(true);
@@ -1278,6 +1288,86 @@ void MainWindow::OnDialogueSaved(const QString& dialogue_id, const QString& /*sa
     }
     statusBar()->showMessage(
         QString("Dialogue '%1' saved and indexed in VFS (ready for hot-reload in game)").arg(dialogue_id),
+        5000);
+}
+
+void MainWindow::OnWorkspaceResourceDeleted(
+    const QString& id_or_folder,
+    const QString& deleted_disk_path,
+    bool is_folder) {
+    vfs_.MountOrRefreshDirectory("workspace", EffectiveWorkspaceDir(), "");
+    RefreshAllCatalogs();
+
+    bsp_entries_ = vfs_.FindByExtension(".bsp");
+    PopulateMapList();
+
+    if (model_studio_) {
+        model_studio_->RefreshAfterWorkspaceChange(id_or_folder, is_folder);
+    }
+    if (texture_studio_) {
+        texture_studio_->RefreshAfterWorkspaceChange(id_or_folder, is_folder);
+    }
+    if (dialogue_editor_) {
+        dialogue_editor_->RefreshCatalog();
+    }
+    if (sound_browser_dock_) {
+        sound_browser_dock_->RefreshCatalog();
+    }
+    if (texture_patch_dock_) {
+        texture_patch_dock_->RefreshVfsTextureCatalog();
+    }
+    UpdateTextureStudioTabBadge();
+
+    if (map_doc_ && map_doc_->HasMap()) {
+        const std::string deleted_norm =
+            util::ToLowerAscii(util::NormalizeVirtualPath(deleted_disk_path.toStdString()));
+        const std::string cur_map_path = map_doc_->CurrentMapPath();
+        const std::string cur_map_stem = util::ToLowerAscii(util::FileStem(cur_map_path));
+
+        const bool is_map_related =
+            is_folder ||
+            deleted_norm.ends_with(".bsp") ||
+            deleted_norm.ends_with(".override.json") ||
+            deleted_norm.ends_with(".texoverride.json") ||
+            deleted_norm.ends_with(".ent");
+
+        const bool touches_current_map =
+            is_map_related &&
+            !cur_map_stem.empty() &&
+            (deleted_norm.find("/" + cur_map_stem + ".") != std::string::npos ||
+             deleted_norm.ends_with("/maps"));
+
+        if (touches_current_map && vfs_.Exists(cur_map_path)) {
+            map_doc_->OpenMap(cur_map_path);
+            map_browser_->SetActiveId(cur_map_path);
+        } else {
+            if (viewport_) {
+                viewport_->ReloadTextures(map_doc_->PreferHdTextures());
+            }
+            const bool maybe_model =
+                is_folder ||
+                deleted_norm.ends_with(".md2") ||
+                deleted_norm.ends_with(".md3") ||
+                deleted_norm.ends_with(".md5mesh") ||
+                deleted_norm.ends_with(".mds") ||
+                deleted_norm.ends_with(".mdc") ||
+                deleted_norm.ends_with(".iqm") ||
+                deleted_norm.ends_with(".gltf") ||
+                deleted_norm.ends_with(".glb") ||
+                deleted_norm.ends_with(".dqmodel.json");
+            if (maybe_model) {
+                map_doc_->RebuildActiveEntities(true);
+            }
+        }
+    }
+
+    if (debug_bridge_dock_) {
+        debug_bridge_dock_->TriggerHotReload("Deleted " + id_or_folder);
+    }
+
+    statusBar()->showMessage(
+        QString("Deleted %1 from disk and refreshed VFS: %2")
+            .arg(is_folder ? "folder" : "file", deleted_disk_path),
         5000);
 }
 

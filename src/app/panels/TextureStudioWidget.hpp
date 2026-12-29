@@ -42,6 +42,7 @@ public:
 
     void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
     void RefreshCatalog();
+    void RefreshAfterWorkspaceChange(const QString& affected_id = {}, bool is_folder = false);
 
     // Открытие текстуры из каталога VFS
     bool OpenVfsTexture(const std::string& virtual_path);
@@ -62,6 +63,9 @@ public:
 signals:
     void liveTextureChanged(const QString& canonical_key);
     void textureSavedToMod(const QString& saved_path, const QString& canonical_key);
+    void workspaceResourceDeleted(const QString& id_or_folder,
+                                  const QString& deleted_disk_path,
+                                  bool is_folder);
     void statusMessageRequested(const QString& message, int timeout_ms = 4000);
     void studioStatusUpdated(const QString& text);
 
@@ -100,6 +104,7 @@ private:
         const std::string& mod_rel_stem,
         const std::string& q2_world_name,
         const QString& display_title);
+    void ClearDocument();
 
     void RecomputeProcessedImage(bool immediate_live_push = false);
     void PushLiveOverlayNow();

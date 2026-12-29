@@ -33,6 +33,9 @@ public:
 signals:
     void assignToDialogueNodeRequested(const QString& q2_sound_path);
     void assignToSelectedEntityRequested(const QString& q2_sound_path);
+    void workspaceResourceDeleted(const QString& id_or_folder,
+                                  const QString& deleted_disk_path,
+                                  bool is_folder);
     void statusMessageRequested(const QString& message, int timeout_ms = 4000);
 
 private:

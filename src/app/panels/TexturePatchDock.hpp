@@ -6,6 +6,7 @@
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -31,7 +32,7 @@ class TexturePatchDock final : public QDockWidget {
 public:
     explicit TexturePatchDock(QWidget* parent = nullptr);
 
-    void SetVfs(const vfs::VirtualFileSystem* vfs);
+    void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
     void RefreshVfsTextureCatalog();
     void RefreshLivePreview();
 
@@ -67,6 +68,9 @@ signals:
     void clearMapTexturePatchRequested();
 
     void editTextureInStudioRequested(const QString& texture_name, const QString& map_prefix);
+    void workspaceResourceDeleted(const QString& id_or_folder,
+                                  const QString& deleted_disk_path,
+                                  bool is_folder);
 
     void saveTexturePatchesRequested();
     void exportTexturesToModRequested();
@@ -105,7 +109,10 @@ private:
     void OnRemoveSelectedOverride();
     void OnEditInTextureStudio();
 
+    std::filesystem::path WorkspaceRootDir() const;
+    std::filesystem::path ResolveWorkspaceWorldTextureDiskPath(std::string_view texture_name) const;
     std::string CurrentOriginalTexture() const;
+    ResourceModState DetectWorldTextureModState(std::string_view texture_name) const;
     patches::TextureRemapRule BuildRuleFromUi() const;
     patches::FaceTextureOverride BuildFaceOverrideFromUi() const;
     QPixmap RenderTexturePreview(
@@ -115,6 +122,7 @@ private:
         float saturation = 1.0f);
 
     const vfs::VirtualFileSystem* vfs_ = nullptr;
+    std::filesystem::path workspace_output_dir_;
     const bsp::BspMap* map_ = nullptr;
     std::shared_ptr<textures::TextureLoader> map_tex_loader_;
     std::unordered_map<std::string, std::shared_ptr<textures::TextureLoader>> ext_loader_cache_;
@@ -126,6 +134,7 @@ private:
     bool prefer_hd_ = true;
     int selected_face_index_ = -1;
     std::string selected_map_texture_; // Контекстная текстура при выборе из вкладки Map Textures
+    std::vector<std::string> last_live_keys_;
 
     std::vector<VfsTextureItem> vfs_textures_;
     std::vector<MapTextureEntry> map_textures_;

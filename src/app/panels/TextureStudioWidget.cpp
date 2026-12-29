@@ -740,6 +740,16 @@ void TextureStudioWidget::BuildUi() {
             catalog_thumb_label_->setText("N/A");
         }
     });
+    connect(tex_browser_, &ResourceBrowserWidget::diskResourceDeleted,
+            this, [this](const QString& id, const QString& disk_path, bool is_folder) {
+                if (!is_folder) {
+                    const std::string id_str = id.toStdString();
+                    if (textures::LiveTextureOverlay::Global().Remove(id_str)) {
+                        emit liveTextureChanged(id);
+                    }
+                }
+                emit workspaceResourceDeleted(id, disk_path, is_folder);
+            });
     connect(tex_browser_, &ResourceBrowserWidget::customContextMenuRequested,
             this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
                 if (is_empty || is_folder || id.isEmpty()) return;
@@ -967,6 +977,81 @@ void TextureStudioWidget::SetVfs(
 void TextureStudioWidget::RefreshCatalog() {
     ScanVfsTextures();
     PopulateCatalog();
+}
+
+void TextureStudioWidget::RefreshAfterWorkspaceChange(const QString& affected_id, bool is_folder) {
+    loader_cache_.clear();
+    RefreshCatalog();
+
+    if (!has_document_) {
+        return;
+    }
+
+    bool doc_affected = affected_id.isEmpty();
+    if (!doc_affected) {
+        const std::string norm_aff = util::ToLowerAscii(util::NormalizeVirtualPath(affected_id.toStdString()));
+        if (is_folder) {
+            const std::string pref = norm_aff.empty() ? std::string{} : (norm_aff + "/");
+            if (!pref.empty() &&
+                (active_key_.starts_with(pref) || mod_rel_stem_.starts_with(pref))) {
+                doc_affected = true;
+            }
+        } else {
+            const std::string aff_canon = textures::LiveTextureOverlay::CanonicalKey(norm_aff);
+            if (aff_canon == active_key_ || aff_canon == mod_rel_stem_) {
+                doc_affected = true;
+            }
+        }
+    }
+
+    if (doc_affected && !dirty_ && vfs_) {
+        std::optional<textures::RgbaImage> reloaded;
+        auto loader = GetOrCreateLoader({});
+        if (target_kind_ == TargetKind::WorldTexture && !q2_world_name_.empty()) {
+            reloaded = loader->LoadTexture(q2_world_name_, true, false);
+        } else if (!active_key_.empty()) {
+            reloaded = loader->LoadAssetTexture(active_key_, {}, true, false);
+        }
+        if ((!reloaded || !reloaded->Valid()) && !mod_rel_stem_.empty()) {
+            reloaded = loader->LoadAssetTexture(mod_rel_stem_, {}, true, false);
+        }
+
+        if (reloaded && reloaded->Valid()) {
+            original_image_ = *reloaded;
+            base_image_ = *reloaded;
+            processed_image_ = *reloaded;
+            ResetFilterParamsUi();
+            canvas_->SetImages(original_image_, processed_image_, false);
+        } else {
+            ClearDocument();
+            return;
+        }
+    }
+
+    UpdateHeaderInfo();
+}
+
+void TextureStudioWidget::ClearDocument() {
+    StopExternalWatch();
+    undo_stack_.clear();
+    redo_stack_.clear();
+    has_document_ = false;
+    dirty_ = false;
+    target_kind_ = TargetKind::Standalone;
+    active_key_.clear();
+    active_aliases_.clear();
+    mod_rel_stem_.clear();
+    q2_world_name_.clear();
+    document_title_.clear();
+    original_image_ = {};
+    base_image_ = {};
+    processed_image_ = {};
+    canvas_->Clear();
+    canvas_->ClearUvOverlay();
+    tex_browser_->SetActiveId({});
+    UpdateUvControlsUi();
+    UpdateHeaderInfo();
+    UpdateHistoryButtons();
 }
 
 std::shared_ptr<textures::TextureLoader> TextureStudioWidget::GetOrCreateLoader(const std::string& prefix) {

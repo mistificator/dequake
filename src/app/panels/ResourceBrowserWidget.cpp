@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <map>
+#include <system_error>
 #include <unordered_map>
 
 #include <QApplication>
@@ -13,6 +14,7 @@
 #include <QFont>
 #include <QHeaderView>
 #include <QKeySequence>
+#include <QMessageBox>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -36,6 +38,11 @@ std::filesystem::path QStringToPath(const QString& s) {
     return s.isEmpty() ? std::filesystem::path{} : std::filesystem::path(s.toStdU16String());
 }
 
+std::string PathFilenameUtf8(const std::filesystem::path& p) {
+    const auto u8 = p.filename().u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 std::vector<std::string> SplitPathSegments(std::string_view path) {
     std::vector<std::string> parts;
     std::size_t pos = 0;
@@ -54,6 +61,25 @@ std::vector<std::string> SplitPathSegments(std::string_view path) {
 std::string ParentFolderOf(std::string_view norm_path) {
     const std::size_t slash = norm_path.rfind('/');
     return (slash == std::string_view::npos) ? std::string{} : std::string(norm_path.substr(0, slash));
+}
+
+std::string LeafSegmentOf(std::string_view norm_path) {
+    const std::size_t slash = norm_path.rfind('/');
+    return (slash == std::string_view::npos) ? std::string(norm_path) : std::string(norm_path.substr(slash + 1U));
+}
+
+bool IsSafeDeletableDiskPath(const std::filesystem::path& p, bool expect_dir) {
+    if (p.empty() || !p.has_filename() || p == p.root_path()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec) || ec) {
+        return false;
+    }
+    if (expect_dir) {
+        return std::filesystem::is_directory(p, ec) && !ec;
+    }
+    return std::filesystem::is_regular_file(p, ec) && !ec;
 }
 
 QString FormatItemBadgeSuffix(const ResourceBrowserItem& item, bool show_source_badge) {
@@ -590,15 +616,23 @@ void ResourceBrowserWidget::BuildTreeItems(const QString& needle, int& out_shown
         }
     }
 
-    // Наследуем метаданные редактируемых папок от их файлов на диске
+    // Безопасно наследуем дисковый путь и статус редактируемости для родительских папок
+    // от всех файлов workspace на диске (с проверкой совпадения имени сегмента, чтобы не выйти на корень workspace)
     for (const auto& item : items_) {
-        if (!item.editable || item.disk_path.empty()) continue;
+        if (item.disk_path.empty()) continue;
         const std::string norm = util::NormalizeVirtualPath(item.tree_path.empty() ? item.id : item.tree_path);
         std::string cur_folder = ParentFolderOf(norm);
         std::filesystem::path cur_disk = item.disk_path.parent_path();
-        while (!cur_folder.empty()) {
+        while (!cur_folder.empty() && !cur_disk.empty() && cur_disk != cur_disk.root_path()) {
+            const std::string seg = LeafSegmentOf(cur_folder);
+            const std::string disk_leaf = PathFilenameUtf8(cur_disk);
+            if (disk_leaf.empty() || !util::EqualsIgnoreCase(seg, disk_leaf)) {
+                break;
+            }
             auto& meta = folder_meta[cur_folder];
-            meta.editable = true;
+            if (item.editable) {
+                meta.editable = true;
+            }
             if (meta.disk_path.empty()) {
                 meta.disk_path = cur_disk;
             }
@@ -806,17 +840,106 @@ void ResourceBrowserWidget::TriggerRenameCurrent() {
 }
 
 void ResourceBrowserWidget::TriggerDeleteCurrent() {
-    if (!caps_.allow_delete) return;
     QTreeWidgetItem* cur = tree_->currentItem();
-    if (!cur || !cur->data(0, kRoleEditable).toBool()) return;
+    if (!cur) return;
     const QString id = cur->data(0, kRoleId).toString();
     if (id.isEmpty()) return;
 
-    if (cur->data(0, kRoleIsFolder).toBool()) {
-        emit deleteFolderRequested(id);
-    } else {
-        emit deleteFileRequested(id);
+    const bool is_folder = cur->data(0, kRoleIsFolder).toBool();
+
+    if (caps_.allow_delete) {
+        if (!cur->data(0, kRoleEditable).toBool()) return;
+        if (is_folder) {
+            emit deleteFolderRequested(id);
+        } else {
+            emit deleteFileRequested(id);
+        }
+        return;
     }
+
+    if (caps_.allow_delete_from_disk) {
+        const auto disk_path = QStringToPath(cur->data(0, kRoleDiskPath).toString());
+        if (IsSafeDeletableDiskPath(disk_path, is_folder)) {
+            DeleteDiskResourceWithConfirm(id, disk_path, is_folder);
+        }
+    }
+}
+
+void ResourceBrowserWidget::DeleteDiskResourceWithConfirm(
+    const QString& id,
+    const std::filesystem::path& disk_path,
+    bool is_folder) {
+    if (!IsSafeDeletableDiskPath(disk_path, is_folder)) {
+        return;
+    }
+
+    std::error_code ec;
+    if (is_folder) {
+        std::size_t file_count = 0;
+        auto it = std::filesystem::recursive_directory_iterator(
+            disk_path, std::filesystem::directory_options::skip_permission_denied, ec);
+        for (const auto& entry : it) {
+            if (entry.is_regular_file(ec)) {
+                ++file_count;
+            }
+        }
+
+        const QString msg =
+            QString("Permanently delete modified folder '%1' from disk?\n\n%2\n\n"
+                    "This folder contains %3 file(s) in your workspace.\n"
+                    "Original files inside .pak/.pk3/.pk4 archives will NOT be affected.")
+                .arg(id, PathToQString(disk_path))
+                .arg(file_count);
+
+        const auto reply = QMessageBox::warning(
+            this,
+            "Delete Mod Folder from Disk",
+            msg,
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            return;
+        }
+
+        ec.clear();
+        std::filesystem::remove_all(disk_path, ec);
+        if (ec) {
+            QMessageBox::warning(
+                this,
+                "Delete Folder Failed",
+                QString("Could not delete folder:\n%1\n%2")
+                    .arg(PathToQString(disk_path), QString::fromStdString(ec.message())));
+            return;
+        }
+    } else {
+        const QString msg =
+            QString("Permanently delete modified file '%1' from disk?\n\n%2\n\n"
+                    "Original files inside .pak/.pk3/.pk4 archives will NOT be affected "
+                    "(the original archive version will be restored if present).")
+                .arg(id, PathToQString(disk_path));
+
+        const auto reply = QMessageBox::question(
+            this,
+            "Delete Modified File from Disk",
+            msg,
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            return;
+        }
+
+        ec.clear();
+        if (!std::filesystem::remove(disk_path, ec) || ec) {
+            QMessageBox::warning(
+                this,
+                "Delete File Failed",
+                QString("Could not delete file:\n%1\n%2")
+                    .arg(PathToQString(disk_path), QString::fromStdString(ec.message())));
+            return;
+        }
+    }
+
+    emit diskResourceDeleted(id, PathToQString(disk_path), is_folder);
 }
 
 void ResourceBrowserWidget::RevealPathOnDisk(const std::filesystem::path& path) {
@@ -841,6 +964,10 @@ void ResourceBrowserWidget::OnContextMenu(const QPoint& pos) {
     const QString id = item ? item->data(0, kRoleId).toString() : QString{};
     const std::filesystem::path disk_path = item ? QStringToPath(item->data(0, kRoleDiskPath).toString())
                                                  : std::filesystem::path{};
+    const bool can_delete_disk =
+        !caps_.allow_delete &&
+        caps_.allow_delete_from_disk &&
+        IsSafeDeletableDiskPath(disk_path, is_folder);
 
     const QString target_folder = is_empty
                                       ? QString{}
@@ -883,7 +1010,8 @@ void ResourceBrowserWidget::OnContextMenu(const QPoint& pos) {
             }
         }
 
-        if (caps_.allow_rename || caps_.allow_duplicate || caps_.allow_move || caps_.allow_delete) {
+        const bool show_custom_delete = caps_.allow_delete && is_editable;
+        if (caps_.allow_rename || caps_.allow_duplicate || caps_.allow_move || show_custom_delete || can_delete_disk) {
             menu.addSeparator();
             if (caps_.allow_rename) {
                 QAction* ren = menu.addAction(caps_.rename_label + " (F2)");
@@ -904,11 +1032,16 @@ void ResourceBrowserWidget::OnContextMenu(const QPoint& pos) {
                     emit moveFileRequested(id);
                 });
             }
-            if (caps_.allow_delete) {
+            if (show_custom_delete) {
                 QAction* del = menu.addAction("Delete... (Del)");
-                del->setEnabled(is_editable);
                 connect(del, &QAction::triggered, this, [this, id]() {
                     emit deleteFileRequested(id);
+                });
+            } else if (can_delete_disk) {
+                QAction* del = menu.addAction("Delete from Disk... (Del)");
+                del->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+                connect(del, &QAction::triggered, this, [this, id, disk_path]() {
+                    DeleteDiskResourceWithConfirm(id, disk_path, false);
                 });
             }
         }
@@ -959,7 +1092,8 @@ void ResourceBrowserWidget::OnContextMenu(const QPoint& pos) {
             }
         }
 
-        if (caps_.allow_rename || caps_.allow_delete) {
+        const bool show_custom_delete = caps_.allow_delete && is_editable;
+        if (caps_.allow_rename || show_custom_delete || can_delete_disk) {
             menu.addSeparator();
             if (caps_.allow_rename) {
                 QAction* ren = menu.addAction("Rename Folder... (F2)");
@@ -968,11 +1102,16 @@ void ResourceBrowserWidget::OnContextMenu(const QPoint& pos) {
                     emit renameFolderRequested(id);
                 });
             }
-            if (caps_.allow_delete) {
+            if (show_custom_delete) {
                 QAction* del = menu.addAction("Delete Folder... (Del)");
-                del->setEnabled(is_editable);
                 connect(del, &QAction::triggered, this, [this, id]() {
                     emit deleteFolderRequested(id);
+                });
+            } else if (can_delete_disk) {
+                QAction* del = menu.addAction("Delete Folder from Disk... (Del)");
+                del->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+                connect(del, &QAction::triggered, this, [this, id, disk_path]() {
+                    DeleteDiskResourceWithConfirm(id, disk_path, true);
                 });
             }
         }

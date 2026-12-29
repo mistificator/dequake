@@ -1,4 +1,5 @@
 #include "TexturePatchDock.hpp"
+#include "textures/LiveTextureOverlay.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 #include <QAction>
 #include <QColor>
@@ -25,6 +27,12 @@
 namespace dequake::app {
 
 namespace {
+
+std::filesystem::path Utf8ToPath(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
 
 bool IsAuxiliaryMapTextureStem(std::string_view stem) noexcept {
     static constexpr std::array<std::string_view, 22> kAux = {
@@ -314,7 +322,7 @@ void TexturePatchDock::BuildUi() {
 
     vfs_tex_browser_ = new ResourceBrowserWidget(vfs_tab);
     ResourceBrowserCapabilities vfs_caps;
-    vfs_caps.allow_reveal_in_explorer = false;
+    vfs_caps.allow_reveal_in_explorer = true;
     vfs_caps.show_source_badge = true;
     vfs_caps.file_noun = "Texture";
     vfs_caps.count_prefix = "Textures";
@@ -343,7 +351,7 @@ void TexturePatchDock::BuildUi() {
 
     map_tex_browser_ = new ResourceBrowserWidget(map_tab);
     ResourceBrowserCapabilities map_caps;
-    map_caps.allow_reveal_in_explorer = false;
+    map_caps.allow_reveal_in_explorer = true;
     map_caps.show_source_badge = true;
     map_caps.file_noun = "Map Texture";
     map_caps.count_prefix = "Map Textures";
@@ -414,6 +422,17 @@ void TexturePatchDock::BuildUi() {
     connect(revert_map_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertMapRule);
     connect(revert_global_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertGlobalRule);
     connect(edit_in_studio_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnEditInTextureStudio);
+
+    auto on_disk_deleted = [this](const QString& id, const QString& disk_path, bool is_folder) {
+        if (!is_folder) {
+            const std::string id_str = id.toStdString();
+            textures::LiveTextureOverlay::Global().Remove(id_str);
+            textures::LiveTextureOverlay::Global().Remove("textures/" + id_str);
+        }
+        emit workspaceResourceDeleted(id, disk_path, is_folder);
+    };
+    connect(vfs_tex_browser_, &ResourceBrowserWidget::diskResourceDeleted, this, on_disk_deleted);
+    connect(map_tex_browser_, &ResourceBrowserWidget::diskResourceDeleted, this, on_disk_deleted);
 
     // Вкладка 1: VFS Texture Browser
     connect(vfs_source_combo_, &QComboBox::currentIndexChanged, this, &TexturePatchDock::PopulateVfsTextureList);
@@ -554,10 +573,53 @@ void TexturePatchDock::BuildUi() {
     connect(export_mod_btn_, &QPushButton::clicked, this, &TexturePatchDock::exportTexturesToModRequested);
 }
 
-void TexturePatchDock::SetVfs(const vfs::VirtualFileSystem* vfs) {
+void TexturePatchDock::SetVfs(
+    const vfs::VirtualFileSystem* vfs,
+    std::filesystem::path workspace_output_dir) {
     vfs_ = vfs;
+    workspace_output_dir_ = std::move(workspace_output_dir);
     ext_loader_cache_.clear();
     RefreshVfsTextureCatalog();
+}
+
+std::filesystem::path TexturePatchDock::WorkspaceRootDir() const {
+    return workspace_output_dir_.empty()
+    ? (std::filesystem::current_path() / "overrides")
+    : workspace_output_dir_;
+}
+
+std::filesystem::path TexturePatchDock::ResolveWorkspaceWorldTextureDiskPath(
+    std::string_view texture_name) const {
+    if (!vfs_ || texture_name.empty()) {
+        return {};
+    }
+    const std::filesystem::path ws_root = WorkspaceRootDir();
+    const std::string norm = util::ToLowerAscii(util::NormalizeVirtualPath(texture_name));
+    if (norm.empty()) {
+        return {};
+    }
+
+    if (map_tex_loader_) {
+        const std::string resolved = map_tex_loader_->ResolveWorldTexturePath(norm, prefer_hd_);
+        if (!resolved.empty() && vfs_->IsWorkspaceOverride(resolved)) {
+            const auto cand = ws_root / Utf8ToPath(resolved);
+            if (util::IsExistingRegularFile(cand)) {
+                return cand;
+            }
+        }
+    }
+
+    const std::string base = norm.starts_with("textures/") ? norm : ("textures/" + norm);
+    static constexpr std::array<std::string_view, 6> kExts = {
+        ".png", ".tga", ".jpg", ".jpeg", ".dds", ".wal"
+    };
+    for (const auto ext : kExts) {
+        const auto cand = ws_root / Utf8ToPath(base + std::string(ext));
+        if (util::IsExistingRegularFile(cand)) {
+            return cand;
+        }
+    }
+    return {};
 }
 
 void TexturePatchDock::RefreshLivePreview() {
@@ -565,9 +627,17 @@ void TexturePatchDock::RefreshLivePreview() {
     if (vfs_tex_browser_) {
         UpdateBrowserPreview(vfs_tex_browser_->SelectedItemId());
     }
+
+    const auto cur_live_keys = textures::LiveTextureOverlay::Global().ListPrimaryKeys();
+    if (cur_live_keys != last_live_keys_) {
+        last_live_keys_ = cur_live_keys;
+        PopulateVfsTextureList();
+        PopulateMapTextureList();
+    }
 }
 
 void TexturePatchDock::RefreshVfsTextureCatalog() {
+    ext_loader_cache_.clear();
     vfs_textures_.clear();
     std::set<std::string> sources;
 
@@ -617,7 +687,11 @@ void TexturePatchDock::RefreshVfsTextureCatalog() {
                 sources.insert(entry.source_id);
 
                 auto it = by_key.find(key);
-                if (it == by_key.end() || FormatPriority(vpath) > FormatPriority(it->second.vfs_path)) {
+                const bool cur_ws = ResourceStatusStyle::IsWorkspaceSourceId(entry.source_id);
+                const bool old_ws = (it != by_key.end()) && ResourceStatusStyle::IsWorkspaceSourceId(it->second.source_id);
+                if (it == by_key.end() ||
+                    (cur_ws && !old_ws) ||
+                    (cur_ws == old_ws && FormatPriority(vpath) > FormatPriority(it->second.vfs_path))) {
                     by_key[key] = VfsTextureItem{ key, vpath, entry.source_id };
                 }
             }
@@ -643,6 +717,10 @@ void TexturePatchDock::RefreshVfsTextureCatalog() {
     }
 
     PopulateVfsTextureList();
+    if (map_) {
+        PopulateMapTextureList();
+        RefreshSelectedSurfaceUi();
+    }
 }
 
 void TexturePatchDock::SetMapContext(
@@ -761,6 +839,29 @@ std::string TexturePatchDock::CurrentOriginalTexture() const {
     return selected_map_texture_;
 }
 
+ResourceModState TexturePatchDock::DetectWorldTextureModState(std::string_view texture_name) const {
+    const std::string norm = util::ToLowerAscii(util::NormalizeVirtualPath(texture_name));
+    if (norm.empty()) {
+        return ResourceModState::Original;
+    }
+    const auto& overlay = textures::LiveTextureOverlay::Global();
+    if (overlay.Contains(norm) || overlay.Contains("textures/" + norm)) {
+        return ResourceModState::LiveUnsaved;
+    }
+    if (vfs_) {
+        if (map_tex_loader_) {
+            const std::string resolved = map_tex_loader_->ResolveWorldTexturePath(norm, prefer_hd_);
+            if (!resolved.empty() && vfs_->IsWorkspaceOverride(resolved)) {
+                return ResourceModState::ModOverride;
+            }
+        }
+        if (vfs_->IsWorkspaceOverride(norm)) {
+            return ResourceModState::ModOverride;
+        }
+    }
+    return ResourceModState::Original;
+}
+
 void TexturePatchDock::UpdateBrowserPreview(std::string_view tex_key) {
     if (tex_key.empty()) {
         browser_preview_label_->setPixmap(QPixmap{});
@@ -779,7 +880,9 @@ void TexturePatchDock::UpdateBrowserPreview(std::string_view tex_key) {
 void TexturePatchDock::PopulateVfsTextureList() {
     if (!vfs_tex_browser_) return;
 
+    last_live_keys_ = textures::LiveTextureOverlay::Global().ListPrimaryKeys();
     const std::string src_filter = vfs_source_combo_->currentData().toString().toStdString();
+    const std::filesystem::path ws_root = WorkspaceRootDir();
 
     std::vector<ResourceBrowserItem> items;
     items.reserve(vfs_textures_.size());
@@ -788,12 +891,23 @@ void TexturePatchDock::PopulateVfsTextureList() {
         if (!src_filter.empty() && t.source_id != src_filter) {
             continue;
         }
+        ResourceModState st = ResourceStatusStyle::DetectVfsState(vfs_, t.vfs_path, t.source_id, true);
+        if (st != ResourceModState::LiveUnsaved &&
+            textures::LiveTextureOverlay::Global().Contains(t.key)) {
+            st = ResourceModState::LiveUnsaved;
+        }
+
         ResourceBrowserItem item;
         item.id = t.key;
         item.tree_path = t.key;
         item.source_badge = t.source_id;
+        item.mod_state = st;
         item.tooltip = t.key + "\nVFS: " + t.vfs_path + "\nSource: " + t.source_id;
         item.editable = false;
+        const auto local_file = ws_root / Utf8ToPath(t.vfs_path);
+        if (util::IsExistingRegularFile(local_file)) {
+            item.disk_path = local_file;
+        }
         items.push_back(std::move(item));
     }
 
@@ -807,22 +921,42 @@ void TexturePatchDock::PopulateVfsTextureList() {
 void TexturePatchDock::PopulateMapTextureList() {
     if (!map_tex_browser_) return;
 
+    last_live_keys_ = textures::LiveTextureOverlay::Global().ListPrimaryKeys();
+
+    std::unordered_set<std::string> face_overridden_textures;
+    if (map_patch_) {
+        for (const auto& [_, fov] : map_patch_->FaceOverrides()) {
+            const std::string orig = util::ToLowerAscii(util::NormalizeVirtualPath(fov.original_texture));
+            if (!orig.empty()) {
+                face_overridden_textures.insert(orig);
+            }
+        }
+    }
+
     std::vector<ResourceBrowserItem> items;
     items.reserve(map_textures_.size());
 
     for (const auto& e : map_textures_) {
+        const bool has_map_ov = map_patch_ && (map_patch_->FindMapRemap(e.texture_name) != nullptr);
+        const bool has_glob_ov = global_rules_ && (global_rules_->FindRule(e.texture_name) != nullptr);
+        const bool has_face_ov = face_overridden_textures.contains(e.texture_name);
+
         std::string badge = std::to_string(e.face_count) + "f";
-        if (map_patch_ && map_patch_->FindMapRemap(e.texture_name)) {
-            badge += " | Map";
-        }
-        if (global_rules_ && global_rules_->FindRule(e.texture_name)) {
-            badge += " | Global";
+        if (has_map_ov)  badge += " | Map";
+        if (has_glob_ov) badge += " | Global";
+        if (has_face_ov) badge += " | Face";
+
+        ResourceModState st = DetectWorldTextureModState(e.texture_name);
+        if (st == ResourceModState::Original && (has_map_ov || has_glob_ov || has_face_ov)) {
+            st = ResourceModState::ModOverride;
         }
 
         ResourceBrowserItem item;
         item.id = e.texture_name;
         item.tree_path = e.texture_name;
         item.source_badge = std::move(badge);
+        item.mod_state = st;
+        item.disk_path = ResolveWorkspaceWorldTextureDiskPath(e.texture_name);
         item.tooltip = e.texture_name + " (" + std::to_string(e.face_count) + " faces)";
         item.editable = false;
         items.push_back(std::move(item));
@@ -915,15 +1049,24 @@ void TexturePatchDock::RefreshSelectedSurfaceUi() {
         }
     }
 
+    ResourceModState mod_state = DetectWorldTextureModState(res.effective_texture);
+    if (mod_state == ResourceModState::Original && res.layer != patches::TexturePatchLayer::None) {
+        mod_state = ResourceModState::ModOverride;
+    }
+    const QString mod_badge = (mod_state != ResourceModState::Original)
+                                  ? ("  " + ResourceStatusStyle::HtmlBadge(mod_state))
+                                  : QString{};
+
     const QString face_str = (selected_face_index_ >= 0)
                                  ? QString("Face #%1").arg(selected_face_index_)
                                  : QString("Map texture");
     surface_info_label_->setText(
-        QString("<b>%1</b> | Orig: <b>%2</b><br>Active: <b>%3</b>  [%4]")
+        QString("<b>%1</b> | Orig: <b>%2</b><br>Active: <b>%3</b>  [%4]%5")
             .arg(face_str)
             .arg(QString::fromStdString(orig).toHtmlEscaped())
             .arg(QString::fromStdString(res.effective_texture).toHtmlEscaped())
-            .arg(LayerBadgeText(res.layer)));
+            .arg(LayerBadgeText(res.layer))
+            .arg(mod_badge));
 
     {
         QSignalBlocker b0(target_tex_edit_);

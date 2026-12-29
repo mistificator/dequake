@@ -49,6 +49,7 @@ public:
     void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
     void RefreshModelList();
     void RefreshLiveTexture(std::string_view changed_key);
+    void RefreshAfterWorkspaceChange(const QString& affected_id = {}, bool is_folder = false);
     void OpenModel(const std::string& virtual_path);
 
 signals:
@@ -62,6 +63,9 @@ signals:
                                       const QString& asset_dir,
                                       const QString& source_prefix,
                                       const TextureUvOverlay& uv_overlay);
+    void workspaceResourceDeleted(const QString& id_or_folder,
+                                  const QString& deleted_disk_path,
+                                  bool is_folder);
 
 private:
     struct SlotUi {

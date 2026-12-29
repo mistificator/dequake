@@ -72,6 +72,9 @@ private:
                       const QString& baked_model_vpath);
     void OnEditDialogueRequested(const QString& dialogue_id);
     void OnDialogueSaved(const QString& dialogue_id, const QString& saved_path);
+    void OnWorkspaceResourceDeleted(const QString& id_or_folder,
+                                    const QString& deleted_disk_path,
+                                    bool is_folder);
 
     // Texture Studio: живая синхронизация и переходы из 3D-вьюпортов
     void OnLiveTextureChanged(const QString& canonical_key);

@@ -26,8 +26,8 @@ struct ResourceBrowserItem {
     std::string display_name;         // Опциональное имя листа (если пусто — берётся имя после последнего '/')
     std::string source_badge;         // Опциональная метка источника (напр. "q2_remaster:pak0.pak" или "archive")
     std::string tooltip;              // Подсказка при наведении
-    std::filesystem::path disk_path;  // Путь на диске (если ресурс редактируемый / локальный)
-    bool editable = false;            // Можно ли переименовывать, перемещать и удалять
+    std::filesystem::path disk_path;  // Путь на диске (если ресурс переопределён в workspace / локальный)
+    bool editable = false;            // Можно ли переименовывать, перемещать и удалять средствами редактора
     ResourceModState mod_state = ResourceModState::Original; // Единый статус модификации (Original / MOD / LIVE)
 };
 
@@ -43,7 +43,8 @@ struct ResourceBrowserCapabilities {
     bool allow_rename = false;
     bool allow_duplicate = false;
     bool allow_move = false;
-    bool allow_delete = false;
+    bool allow_delete = false;           // Кастомное удаление через сигналы deleteFileRequested / deleteFolderRequested
+    bool allow_delete_from_disk = true;  // Прямое удаление модифицированных файлов/папок workspace с диска (если есть disk_path)
     bool allow_open_external = false;
     bool allow_reveal_in_explorer = true;
     bool show_source_badge = true;
@@ -56,8 +57,8 @@ struct ResourceBrowserCapabilities {
 
 // Общий виджет обзора ресурсов (карты, модели, диалоги, текстуры, звуки):
 // по умолчанию отображает дерево папок, поддерживает переключение в плоский список,
-// живой фильтр с авторазворотом веток, фильтр только модифицированных файлов
-// и единую цветовую индикацию модифицированных файлов и их родительских папок.
+// живой фильтр с авторазворотом веток, фильтр только модифицированных файлов,
+// единую цветовую индикацию и удаление модифицированных файлов/папок workspace с диска.
 class ResourceBrowserWidget final : public QWidget {
     Q_OBJECT
 
@@ -115,6 +116,9 @@ signals:
     void renameFolderRequested(const QString& folder_path);
     void deleteFolderRequested(const QString& folder_path);
 
+    // Испускается после подтверждённого удаления модифицированного файла или папки с диска
+    void diskResourceDeleted(const QString& id_or_folder, const QString& deleted_disk_path, bool is_folder);
+
     void openExternalRequested(const QString& id);
     void revealInExplorerRequested(const QString& path_or_id, bool is_folder);
 
@@ -136,6 +140,7 @@ private:
     void OnContextMenu(const QPoint& pos);
     void TriggerRenameCurrent();
     void TriggerDeleteCurrent();
+    void DeleteDiskResourceWithConfirm(const QString& id, const std::filesystem::path& disk_path, bool is_folder);
     void RevealPathOnDisk(const std::filesystem::path& path);
 
     const ResourceBrowserItem* FindItemById(std::string_view id) const noexcept;

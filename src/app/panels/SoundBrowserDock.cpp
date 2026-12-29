@@ -109,6 +109,11 @@ void SoundBrowserDock::BuildUi() {
             this, [this](const QString&, bool) { UpdateSelectionInfo(); });
     connect(sound_browser_, &ResourceBrowserWidget::itemActivated,
             this, [this](const QString& vpath) { PlayPath(vpath.toStdString()); });
+    connect(sound_browser_, &ResourceBrowserWidget::diskResourceDeleted,
+            this, [this](const QString& id, const QString& disk_path, bool is_folder) {
+                StopPlayback();
+                emit workspaceResourceDeleted(id, disk_path, is_folder);
+            });
     connect(sound_browser_, &ResourceBrowserWidget::customContextMenuRequested,
             this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
                 if (is_empty || is_folder || id.isEmpty()) return;

@@ -553,6 +553,8 @@ void ModelStudioWidget::BuildUi() {
             OpenModel(vpath.toStdString());
         }
     });
+    connect(model_browser_, &ResourceBrowserWidget::diskResourceDeleted,
+            this, &ModelStudioWidget::workspaceResourceDeleted);
     connect(model_browser_, &ResourceBrowserWidget::customContextMenuRequested,
             this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
                 if (is_empty || is_folder || id.isEmpty()) return;
@@ -762,6 +764,114 @@ void ModelStudioWidget::RefreshLiveTexture(std::string_view changed_key) {
         viewport_->RefreshLiveTexture(changed_key);
     }
     RefreshSlotSkinIndicators();
+}
+
+void ModelStudioWidget::RefreshAfterWorkspaceChange(const QString& affected_id, bool is_folder) {
+    tex_loader_cache_.clear();
+    q4_resolver_cache_.clear();
+    all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
+    PopulateModelList();
+
+    if (!vfs_ || !viewport_) {
+        return;
+    }
+
+    const std::string norm_aff = util::ToLowerAscii(util::NormalizeVirtualPath(affected_id.toStdString()));
+    auto path_affected = [&](std::string_view vpath) -> bool {
+        if (norm_aff.empty()) return false;
+        const std::string norm_v = util::ToLowerAscii(util::NormalizeVirtualPath(vpath));
+        if (is_folder) {
+            return norm_v == norm_aff || norm_v.starts_with(norm_aff + "/");
+        }
+        return norm_v == norm_aff;
+    };
+
+    // Если удалена основная модель (без резервного оригинала в архивах) — очищаем сцену
+    if (const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+        primary && !vfs_->Exists(primary->source_virtual_path)) {
+        viewport_->ClearAllSlots();
+        slot_tex_mod_state_.fill(ResourceModState::Original);
+        for (auto& ui : slot_ui_) {
+            ui.skin_options.clear();
+            QSignalBlocker b(ui.skin_combo);
+            ui.skin_combo->clear();
+            ui.skin_combo->setEnabled(false);
+        }
+        ClearHeadVariantCombo();
+        ClearWeaponVariantCombo();
+        markers_.clear();
+        RebuildMarkersTable();
+        RefreshSlotInfoUi();
+        RefreshAnimationControls();
+        RefreshExternalMd5List();
+        RefreshMaterialDiagnostics();
+        SyncBakePanel(true);
+        return;
+    }
+
+    bool any_loaded = false;
+    bool need_texture_reload = false;
+
+    for (std::size_t i = 0; i < kModelSlotCount; ++i) {
+        const auto slot = static_cast<ModelSlot>(i);
+        const auto asset = viewport_->SlotAsset(slot);
+        if (!asset) {
+            continue;
+        }
+
+        const std::string vpath = asset->source_virtual_path;
+        if (!vfs_->Exists(vpath)) {
+            OnClearSlot(slot);
+            continue;
+        }
+
+        any_loaded = true;
+        if (path_affected(vpath)) {
+            // Перезагружаем слот, чтобы подхватить восстановленный оригинал модели из архива
+            const SlotAttachment att = viewport_->SlotAttachmentOf(slot);
+            LoadModelIntoSlot(slot, vpath, false, att, false);
+            continue;
+        }
+
+        // Обновляем список доступных скинов слота (если кастомный скин был удалён или восстановлен из архива)
+        auto& ui = slot_ui_[i];
+        const std::string prev_skin_path = CurrentSlotSkinPath(slot);
+        const std::string prev_skin_stem = util::ToLowerAscii(util::FileStem(prev_skin_path));
+        ui.skin_options = models::ModelLoader::FindSkinOptions(*vfs_, *asset);
+
+        {
+            QSignalBlocker b(ui.skin_combo);
+            ui.skin_combo->clear();
+            int matched_idx = -1;
+            for (std::size_t si = 0; si < ui.skin_options.size(); ++si) {
+                const auto& opt = ui.skin_options[si];
+                ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
+                if (!prev_skin_path.empty() &&
+                    (util::EqualsIgnoreCase(opt.virtual_path, prev_skin_path) ||
+                     (!prev_skin_stem.empty() && util::EqualsIgnoreCase(opt.skin_name, prev_skin_stem)))) {
+                    matched_idx = static_cast<int>(si);
+                }
+            }
+            ui.skin_combo->setEnabled(!ui.skin_options.empty());
+            if (!ui.skin_options.empty()) {
+                ui.skin_combo->setCurrentIndex(matched_idx >= 0 ? matched_idx : 0);
+            }
+        }
+
+        // Если текущий выбранный кастомный скин исчез полностью — переключаемся на первый доступный
+        if (!prev_skin_path.empty() && path_affected(prev_skin_path) &&
+            !vfs_->Exists(prev_skin_path) && !ui.skin_options.empty()) {
+            models::ModelLoader::ApplySkinOption(*vfs_, *asset, ui.skin_options[0].virtual_path);
+        }
+
+        need_texture_reload = true;
+    }
+
+    if (any_loaded && need_texture_reload) {
+        viewport_->ReloadAllTextures(prefer_hd_textures_);
+    } else {
+        RefreshMaterialDiagnostics();
+    }
 }
 
 std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(
