@@ -49,6 +49,9 @@ public:
 
     void ReloadTextures(bool prefer_hd);
 
+    // Точечно перезаливает изменённую несохранённую текстуру на 3D-моделях сущностей карты
+    bool RefreshLiveTexture(std::string_view changed_key, bool prefer_hd);
+
     void Render(const glm::mat4& view_proj,
                 const glm::vec3& camera_pos,
                 const EntityRenderSettings& entity_settings,

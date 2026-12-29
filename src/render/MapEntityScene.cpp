@@ -4,6 +4,7 @@
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <unordered_map>
@@ -292,6 +293,32 @@ void MapEntityScene::ReloadTextures(bool prefer_hd) {
         model_renderer_.UpdateModelMaterials(
             entry.gpu_id, entry.asset->materials, entry.tex_loader.get(), prefer_hd, false);
     }
+}
+
+bool MapEntityScene::RefreshLiveTexture(std::string_view changed_key, bool prefer_hd) {
+    if (!initialized_ || cached_models_.empty()) {
+        return false;
+    }
+
+    bool any_updated = false;
+    std::vector<const textures::TextureLoader*> seen_loaders;
+    seen_loaders.reserve(cached_models_.size());
+
+    for (const auto& entry : cached_models_) {
+        const textures::TextureLoader* loader = entry.tex_loader.get();
+        if (!loader) {
+            continue;
+        }
+        if (std::find(seen_loaders.begin(), seen_loaders.end(), loader) != seen_loaders.end()) {
+            continue;
+        }
+        seen_loaders.push_back(loader);
+        if (model_renderer_.RefreshLiveTexture(changed_key, loader, prefer_hd)) {
+            any_updated = true;
+        }
+    }
+
+    return any_updated;
 }
 
 void MapEntityScene::Render(

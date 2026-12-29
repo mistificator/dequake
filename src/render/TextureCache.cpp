@@ -1,8 +1,48 @@
 #include "TextureCache.hpp"
+#include "textures/LiveTextureOverlay.hpp"
 
+#include <array>
 #include <vector>
 
 namespace dequake::render {
+
+namespace {
+
+std::string StripPrefixAndTextures(std::string_view canon) {
+    static constexpr std::array<std::string_view, 4> kMarkers = {
+        "/textures/", "/players/", "/models/", "/pics/"
+    };
+    for (const auto marker : kMarkers) {
+        const std::size_t pos = canon.find(marker);
+        if (pos != std::string_view::npos) {
+            canon = canon.substr(pos + 1U);
+            break;
+        }
+    }
+    if (canon.starts_with("textures/")) {
+        canon = canon.substr(9U);
+    }
+    return std::string(canon);
+}
+
+std::string FileNameOnly(std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    return std::string((slash == std::string_view::npos) ? path : path.substr(slash + 1U));
+}
+
+bool CanonicalPairMatches(std::string_view a_canon, std::string_view b_canon) {
+    if (a_canon.empty() || b_canon.empty()) {
+        return false;
+    }
+    if (a_canon == b_canon) {
+        return true;
+    }
+    const std::string a_rel = StripPrefixAndTextures(a_canon);
+    const std::string b_rel = StripPrefixAndTextures(b_canon);
+    return !a_rel.empty() && (a_rel == b_rel);
+}
+
+} // namespace
 
 bool TextureCache::Initialize() {
     if (initialized_) {
@@ -44,9 +84,9 @@ void TextureCache::ClearTextures() {
     if (!initialized_) {
         return;
     }
-    for (const auto& [_, tex_id] : cache_) {
-        if (tex_id != 0 && tex_id != fallback_tex_ && tex_id != white_tex_) {
-            glDeleteTextures(1, &tex_id);
+    for (const auto& [_, entry] : cache_) {
+        if (entry.tex_id != 0 && entry.tex_id != fallback_tex_ && entry.tex_id != white_tex_) {
+            glDeleteTextures(1, &entry.tex_id);
         }
     }
     cache_.clear();
@@ -68,11 +108,8 @@ void TextureCache::Destroy() {
     initialized_ = false;
 }
 
-GLuint TextureCache::CreateTextureFromRgba(const textures::RgbaImage& img) {
-    GLuint tex_id = 0;
-    glGenTextures(1, &tex_id);
+void TextureCache::UploadRgbaToTexture(GLuint tex_id, const textures::RgbaImage& img) {
     glBindTexture(GL_TEXTURE_2D, tex_id);
-
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
                  static_cast<GLsizei>(img.width),
@@ -83,8 +120,13 @@ GLuint TextureCache::CreateTextureFromRgba(const textures::RgbaImage& img) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     ApplyFilterParams(tex_id);
-
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+GLuint TextureCache::CreateTextureFromRgba(const textures::RgbaImage& img) {
+    GLuint tex_id = 0;
+    glGenTextures(1, &tex_id);
+    UploadRgbaToTexture(tex_id, img);
     return tex_id;
 }
 
@@ -107,15 +149,36 @@ void TextureCache::SetNearestFiltering(bool nearest) {
     if (!initialized_) {
         return;
     }
-    for (const auto& [_, tex_id] : cache_) {
-        if (tex_id != 0) {
-            ApplyFilterParams(tex_id);
+    for (const auto& [_, entry] : cache_) {
+        if (entry.tex_id != 0) {
+            ApplyFilterParams(entry.tex_id);
         }
     }
     if (fallback_tex_ != 0) {
         ApplyFilterParams(fallback_tex_);
     }
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+bool TextureCache::EntryMatchesKey(const CachedEntry& entry, const std::string& target_canon) {
+    if (target_canon.empty()) {
+        return true;
+    }
+    if (CanonicalPairMatches(entry.resolved_canon, target_canon)) {
+        return true;
+    }
+    const std::string raw_canon = textures::LiveTextureOverlay::CanonicalKey(entry.raw_path);
+    if (CanonicalPairMatches(raw_canon, target_canon)) {
+        return true;
+    }
+    if (!entry.asset_dir.empty()) {
+        const std::string in_dir = textures::LiveTextureOverlay::CanonicalKey(
+            entry.asset_dir + FileNameOnly(entry.raw_path));
+        if (CanonicalPairMatches(in_dir, target_canon)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 GLuint TextureCache::GetOrLoad(
@@ -128,17 +191,23 @@ GLuint TextureCache::GetOrLoad(
 
     const std::string key = "world:" + std::string(texture_name);
     if (const auto it = cache_.find(key); it != cache_.end()) {
-        return it->second;
+        return it->second.tex_id;
     }
 
     GLuint tex_id = fallback_tex_;
+    std::string resolved_vpath;
     if (loader) {
-        if (auto img = loader->LoadTexture(texture_name, prefer_hd); img && img->Valid()) {
+        if (auto img = loader->LoadTexture(texture_name, prefer_hd, true, &resolved_vpath); img && img->Valid()) {
             tex_id = CreateTextureFromRgba(*img);
         }
     }
 
-    cache_[key] = tex_id;
+    CachedEntry entry;
+    entry.tex_id = tex_id;
+    entry.is_world = true;
+    entry.raw_path = std::string(texture_name);
+    entry.resolved_canon = textures::LiveTextureOverlay::CanonicalKey(resolved_vpath);
+    cache_.emplace(key, std::move(entry));
     return tex_id;
 }
 
@@ -162,21 +231,96 @@ GLuint TextureCache::GetOrLoadAsset(
     key.append(raw_texture_path);
 
     if (const auto it = cache_.find(key); it != cache_.end()) {
-        return it->second;
+        return it->second.tex_id;
     }
 
     GLuint tex_id = fallback_tex_;
+    std::string resolved_vpath;
     if (loader) {
-        if (auto img = loader->LoadTexture(raw_texture_path, prefer_hd); img && img->Valid()) {
-            tex_id = CreateTextureFromRgba(*img);
-        } else if (auto asset_img = loader->LoadAssetTexture(raw_texture_path, {}, prefer_hd);
-                   asset_img && asset_img->Valid()) {
-            tex_id = CreateTextureFromRgba(*asset_img);
+        if (!asset_dir.empty()) {
+            if (auto asset_img = loader->LoadAssetTexture(raw_texture_path, asset_dir, prefer_hd, true, &resolved_vpath);
+                asset_img && asset_img->Valid()) {
+                tex_id = CreateTextureFromRgba(*asset_img);
+            } else if (auto world_img = loader->LoadTexture(raw_texture_path, prefer_hd, true, &resolved_vpath);
+                       world_img && world_img->Valid()) {
+                tex_id = CreateTextureFromRgba(*world_img);
+            }
+        } else {
+            if (auto world_img = loader->LoadTexture(raw_texture_path, prefer_hd, true, &resolved_vpath);
+                world_img && world_img->Valid()) {
+                tex_id = CreateTextureFromRgba(*world_img);
+            } else if (auto asset_img = loader->LoadAssetTexture(raw_texture_path, {}, prefer_hd, true, &resolved_vpath);
+                       asset_img && asset_img->Valid()) {
+                tex_id = CreateTextureFromRgba(*asset_img);
+            }
         }
     }
 
-    cache_[key] = tex_id;
+    CachedEntry entry;
+    entry.tex_id = tex_id;
+    entry.is_world = false;
+    entry.raw_path = std::string(raw_texture_path);
+    entry.asset_dir = std::string(asset_dir);
+    entry.resolved_canon = textures::LiveTextureOverlay::CanonicalKey(resolved_vpath);
+    cache_.emplace(key, std::move(entry));
     return tex_id;
+}
+
+TextureCacheRefreshResult TextureCache::RefreshMatchingTextures(
+    std::string_view changed_key,
+    const textures::TextureLoader* loader,
+    bool prefer_hd) {
+    TextureCacheRefreshResult res;
+    if (!initialized_ || !loader || cache_.empty()) {
+        return res;
+    }
+
+    const std::string target_canon = textures::LiveTextureOverlay::CanonicalKey(changed_key);
+
+    for (auto& [_, entry] : cache_) {
+        if (!EntryMatchesKey(entry, target_canon)) {
+            continue;
+        }
+
+        std::optional<textures::RgbaImage> img;
+        std::string resolved_vpath;
+
+        if (entry.is_world) {
+            img = loader->LoadTexture(entry.raw_path, prefer_hd, true, &resolved_vpath);
+        } else if (!entry.asset_dir.empty()) {
+            img = loader->LoadAssetTexture(entry.raw_path, entry.asset_dir, prefer_hd, true, &resolved_vpath);
+            if (!img || !img->Valid()) {
+                img = loader->LoadTexture(entry.raw_path, prefer_hd, true, &resolved_vpath);
+            }
+        } else {
+            img = loader->LoadTexture(entry.raw_path, prefer_hd, true, &resolved_vpath);
+            if (!img || !img->Valid()) {
+                img = loader->LoadAssetTexture(entry.raw_path, {}, prefer_hd, true, &resolved_vpath);
+            }
+        }
+
+        if (img && img->Valid()) {
+            entry.resolved_canon = textures::LiveTextureOverlay::CanonicalKey(resolved_vpath);
+            if (entry.tex_id != 0 && entry.tex_id != fallback_tex_ && entry.tex_id != white_tex_) {
+                UploadRgbaToTexture(entry.tex_id, *img);
+                res.any_updated = true;
+            } else {
+                entry.tex_id = CreateTextureFromRgba(*img);
+                res.any_updated = true;
+                res.needs_rebind = true;
+            }
+        } else if (entry.tex_id != fallback_tex_ && entry.tex_id != white_tex_) {
+            if (entry.tex_id != 0) {
+                glDeleteTextures(1, &entry.tex_id);
+            }
+            entry.tex_id = fallback_tex_;
+            entry.resolved_canon.clear();
+            res.any_updated = true;
+            res.needs_rebind = true;
+        }
+    }
+
+    return res;
 }
 
 } // namespace dequake::render

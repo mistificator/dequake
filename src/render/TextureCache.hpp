@@ -10,6 +10,11 @@
 
 namespace dequake::render {
 
+struct TextureCacheRefreshResult {
+    bool any_updated = false;
+    bool needs_rebind = false; // true только если сменился GLuint (напр. fallback <-> валидная текстура)
+};
+
 class TextureCache : protected QOpenGLFunctions_4_5_Core {
 public:
     TextureCache() = default;
@@ -30,19 +35,37 @@ public:
                           const textures::TextureLoader* loader,
                           bool prefer_hd);
 
+    // Точечно перезаливает GPU-текстуры, совпавшие с changed_key (или все, если changed_key пустой),
+    // без пересоздания VBO/EBO и без потери остальных текстур кэша
+    TextureCacheRefreshResult RefreshMatchingTextures(
+        std::string_view changed_key,
+        const textures::TextureLoader* loader,
+        bool prefer_hd);
+
     GLuint FallbackTexture() const noexcept { return fallback_tex_; }
     GLuint WhiteTexture() const noexcept { return white_tex_; }
     void SetNearestFiltering(bool nearest);
 
 private:
+    struct CachedEntry {
+        GLuint tex_id = 0;
+        bool is_world = false;
+        std::string raw_path;
+        std::string asset_dir;
+        std::string resolved_canon;
+    };
+
+    static bool EntryMatchesKey(const CachedEntry& entry, const std::string& target_canon);
+
     GLuint CreateTextureFromRgba(const textures::RgbaImage& img);
+    void UploadRgbaToTexture(GLuint tex_id, const textures::RgbaImage& img);
     void ApplyFilterParams(GLuint tex_id);
 
     bool initialized_ = false;
     bool nearest_filtering_ = false;
     GLuint fallback_tex_ = 0;
     GLuint white_tex_ = 0;
-    std::unordered_map<std::string, GLuint> cache_;
+    std::unordered_map<std::string, CachedEntry> cache_;
 };
 
 } // namespace dequake::render

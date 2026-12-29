@@ -2,6 +2,7 @@
 #include "config/ResourceConfig.hpp"
 #include "packaging/ModPackager.hpp"
 #include "panels/ModPackagerDialog.hpp"
+#include "textures/LiveTextureOverlay.hpp"
 #include "util/PathUtil.hpp"
 
 #include <algorithm>
@@ -67,6 +68,7 @@ MainWindow::MainWindow(const std::filesystem::path& initial_config, QWidget* par
 }
 
 MainWindow::~MainWindow() {
+    textures::LiveTextureOverlay::Global().Clear();
     if (sound_browser_dock_) {
         sound_browser_dock_->StopPlayback();
         sound_browser_dock_->SetVfs(nullptr);
@@ -83,6 +85,9 @@ MainWindow::~MainWindow() {
     if (dialogue_editor_) {
         dialogue_editor_->SetVfs(nullptr);
     }
+    if (texture_studio_) {
+        texture_studio_->SetVfs(nullptr);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -93,6 +98,24 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if (dialogue_editor_ && !dialogue_editor_->MaybeSaveDirty()) {
         event->ignore();
         return;
+    }
+    if (texture_studio_) {
+        const std::size_t unsaved_live = texture_studio_->UnsavedLiveCount();
+        if (unsaved_live > 0) {
+            const auto reply = QMessageBox::question(
+                this,
+                "Unsaved Live Textures",
+                QString("Texture Studio has %1 unsaved live texture edit(s) in memory.\n"
+                        "Exit anyway and discard unsaved texture edits?")
+                    .arg(unsaved_live),
+                QMessageBox::Discard | QMessageBox::Cancel,
+                QMessageBox::Cancel);
+            if (reply != QMessageBox::Discard) {
+                workspace_tabs_->setCurrentIndex(TabTextureStudio);
+                event->ignore();
+                return;
+            }
+        }
     }
     if (sound_browser_dock_) {
         sound_browser_dock_->StopPlayback();
@@ -115,10 +138,12 @@ void MainWindow::BuildUi() {
 
     model_studio_ = new ModelStudioWidget(workspace_tabs_);
     dialogue_editor_ = new DialogueEditorWidget(workspace_tabs_);
+    texture_studio_ = new TextureStudioWidget(workspace_tabs_);
 
     workspace_tabs_->addTab(map_workspace_, "Map Viewer");
     workspace_tabs_->addTab(model_studio_, "Model Studio");
     workspace_tabs_->addTab(dialogue_editor_, "Dialogue Editor");
+    workspace_tabs_->addTab(texture_studio_, "Texture Studio");
     setCentralWidget(workspace_tabs_);
 
     // --- Глобальные нижние доки (доступны во всех вкладках) ---
@@ -387,6 +412,12 @@ void MainWindow::BuildUi() {
         workspace_tabs_->setCurrentIndex(TabDialogueEditor);
     });
 
+    auto* tab_tex_act = view_menu->addAction("Switch to &Texture Studio");
+    tab_tex_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_4));
+    connect(tab_tex_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(TabTextureStudio);
+    });
+
     view_menu->addSeparator();
 
     QAction* toggle_maps_act = maps_dock_->toggleViewAction();
@@ -411,12 +442,12 @@ void MainWindow::BuildUi() {
 
     QAction* toggle_sounds_act = sound_browser_dock_->toggleViewAction();
     toggle_sounds_act->setText("Sound &Browser (VFS)");
-    toggle_sounds_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_4));
+    toggle_sounds_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_5));
     view_menu->addAction(toggle_sounds_act);
 
     QAction* toggle_debug_act = debug_bridge_dock_->toggleViewAction();
     toggle_debug_act->setText("Live Game &Bridge (Socket)");
-    toggle_debug_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_5));
+    toggle_debug_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_6));
     view_menu->addAction(toggle_debug_act);
 
     QAction* toggle_toolbar_act = viewport_toolbar_->toggleViewAction();
@@ -578,6 +609,7 @@ void MainWindow::BuildUi() {
     last_map_stats_text_ = "No map loaded | LMB: entity | Alt+LMB: wall | RMB+WASD/QE(C): fly";
     last_studio_status_text_ = "Model Studio | Select any model on the left (Auto-Assemble is ON)";
     last_dialogue_status_text_ = "Dialogue Editor | Double-click a dialogue on the left or click + New";
+    last_texture_status_text_ = "Texture Studio | Select a texture, paste (Ctrl+V), or edit from 3D";
 
     map_stats_label_ = new QLabel(last_map_stats_text_, this);
     camera_status_label_ = new QLabel("", this);
@@ -666,7 +698,7 @@ void MainWindow::WireMapControllerSignals() {
         }
     });
 
-    // 4. TexturePatchDock -> MapDocumentController & ViewportWidget
+    // 4. TexturePatchDock -> MapDocumentController, ViewportWidget & Texture Studio
     connect(texture_patch_dock_, &TexturePatchDock::facePickModeToggled,
             this, &MainWindow::SetFacePickModeUi);
     connect(texture_patch_dock_, &TexturePatchDock::globalRemapEnabledToggled,
@@ -691,6 +723,8 @@ void MainWindow::WireMapControllerSignals() {
             map_doc_, &MapDocumentController::SaveTexturePatches);
     connect(texture_patch_dock_, &TexturePatchDock::exportTexturesToModRequested,
             map_doc_, &MapDocumentController::ExportTexturesToMod);
+    connect(texture_patch_dock_, &TexturePatchDock::editTextureInStudioRequested,
+            this, &MainWindow::OnEditWorldTextureInStudio);
 
     // 5. Обратные сигналы MapDocumentController -> MainWindow
     connect(map_doc_, &MapDocumentController::statusMessageRequested, this,
@@ -728,9 +762,12 @@ void MainWindow::WireMapControllerSignals() {
         if (texture_patch_dock_) {
             texture_patch_dock_->RefreshVfsTextureCatalog();
         }
+        if (texture_studio_) {
+            texture_studio_->RefreshCatalog();
+        }
     });
 
-    // 6. ModelStudio, DialogueEditor, SoundBrowser и DebugBridge
+    // 6. ModelStudio, DialogueEditor, TextureStudio, SoundBrowser и DebugBridge
     connect(model_studio_, &ModelStudioWidget::renderError, this, [this](const QString& msg) {
         QMessageBox::critical(this, "OpenGL Error (Model Studio)", msg);
     });
@@ -745,6 +782,8 @@ void MainWindow::WireMapControllerSignals() {
         }
     });
     connect(model_studio_, &ModelStudioWidget::actorBaked, this, &MainWindow::OnActorBaked);
+    connect(model_studio_, &ModelStudioWidget::editTextureInStudioRequested,
+            this, &MainWindow::OnEditModelTextureInStudio);
 
     dialogue_editor_->SetPlaytestStateProvider([this]() {
         return world_sim_dock_ ? world_sim_dock_->State() : rpg::RpgStateStore{};
@@ -771,6 +810,21 @@ void MainWindow::WireMapControllerSignals() {
         sound_browser_dock_->show();
         sound_browser_dock_->raise();
     });
+
+    connect(texture_studio_, &TextureStudioWidget::statusMessageRequested, this,
+            [this](const QString& msg, int timeout_ms) {
+                statusBar()->showMessage(msg, timeout_ms);
+            });
+    connect(texture_studio_, &TextureStudioWidget::studioStatusUpdated, this, [this](const QString& text) {
+        last_texture_status_text_ = text;
+        if (workspace_tabs_->currentIndex() == TabTextureStudio) {
+            camera_status_label_->setText(last_texture_status_text_);
+        }
+    });
+    connect(texture_studio_, &TextureStudioWidget::liveTextureChanged,
+            this, &MainWindow::OnLiveTextureChanged);
+    connect(texture_studio_, &TextureStudioWidget::textureSavedToMod,
+            this, &MainWindow::OnTextureSavedToMod);
 
     connect(sound_browser_dock_, &SoundBrowserDock::statusMessageRequested, this,
             [this](const QString& msg, int timeout_ms) {
@@ -1011,9 +1065,11 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         vfs::VirtualFileSystem new_vfs;
         const auto report = new_vfs.MountFromConfig(cfg);
 
+        textures::LiveTextureOverlay::Global().Clear();
         map_doc_->ResetForNewConfig();
         model_studio_->SetVfs(nullptr);
         dialogue_editor_->SetVfs(nullptr);
+        texture_studio_->SetVfs(nullptr);
         sound_browser_dock_->SetVfs(nullptr);
         texture_patch_dock_->SetVfs(nullptr);
 
@@ -1021,8 +1077,10 @@ void MainWindow::LoadConfig(const std::filesystem::path& config_path) {
         const std::size_t discovered = RefreshAllCatalogs();
         model_studio_->SetVfs(&vfs_, workspace_output_dir_);
         dialogue_editor_->SetVfs(&vfs_, workspace_output_dir_);
+        texture_studio_->SetVfs(&vfs_, workspace_output_dir_);
         sound_browser_dock_->SetVfs(&vfs_, workspace_output_dir_);
         texture_patch_dock_->SetVfs(&vfs_);
+        UpdateTextureStudioTabBadge();
 
         bsp_entries_ = vfs_.FindByExtension(".bsp");
         PopulateMapList();
@@ -1097,6 +1155,7 @@ void MainWindow::OnActorBaked(
     RefreshAllCatalogs();
     model_studio_->RefreshModelList();
     dialogue_editor_->SetVfs(&vfs_, workspace_output_dir_);
+    texture_studio_->SetVfs(&vfs_, workspace_output_dir_);
     sound_browser_dock_->SetVfs(&vfs_, workspace_output_dir_);
     texture_patch_dock_->RefreshVfsTextureCatalog();
 
@@ -1131,6 +1190,73 @@ void MainWindow::OnDialogueSaved(const QString& dialogue_id, const QString& /*sa
     statusBar()->showMessage(
         QString("Dialogue '%1' saved and indexed in VFS (ready for hot-reload in game)").arg(dialogue_id),
         5000);
+}
+
+void MainWindow::OnLiveTextureChanged(const QString& canonical_key) {
+    const std::string key = canonical_key.toStdString();
+    if (viewport_) {
+        viewport_->RefreshLiveTexture(key);
+    }
+    if (model_studio_) {
+        model_studio_->RefreshLiveTexture(key);
+    }
+    if (texture_patch_dock_) {
+        texture_patch_dock_->RefreshLivePreview();
+    }
+    UpdateTextureStudioTabBadge();
+}
+
+void MainWindow::OnTextureSavedToMod(const QString& /*saved_path*/, const QString& canonical_key) {
+    vfs_.MountOrRefreshDirectory("workspace", EffectiveWorkspaceDir(), "");
+    RefreshAllCatalogs();
+    if (texture_patch_dock_) {
+        texture_patch_dock_->RefreshVfsTextureCatalog();
+    }
+    if (texture_studio_) {
+        texture_studio_->RefreshCatalog();
+    }
+    if (debug_bridge_dock_) {
+        debug_bridge_dock_->TriggerHotReload("Saved texture " + canonical_key);
+    }
+    UpdateTextureStudioTabBadge();
+}
+
+void MainWindow::OnEditWorldTextureInStudio(const QString& texture_name, const QString& map_prefix) {
+    if (!texture_studio_ || texture_name.trimmed().isEmpty()) {
+        return;
+    }
+    if (texture_studio_->OpenWorldTexture(texture_name.toStdString(), map_prefix.toStdString())) {
+        workspace_tabs_->setCurrentIndex(TabTextureStudio);
+    }
+}
+
+void MainWindow::OnEditModelTextureInStudio(
+    const QString& raw_texture_path,
+    const QString& asset_dir,
+    const QString& source_prefix,
+    const TextureUvOverlay& uv_overlay) {
+    if (!texture_studio_ || raw_texture_path.trimmed().isEmpty()) {
+        return;
+    }
+    if (texture_studio_->OpenModelTexture(
+            raw_texture_path.toStdString(),
+            asset_dir.toStdString(),
+            source_prefix.toStdString(),
+            uv_overlay)) {
+        workspace_tabs_->setCurrentIndex(TabTextureStudio);
+    }
+}
+
+void MainWindow::UpdateTextureStudioTabBadge() {
+    if (!workspace_tabs_ || !texture_studio_) {
+        return;
+    }
+    const std::size_t live_cnt = texture_studio_->UnsavedLiveCount();
+    workspace_tabs_->setTabText(
+        TabTextureStudio,
+        live_cnt > 0
+            ? QString("Texture Studio (%1 live)").arg(live_cnt)
+            : QString("Texture Studio"));
 }
 
 void MainWindow::ApplyPatchUiState(const MapPatchUiState& st) {
@@ -1271,12 +1397,19 @@ void MainWindow::OnWorkspaceTabChanged(int new_index) {
     } else if (new_index == TabModelStudio) {
         map_stats_label_->setText("Model Studio | Double-click model to open | Space: Play/Pause | Left/Right: Step");
         camera_status_label_->setText(last_studio_status_text_);
-    } else {
+    } else if (new_index == TabDialogueEditor) {
         if (dialogue_editor_) {
             dialogue_editor_->RefreshCatalog();
         }
         map_stats_label_->setText("Dialogue Editor | Visual node & action editor | Playtest | Ctrl+S: Save");
         camera_status_label_->setText(last_dialogue_status_text_);
+    } else if (new_index == TabTextureStudio) {
+        if (texture_studio_) {
+            texture_studio_->RefreshCatalog();
+        }
+        map_stats_label_->setText(
+            "Texture Studio | Upscale, CAS Sharpen, UV Anchors, Live 3D Preview | Ctrl+C/V & Drag-n-Drop");
+        camera_status_label_->setText(last_texture_status_text_);
     }
 
     last_tab_index_ = new_index;

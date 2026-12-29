@@ -52,6 +52,12 @@ public:
                    bool prefer_hd,
                    bool force_reload = false);
     void ReloadTextures(const textures::TextureLoader* tex_loader, bool prefer_hd);
+
+    // Точечно перезаливает изменённую несохранённую текстуру из Texture Studio прямо на GPU
+    bool RefreshLiveTexture(std::string_view changed_key,
+                            const textures::TextureLoader* tex_loader,
+                            bool prefer_hd);
+
     void Render(const glm::mat4& view_proj,
                 const glm::vec3& camera_pos,
                 const WorldRenderSettings& settings,

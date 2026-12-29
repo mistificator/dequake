@@ -81,9 +81,11 @@ public:
 
     void RefreshSlotMaterials(ModelSlot slot, bool prefer_hd);
     void ReloadAllTextures(bool prefer_hd);
+    void RefreshLiveTexture(std::string_view changed_key);
 
-    // Возвращает исходный (нетесселлированный) ModelAsset слота
+    // Возвращает исходный (нетесселлированный) ModelAsset и загрузчик текстур слота
     std::shared_ptr<models::ModelAsset> SlotAsset(ModelSlot slot) const noexcept;
+    std::shared_ptr<textures::TextureLoader> SlotTextureLoader(ModelSlot slot) const noexcept;
     // Возвращает фактическое число вершин/треугольников с учётом активной тесселяции
     std::size_t SlotDisplayedVertexCount(ModelSlot slot) const noexcept;
     std::size_t SlotDisplayedTriangleCount(ModelSlot slot) const noexcept;

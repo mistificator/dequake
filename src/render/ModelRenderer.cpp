@@ -242,6 +242,25 @@ void ModelRenderer::UpdateModelMaterials(
     }
 }
 
+bool ModelRenderer::RefreshLiveTexture(
+    std::string_view changed_key,
+    const textures::TextureLoader* tex_loader,
+    bool prefer_hd) {
+    if (!initialized_ || !tex_loader) {
+        return false;
+    }
+
+    const auto res = texture_cache_.RefreshMatchingTextures(changed_key, tex_loader, prefer_hd);
+    if (res.needs_rebind) {
+        for (auto& [_, gpu] : models_) {
+            if (gpu.asset) {
+                BindMaterialsForGpuModel(gpu, gpu.asset->materials, tex_loader, prefer_hd);
+            }
+        }
+    }
+    return res.any_updated || res.needs_rebind;
+}
+
 std::vector<MaterialDiagnostic> ModelRenderer::GetModelDiagnostics(ModelId id) const {
     std::vector<MaterialDiagnostic> out;
     const auto it = models_.find(id);

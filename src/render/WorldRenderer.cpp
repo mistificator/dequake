@@ -362,6 +362,34 @@ void WorldRenderer::ReloadTextures(const textures::TextureLoader* tex_loader, bo
     }
 }
 
+bool WorldRenderer::RefreshLiveTexture(
+    std::string_view changed_key,
+    const textures::TextureLoader* tex_loader,
+    bool prefer_hd) {
+    if (!initialized_ || !tex_loader) {
+        return false;
+    }
+
+    const auto res = texture_cache_.RefreshMatchingTextures(changed_key, tex_loader, prefer_hd);
+    if (res.needs_rebind) {
+        for (auto& b : batches_) {
+            if (!b.is_sky) {
+                b.texture_id = texture_cache_.GetOrLoad(b.texture_name, tex_loader, prefer_hd);
+            }
+        }
+    }
+
+    bool updated = res.any_updated || res.needs_rebind;
+    if (!skybox_config_.name.empty()) {
+        const std::string low_key = util::ToLowerAscii(changed_key);
+        if (low_key.empty() || low_key.find("env/") != std::string::npos) {
+            UploadSkybox(tex_loader, prefer_hd);
+            updated = true;
+        }
+    }
+    return updated;
+}
+
 void WorldRenderer::Render(
     const glm::mat4& view_proj,
     const glm::vec3& camera_pos,

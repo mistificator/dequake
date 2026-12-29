@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -43,6 +44,7 @@ public:
                           bool preserve_face_selection = false);
     void SetSkybox(const render::SkyboxConfig& config, bool force_reload = false);
     void ReloadTextures(bool prefer_hd);
+    void RefreshLiveTexture(std::string_view changed_key);
 
     void SetEntityScene(const vfs::VirtualFileSystem* vfs,
                         std::string map_prefix,

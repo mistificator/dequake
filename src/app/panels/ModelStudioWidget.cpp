@@ -252,6 +252,13 @@ void ModelStudioWidget::BuildUi() {
         slot_ui_[i].path_label->setWordWrap(true);
         top_row->addWidget(slot_ui_[i].path_label, 1);
 
+        slot_ui_[i].edit_tex_button = new QPushButton("Tex...", slot_box);
+        slot_ui_[i].edit_tex_button->setFixedWidth(48);
+        slot_ui_[i].edit_tex_button->setEnabled(false);
+        slot_ui_[i].edit_tex_button->setToolTip(
+            "Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)");
+        top_row->addWidget(slot_ui_[i].edit_tex_button);
+
         slot_ui_[i].clear_button = new QPushButton("X", slot_box);
         slot_ui_[i].clear_button->setFixedWidth(26);
         slot_ui_[i].clear_button->setEnabled(false);
@@ -295,6 +302,9 @@ void ModelStudioWidget::BuildUi() {
             s_layout->addWidget(head_variant_row_widget_);
         }
 
+        connect(slot_ui_[i].edit_tex_button, &QPushButton::clicked, this, [this, slot]() {
+            OpenSlotTextureInStudio(slot);
+        });
         connect(slot_ui_[i].clear_button, &QPushButton::clicked, this, [this, slot]() {
             OnClearSlot(slot);
         });
@@ -421,6 +431,10 @@ void ModelStudioWidget::BuildUi() {
     auto* mat_ctrl_row = new QHBoxLayout();
     show_missing_only_check_ = new QCheckBox("Show MISSING only", mat_widget);
     mat_ctrl_row->addWidget(show_missing_only_check_, 1);
+    edit_mat_tex_btn_ = new QPushButton("Edit in Texture Studio", mat_widget);
+    edit_mat_tex_btn_->setEnabled(false);
+    edit_mat_tex_btn_->setToolTip("Open selected material texture in Texture Studio with this submesh's UV overlay");
+    mat_ctrl_row->addWidget(edit_mat_tex_btn_);
     auto* copy_missing_btn = new QPushButton("Copy Missing", mat_widget);
     mat_ctrl_row->addWidget(copy_missing_btn);
     mat_layout->addLayout(mat_ctrl_row);
@@ -433,8 +447,10 @@ void ModelStudioWidget::BuildUi() {
     materials_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     materials_table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     materials_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    materials_table_->setSelectionMode(QAbstractItemView::SingleSelection);
     materials_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     materials_table_->setAlternatingRowColors(true);
+    materials_table_->setContextMenuPolicy(Qt::CustomContextMenu);
     mat_layout->addWidget(materials_table_, 1);
 
     materials_tab_index_ = right_tabs_->addTab(mat_widget, "Materials");
@@ -640,6 +656,35 @@ void ModelStudioWidget::BuildUi() {
     connect(show_missing_only_check_, &QCheckBox::toggled,
             this, [this](bool) { RefreshMaterialDiagnostics(); });
     connect(copy_missing_btn, &QPushButton::clicked, this, &ModelStudioWidget::OnCopyMissingShaders);
+    connect(edit_mat_tex_btn_, &QPushButton::clicked, this, &ModelStudioWidget::OnEditSelectedMaterialInStudio);
+    connect(materials_table_, &QTableWidget::itemSelectionChanged, this, [this]() {
+        const int row = materials_table_->currentRow();
+        edit_mat_tex_btn_->setEnabled(row >= 0);
+    });
+    connect(materials_table_, &QTableWidget::cellDoubleClicked, this, [this](int, int) {
+        OnEditSelectedMaterialInStudio();
+    });
+    connect(materials_table_, &QTableWidget::customContextMenuRequested,
+            this, [this](const QPoint& pos) {
+                const int row = materials_table_->rowAt(pos.y());
+                if (row < 0) return;
+                materials_table_->selectRow(row);
+                QMenu menu(this);
+                QAction* edit_act = menu.addAction("Edit in Texture Studio (with UV)");
+                connect(edit_act, &QAction::triggered, this, &ModelStudioWidget::OnEditSelectedMaterialInStudio);
+                if (const auto* tex_item = materials_table_->item(row, 2);
+                    tex_item && !tex_item->text().isEmpty()) {
+                    const QString tex = tex_item->text();
+                    QAction* copy_act = menu.addAction("Copy Shader / Texture Path");
+                    connect(copy_act, &QAction::triggered, this, [this, tex]() {
+                        if (auto* cb = QApplication::clipboard()) {
+                            cb->setText(tex);
+                            emit statusMessageRequested("Copied: " + tex, 2500);
+                        }
+                    });
+                }
+                menu.exec(materials_table_->viewport()->mapToGlobal(pos));
+            });
 
     // Bake / Export
     connect(bake_panel_, &ActorBakePanel::autoFitQ2BoxRequested, this, &ModelStudioWidget::OnAutoFitQ2Box);
@@ -689,6 +734,12 @@ void ModelStudioWidget::RefreshModelList() {
     tex_loader_cache_.clear();
     all_models_ = vfs_ ? models::ModelLoader::ListSupportedModels(*vfs_) : std::vector<vfs::FileEntry>{};
     PopulateModelList();
+}
+
+void ModelStudioWidget::RefreshLiveTexture(std::string_view changed_key) {
+    if (viewport_) {
+        viewport_->RefreshLiveTexture(changed_key);
+    }
 }
 
 std::shared_ptr<textures::TextureLoader> ModelStudioWidget::GetOrCreateTextureLoader(
@@ -783,6 +834,111 @@ void ModelStudioWidget::SelectSlotSkinByPath(ModelSlot slot, std::string_view sk
             }
         }
     }
+}
+
+TextureUvOverlay ModelStudioWidget::BuildUvOverlayForSlot(
+    ModelSlot slot,
+    int active_submesh_filter) const {
+    TextureUvOverlay ov;
+    const auto asset = viewport_->SlotAsset(slot);
+    if (!asset) {
+        return ov;
+    }
+
+    ov.model_label = std::string(util::FileName(asset->source_virtual_path)) +
+                     " [" + SlotShortName(slot) + "]";
+    ov.submeshes.reserve(asset->meshes.size());
+
+    for (const auto& sub : asset->meshes) {
+        TextureUvSubmesh us;
+        us.name = sub.name;
+        if (sub.material_index < asset->materials.size()) {
+            const auto& mat = asset->materials[sub.material_index];
+            us.material_name = mat.name;
+            us.texture_path = mat.diffuse_texture_path;
+        }
+        us.uvs.reserve(sub.vertices.size());
+        for (const auto& v : sub.vertices) {
+            us.uvs.emplace_back(v.uv.x, v.uv.y);
+        }
+        us.indices = sub.indices;
+        ov.submeshes.push_back(std::move(us));
+    }
+
+    if (active_submesh_filter >= 0 &&
+        static_cast<std::size_t>(active_submesh_filter) < ov.submeshes.size()) {
+        ov.active_submesh_filter = active_submesh_filter;
+    } else {
+        ov.active_submesh_filter = -1;
+    }
+    return ov;
+}
+
+void ModelStudioWidget::OpenSlotTextureInStudio(
+    ModelSlot slot,
+    const std::string& explicit_tex_path,
+    int submesh_filter) {
+    if (!vfs_) {
+        return;
+    }
+    const auto asset = viewport_->SlotAsset(slot);
+    if (!asset) {
+        return;
+    }
+
+    std::string raw_tex = explicit_tex_path;
+    if (raw_tex.empty()) {
+        for (const auto& sub : asset->meshes) {
+            if (sub.material_index < asset->materials.size()) {
+                const auto& mat = asset->materials[sub.material_index];
+                if (!mat.diffuse_texture_path.empty()) {
+                    raw_tex = mat.diffuse_texture_path;
+                    break;
+                }
+            }
+        }
+    }
+    if (raw_tex.empty()) {
+        for (const auto& mat : asset->materials) {
+            if (!mat.diffuse_texture_path.empty()) {
+                raw_tex = mat.diffuse_texture_path;
+                break;
+            }
+            if (!mat.name.empty()) {
+                raw_tex = mat.name;
+                break;
+            }
+        }
+    }
+
+    const std::string asset_dir = util::ParentDir(asset->source_virtual_path);
+    if (raw_tex.empty()) {
+        raw_tex = asset_dir + "skin.pcx";
+    }
+
+    const std::string prefix = vfs_->FindMountPrefix(asset->source_virtual_path);
+    TextureUvOverlay uv = BuildUvOverlayForSlot(slot, submesh_filter);
+
+    emit editTextureInStudioRequested(
+        QString::fromStdString(raw_tex),
+        QString::fromStdString(asset_dir),
+        QString::fromStdString(prefix),
+        uv);
+}
+
+void ModelStudioWidget::OnEditSelectedMaterialInStudio() {
+    if (!materials_table_) return;
+    const int row = materials_table_->currentRow();
+    if (row < 0) return;
+
+    const auto* slot_item = materials_table_->item(row, 0);
+    const auto* tex_item = materials_table_->item(row, 2);
+    if (!slot_item) return;
+
+    const auto slot = static_cast<ModelSlot>(slot_item->data(Qt::UserRole).toInt());
+    const int submesh_idx = slot_item->data(Qt::UserRole + 1).toInt();
+    const std::string tex = tex_item ? tex_item->text().toStdString() : std::string{};
+    OpenSlotTextureInStudio(slot, tex, submesh_idx);
 }
 
 void ModelStudioWidget::OnTessellationLevelChanged(int level) {
@@ -1376,9 +1532,11 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
         auto& ui = slot_ui_[i];
         if (asset) {
             ui.path_label->setText(QString::fromStdString(asset->source_virtual_path));
+            ui.edit_tex_button->setEnabled(true);
             ui.clear_button->setEnabled(true);
         } else {
             ui.path_label->setText("<empty>");
+            ui.edit_tex_button->setEnabled(false);
             ui.clear_button->setEnabled(false);
         }
     }
@@ -1498,8 +1656,10 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
     std::size_t hidden_cnt = 0;
 
     materials_table_->setRowCount(0);
+    std::array<int, kModelSlotCount> submesh_counters{};
 
     for (const auto& item : all_diags) {
+        const int submesh_idx = submesh_counters[SlotIdx(item.slot)]++;
         const auto& d = item.diag;
         if (d.is_non_visual) {
             ++hidden_cnt;
@@ -1534,7 +1694,10 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
             status_col = QColor(200, 205, 215);
         }
 
-        materials_table_->setItem(row, 0, new QTableWidgetItem(SlotShortName(item.slot)));
+        auto* slot_item = new QTableWidgetItem(SlotShortName(item.slot));
+        slot_item->setData(Qt::UserRole, static_cast<int>(item.slot));
+        slot_item->setData(Qt::UserRole + 1, submesh_idx);
+        materials_table_->setItem(row, 0, slot_item);
         materials_table_->setItem(row, 1, new QTableWidgetItem(QString::fromStdString(d.submesh_name)));
         materials_table_->setItem(row, 2, new QTableWidgetItem(shader_str));
 
@@ -1544,6 +1707,9 @@ void ModelStudioWidget::RefreshMaterialDiagnostics() {
     }
 
     last_missing_material_count_ = missing_cnt;
+    if (edit_mat_tex_btn_) {
+        edit_mat_tex_btn_->setEnabled(materials_table_->currentRow() >= 0);
+    }
 
     if (all_diags.empty()) {
         materials_summary_label_->setText("No materials loaded");

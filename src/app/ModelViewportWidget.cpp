@@ -291,8 +291,47 @@ void ModelViewportWidget::ReloadAllTextures(bool prefer_hd) {
     update();
 }
 
+void ModelViewportWidget::RefreshLiveTexture(std::string_view changed_key) {
+    if (!gl_initialized_) {
+        return;
+    }
+
+    std::vector<const textures::TextureLoader*> loaders;
+    loaders.reserve(kModelSlotCount);
+    for (const auto& st : slots_) {
+        if (!st.asset || st.gpu_id == render::kInvalidModelId || !st.tex_loader) {
+            continue;
+        }
+        const auto* raw = st.tex_loader.get();
+        if (std::find(loaders.begin(), loaders.end(), raw) == loaders.end()) {
+            loaders.push_back(raw);
+        }
+    }
+    if (loaders.empty()) {
+        return;
+    }
+
+    makeCurrent();
+    bool any_updated = false;
+    for (const auto* loader : loaders) {
+        if (model_renderer_.RefreshLiveTexture(changed_key, loader, prefer_hd_)) {
+            any_updated = true;
+        }
+    }
+    doneCurrent();
+
+    if (any_updated) {
+        emit materialDiagnosticsUpdated();
+        update();
+    }
+}
+
 std::shared_ptr<models::ModelAsset> ModelViewportWidget::SlotAsset(ModelSlot slot) const noexcept {
     return slots_[SlotIdx(slot)].asset;
+}
+
+std::shared_ptr<textures::TextureLoader> ModelViewportWidget::SlotTextureLoader(ModelSlot slot) const noexcept {
+    return slots_[SlotIdx(slot)].tex_loader;
 }
 
 std::size_t ModelViewportWidget::SlotDisplayedVertexCount(ModelSlot slot) const noexcept {

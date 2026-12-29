@@ -11,6 +11,7 @@
 #include "panels/ResourceBrowserWidget.hpp"
 #include "panels/SoundBrowserDock.hpp"
 #include "panels/TexturePatchDock.hpp"
+#include "panels/TextureStudioWidget.hpp"
 #include "panels/WorldStateSimDock.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
@@ -47,7 +48,8 @@ private:
     enum WorkspaceTab : int {
         TabMapViewer = 0,
         TabModelStudio = 1,
-        TabDialogueEditor = 2
+        TabDialogueEditor = 2,
+        TabTextureStudio = 3
     };
 
     enum LogicLinkUiMode : int {
@@ -70,6 +72,16 @@ private:
                       const QString& baked_model_vpath);
     void OnEditDialogueRequested(const QString& dialogue_id);
     void OnDialogueSaved(const QString& dialogue_id, const QString& saved_path);
+
+    // Texture Studio: живая синхронизация и переходы из 3D-вьюпортов
+    void OnLiveTextureChanged(const QString& canonical_key);
+    void OnTextureSavedToMod(const QString& saved_path, const QString& canonical_key);
+    void OnEditWorldTextureInStudio(const QString& texture_name, const QString& map_prefix);
+    void OnEditModelTextureInStudio(const QString& raw_texture_path,
+                                    const QString& asset_dir,
+                                    const QString& source_prefix,
+                                    const TextureUvOverlay& uv_overlay);
+    void UpdateTextureStudioTabBadge();
 
     // Упаковка, установка/обновление и запуск мода
     std::filesystem::path EffectiveWorkspaceDir() const;
@@ -108,12 +120,14 @@ private:
     QString last_map_camera_text_;
     QString last_studio_status_text_;
     QString last_dialogue_status_text_;
+    QString last_texture_status_text_;
 
     QTabWidget* workspace_tabs_ = nullptr;
     QMainWindow* map_workspace_ = nullptr;
     ViewportWidget* viewport_ = nullptr;
     ModelStudioWidget* model_studio_ = nullptr;
     DialogueEditorWidget* dialogue_editor_ = nullptr;
+    TextureStudioWidget* texture_studio_ = nullptr;
 
     QToolBar* viewport_toolbar_ = nullptr;
     QDockWidget* maps_dock_ = nullptr;

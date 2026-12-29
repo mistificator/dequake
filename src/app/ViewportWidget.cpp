@@ -96,6 +96,28 @@ void ViewportWidget::ReloadTextures(bool prefer_hd) {
     }
 }
 
+void ViewportWidget::RefreshLiveTexture(std::string_view changed_key) {
+    if (!gl_initialized_) {
+        return;
+    }
+
+    makeCurrent();
+    bool updated = false;
+    if (tex_loader_) {
+        if (world_renderer_.RefreshLiveTexture(changed_key, tex_loader_.get(), prefer_hd_)) {
+            updated = true;
+        }
+    }
+    if (map_entity_scene_.RefreshLiveTexture(changed_key, prefer_hd_)) {
+        updated = true;
+    }
+    doneCurrent();
+
+    if (updated) {
+        update();
+    }
+}
+
 void ViewportWidget::ApplyEntitySceneNow(
     std::vector<config::EntityBox> boxes,
     std::unordered_map<int, patches::EntityPatchStatus> patch_statuses) {
@@ -276,11 +298,9 @@ glm::vec3 ViewportWidget::ComputePlacementOrigin(
         const render::Ray view_ray{ cam_pos, cam_fwd };
         if (const auto hit = world_raycast_mesh_.Raycast(view_ray, 512.0f, true)) {
             if (hit->normal.z >= 0.5f) {
-                // Попали прямо в пол — ставим сущность точно в точку прицела
                 out_snapped_to_floor = true;
                 return glm::vec3(hit->point.x, hit->point.y, hit->point.z - mins.z + 1.0f);
             }
-            // Попали в стену/потолок — отступаем от поверхности на полкорпуса и ищем пол ниже
             candidate = hit->point + hit->normal * (half_xy + 4.0f);
             if (hit->normal.z < -0.5f) {
                 candidate.z -= body_height;

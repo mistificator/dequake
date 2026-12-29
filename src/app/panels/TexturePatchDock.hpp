@@ -33,6 +33,7 @@ public:
 
     void SetVfs(const vfs::VirtualFileSystem* vfs);
     void RefreshVfsTextureCatalog();
+    void RefreshLivePreview();
 
     void SetMapContext(
         const bsp::BspMap* map,
@@ -64,6 +65,8 @@ signals:
     void globalRemapApplied(const QString& original_texture, const patches::TextureRemapRule& rule);
     void globalRemapRemoved(const QString& original_texture);
     void clearMapTexturePatchRequested();
+
+    void editTextureInStudioRequested(const QString& texture_name, const QString& map_prefix);
 
     void saveTexturePatchesRequested();
     void exportTexturesToModRequested();
@@ -100,6 +103,7 @@ private:
     void OnRevertMapRule();
     void OnRevertGlobalRule();
     void OnRemoveSelectedOverride();
+    void OnEditInTextureStudio();
 
     std::string CurrentOriginalTexture() const;
     patches::TextureRemapRule BuildRuleFromUi() const;
@@ -158,6 +162,7 @@ private:
     QPushButton* revert_face_btn_ = nullptr;
     QPushButton* revert_map_btn_ = nullptr;
     QPushButton* revert_global_btn_ = nullptr;
+    QPushButton* edit_in_studio_btn_ = nullptr;
 
     // Нижние вкладки
     QTabWidget* tabs_ = nullptr;

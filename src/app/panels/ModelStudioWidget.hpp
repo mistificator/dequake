@@ -8,6 +8,7 @@
 #include "models/WeaponCatalog.hpp"
 #include "panels/ActorBakePanel.hpp"
 #include "panels/ResourceBrowserWidget.hpp"
+#include "panels/TextureCanvasWidget.hpp"
 #include "textures/TextureLoader.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
@@ -46,6 +47,7 @@ public:
 
     void SetVfs(const vfs::VirtualFileSystem* vfs, std::filesystem::path workspace_output_dir = {});
     void RefreshModelList();
+    void RefreshLiveTexture(std::string_view changed_key);
     void OpenModel(const std::string& virtual_path);
 
 signals:
@@ -55,11 +57,16 @@ signals:
     void actorBaked(const QString& output_root_dir,
                     const QString& actor_id,
                     const QString& baked_model_vpath);
+    void editTextureInStudioRequested(const QString& raw_texture_path,
+                                      const QString& asset_dir,
+                                      const QString& source_prefix,
+                                      const TextureUvOverlay& uv_overlay);
 
 private:
     struct SlotUi {
         QLabel* path_label = nullptr;
         QComboBox* skin_combo = nullptr;
+        QPushButton* edit_tex_button = nullptr;
         QPushButton* clear_button = nullptr;
         std::vector<models::Q3SkinOption> skin_options;
     };
@@ -101,6 +108,10 @@ private:
     void OnSlotSkinChanged(ModelSlot slot, int combo_index);
     void OnClearSlot(ModelSlot slot);
     void OnTessellationLevelChanged(int level);
+
+    TextureUvOverlay BuildUvOverlayForSlot(ModelSlot slot, int active_submesh_filter = -1) const;
+    void OpenSlotTextureInStudio(ModelSlot slot, const std::string& explicit_tex_path = {}, int submesh_filter = -1);
+    void OnEditSelectedMaterialInStudio();
 
     void RefreshSlotInfoUi();
     void RefreshAnimationControls();
@@ -190,6 +201,7 @@ private:
     // Вкладка 3: Materials / Shaders diagnostics
     QLabel* materials_summary_label_ = nullptr;
     QCheckBox* show_missing_only_check_ = nullptr;
+    QPushButton* edit_mat_tex_btn_ = nullptr;
     QTableWidget* materials_table_ = nullptr;
     std::size_t last_missing_material_count_ = 0;
 

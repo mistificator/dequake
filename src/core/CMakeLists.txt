@@ -104,6 +104,10 @@ add_library(dequake_core STATIC
     textures/TextureAtlasPacker.cpp
     textures/TextureLoader.hpp
     textures/TextureLoader.cpp
+    textures/LiveTextureOverlay.hpp
+    textures/LiveTextureOverlay.cpp
+    textures/TextureProcessor.hpp
+    textures/TextureProcessor.cpp
     textures/WalWriter.hpp
     textures/WalWriter.cpp
     patches/TexturePatchSet.hpp

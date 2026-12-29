@@ -288,6 +288,11 @@ void TexturePatchDock::BuildUi() {
     rev_row->addWidget(revert_global_btn_);
     surf_lay->addLayout(rev_row);
 
+    edit_in_studio_btn_ = new QPushButton("Edit Texture in Texture Studio...", surf_box);
+    edit_in_studio_btn_->setToolTip(
+        "Open this wall/target texture in Texture Studio (sharpen, upscale, live unsaved 3D preview)");
+    surf_lay->addWidget(edit_in_studio_btn_);
+
     root->addWidget(surf_box);
 
     // --- 3. Вкладки: VFS Textures / Map Textures / Active Overrides ---
@@ -389,8 +394,10 @@ void TexturePatchDock::BuildUi() {
     connect(clear_target_btn_, &QPushButton::clicked, this, [this]() {
         target_tex_edit_->clear();
         RefreshPreviewPixmaps();
+        UpdateButtonsEnabled();
     });
     connect(target_tex_edit_, &QLineEdit::editingFinished, this, &TexturePatchDock::RefreshPreviewPixmaps);
+    connect(target_tex_edit_, &QLineEdit::textChanged, this, [this](const QString&) { UpdateButtonsEnabled(); });
 
     for (auto* sp : { tint_r_spin_, tint_g_spin_, tint_b_spin_, sat_spin_ }) {
         connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
@@ -406,6 +413,7 @@ void TexturePatchDock::BuildUi() {
     connect(revert_face_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertFace);
     connect(revert_map_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertMapRule);
     connect(revert_global_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnRevertGlobalRule);
+    connect(edit_in_studio_btn_, &QPushButton::clicked, this, &TexturePatchDock::OnEditInTextureStudio);
 
     // Вкладка 1: VFS Texture Browser
     connect(vfs_source_combo_, &QComboBox::currentIndexChanged, this, &TexturePatchDock::PopulateVfsTextureList);
@@ -425,6 +433,12 @@ void TexturePatchDock::BuildUi() {
             this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
                 if (is_empty || is_folder || id.isEmpty()) return;
                 menu->addSeparator();
+
+                QAction* studio_act = menu->addAction("Edit in Texture Studio");
+                connect(studio_act, &QAction::triggered, this, [this, id]() {
+                    const std::string pref = map_tex_loader_ ? map_tex_loader_->Prefix() : std::string{};
+                    emit editTextureInStudioRequested(id, QString::fromStdString(pref));
+                });
 
                 QAction* use_act = menu->addAction("Use as Target Texture");
                 connect(use_act, &QAction::triggered, this, [this, id]() {
@@ -492,13 +506,19 @@ void TexturePatchDock::BuildUi() {
             });
     connect(map_tex_browser_, &ResourceBrowserWidget::customContextMenuRequested,
             this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
-                if (is_empty || is_folder || id.isEmpty() || read_only_) return;
+                if (is_empty || is_folder || id.isEmpty()) return;
+                menu->addSeparator();
+
+                QAction* studio_act = menu->addAction("Edit in Texture Studio");
+                connect(studio_act, &QAction::triggered, this, [this, id]() {
+                    const std::string pref = map_tex_loader_ ? map_tex_loader_->Prefix() : std::string{};
+                    emit editTextureInStudioRequested(id, QString::fromStdString(pref));
+                });
+
+                if (read_only_) return;
                 const std::string orig = id.toStdString();
                 const bool has_map_ov = map_patch_ && (map_patch_->FindMapRemap(orig) != nullptr);
                 const bool has_glob_ov = global_rules_ && (global_rules_->FindRule(orig) != nullptr);
-                if (!has_map_ov && !has_glob_ov) return;
-
-                menu->addSeparator();
                 if (has_map_ov) {
                     QAction* rm_map = menu->addAction("Revert Map Remap");
                     connect(rm_map, &QAction::triggered, this, [this, id]() {
@@ -538,6 +558,13 @@ void TexturePatchDock::SetVfs(const vfs::VirtualFileSystem* vfs) {
     vfs_ = vfs;
     ext_loader_cache_.clear();
     RefreshVfsTextureCatalog();
+}
+
+void TexturePatchDock::RefreshLivePreview() {
+    RefreshPreviewPixmaps();
+    if (vfs_tex_browser_) {
+        UpdateBrowserPreview(vfs_tex_browser_->SelectedItemId());
+    }
 }
 
 void TexturePatchDock::RefreshVfsTextureCatalog() {
@@ -1017,6 +1044,8 @@ void TexturePatchDock::UpdateButtonsEnabled() {
     revert_map_btn_->setEnabled(editable && has_map_ov);
     revert_global_btn_->setEnabled(editable && has_glob_ov);
 
+    edit_in_studio_btn_->setEnabled(has_orig || !target_tex_edit_->text().trimmed().isEmpty());
+
     remove_override_btn_->setEnabled(editable);
     clear_map_patch_btn_->setEnabled(editable && map_patch_ && map_patch_->HasChanges());
     save_json_btn_->setEnabled(has_map);
@@ -1127,6 +1156,16 @@ void TexturePatchDock::OnRemoveSelectedOverride() {
     } else if (kind == "global") {
         emit globalRemapRemoved(item->data(Qt::UserRole + 1).toString());
     }
+}
+
+void TexturePatchDock::OnEditInTextureStudio() {
+    const std::string target_raw = target_tex_edit_->text().trimmed().toStdString();
+    const std::string tex = !target_raw.empty() ? target_raw : CurrentOriginalTexture();
+    if (tex.empty()) {
+        return;
+    }
+    const std::string pref = map_tex_loader_ ? map_tex_loader_->Prefix() : std::string{};
+    emit editTextureInStudioRequested(QString::fromStdString(tex), QString::fromStdString(pref));
 }
 
 } // namespace dequake::app

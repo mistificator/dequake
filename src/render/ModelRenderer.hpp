@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -73,6 +74,11 @@ public:
                               const textures::TextureLoader* tex_loader,
                               bool prefer_hd,
                               bool clear_cache = true);
+
+    // Точечно перезаливает живую текстуру из Texture Studio прямо в GPU (без сброса анимации и VBO)
+    bool RefreshLiveTexture(std::string_view changed_key,
+                            const textures::TextureLoader* tex_loader,
+                            bool prefer_hd);
 
     std::vector<MaterialDiagnostic> GetModelDiagnostics(ModelId id) const;
 

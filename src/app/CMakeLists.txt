@@ -52,6 +52,10 @@ add_executable(dequake_studio
     panels/ResourceBrowserWidget.cpp
     panels/DialogueNodeEditorPanel.hpp
     panels/DialogueNodeEditorPanel.cpp
+    panels/TextureCanvasWidget.hpp
+    panels/TextureCanvasWidget.cpp
+    panels/TextureStudioWidget.hpp
+    panels/TextureStudioWidget.cpp
     ${CMAKE_SOURCE_DIR}/shaders/shaders.qrc
 )
 
