@@ -50,6 +50,10 @@ public:
 signals:
     void entitySelected(int entity_index);
     void focusEntityRequested(int entity_index);
+    void openModelInStudioRequested(const QString& model_path,
+                                    const QString& player_skin,
+                                    int skin_index,
+                                    const QString& weapon_model_path);
 
     void propertySetRequested(int entity_index, const QString& key, const QString& value);
     void propertyRemoveRequested(int entity_index, const QString& key);
@@ -81,6 +85,8 @@ private:
     void PopulatePatchSummaryList();
     void UpdateEditButtonsState(const bsp::Entity* entity);
 
+    std::string ResolveSelectedModelPath(const bsp::Entity* entity) const;
+    void OnOpenModelInStudio();
     void ApplyRpgTextField(const char* key, const QString& raw_text);
     void ApplyLinkHelper();
     void GenerateUniqueLinkName();
@@ -113,6 +119,7 @@ private:
     QLabel* selected_header_label_ = nullptr;
     QLabel* model_status_label_ = nullptr;
     QPushButton* focus_button_ = nullptr;
+    QPushButton* open_model_studio_btn_ = nullptr;
 
     // Вкладки нижней части
     QTabWidget* detail_tabs_ = nullptr;

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -15,19 +16,26 @@
 #include <QBrush>
 #include <QClipboard>
 #include <QColor>
+#include <QCompleter>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
+#include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStringList>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QVariant>
+
+#include <nlohmann/json.hpp>
 
 namespace dequake::app {
 
@@ -72,6 +80,329 @@ std::filesystem::path Utf8ToPath(std::string_view utf8) {
     if (utf8.empty()) return {};
     return std::filesystem::path(
         std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
+std::string ResolveBaseVfsPath(
+    const vfs::VirtualFileSystem& vfs,
+    std::string_view raw_path,
+    const std::string& norm_prefix,
+    const std::string& fallback_dir = {}) {
+    const std::string norm = util::NormalizeVirtualPath(raw_path);
+    if (norm.empty()) {
+        return {};
+    }
+    if (!norm_prefix.empty() && !norm.starts_with(norm_prefix) && vfs.Exists(norm_prefix + norm)) {
+        return norm_prefix + norm;
+    }
+    if (vfs.Exists(norm)) {
+        return norm;
+    }
+    if (!fallback_dir.empty() && norm.find('/') == std::string::npos) {
+        const std::string in_dir = fallback_dir + norm;
+        if (!norm_prefix.empty() && !in_dir.starts_with(norm_prefix) && vfs.Exists(norm_prefix + in_dir)) {
+            return norm_prefix + in_dir;
+        }
+        if (vfs.Exists(in_dir)) {
+            return in_dir;
+        }
+    }
+    return {};
+}
+
+std::string TryFindCompanionMd5(
+    const vfs::VirtualFileSystem& vfs,
+    const std::string& base_path,
+    const std::string& norm_prefix,
+    bool is_weapon) {
+    const std::string lower = util::ToLowerAscii(base_path);
+    if (lower.ends_with(".md5mesh")) {
+        return base_path;
+    }
+
+    // 1. Манифест запечённого актёра actor.dqmodel.json
+    const std::string manifest_vpath = models::ModelLoader::ResolveManifestVirtualPath(vfs, base_path);
+    if (const auto txt = vfs.ReadText(manifest_vpath)) {
+        const auto root = nlohmann::json::parse(*txt, nullptr, false);
+        if (!root.is_discarded() && root.is_object()) {
+            const char* key = is_weapon ? "md5_weapon_model" : "md5_model";
+            if (root.contains(key) && root[key].is_string()) {
+                const std::string md5_rel = util::NormalizeVirtualPath(root[key].get<std::string>());
+                if (!md5_rel.empty()) {
+                    if (!norm_prefix.empty() && !md5_rel.starts_with(norm_prefix) &&
+                        vfs.Exists(norm_prefix + md5_rel)) {
+                        return norm_prefix + md5_rel;
+                    }
+                    if (vfs.Exists(md5_rel)) {
+                        return md5_rel;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Стандартная раскладка Quake II Remastered: <dir>md5/<stem>.md5mesh
+    const std::string dir = util::ParentDir(base_path);
+    const std::string stem = util::ToLowerAscii(util::FileStem(base_path));
+    if (stem.empty()) {
+        return {};
+    }
+    const std::string md5_name = "md5/" + stem + ".md5mesh";
+
+    if (!norm_prefix.empty() && !dir.starts_with(norm_prefix)) {
+        const std::string cand = norm_prefix + dir + md5_name;
+        if (vfs.Exists(cand)) {
+            return cand;
+        }
+    }
+    {
+        const std::string cand = dir + md5_name;
+        if (vfs.Exists(cand)) {
+            return cand;
+        }
+    }
+    const std::string mount_pref = vfs.FindMountPrefix(base_path);
+    if (!mount_pref.empty() && dir.starts_with(mount_pref)) {
+        const std::string cand = dir.substr(mount_pref.size()) + md5_name;
+        if (vfs.Exists(cand)) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+std::string LookupManifestSkinPath(
+    const vfs::VirtualFileSystem& vfs,
+    const std::string& model_vpath,
+    int skin_index) {
+    if (skin_index < 0) {
+        return {};
+    }
+    const std::string manifest_vpath = models::ModelLoader::ResolveManifestVirtualPath(vfs, model_vpath);
+    const auto txt = vfs.ReadText(manifest_vpath);
+    if (!txt) {
+        return {};
+    }
+    const auto root = nlohmann::json::parse(*txt, nullptr, false);
+    if (root.is_discarded() || !root.is_object() ||
+        !root.contains("skins") || !root["skins"].is_array()) {
+        return {};
+    }
+    for (const auto& entry : root["skins"]) {
+        if (!entry.is_object()) continue;
+        if (entry.value("index", -1) == skin_index &&
+            entry.contains("path") && entry["path"].is_string()) {
+            return util::NormalizeVirtualPath(entry["path"].get<std::string>());
+        }
+    }
+    return {};
+}
+
+int FindSkinOptionIndexByPathOrStem(
+    const std::vector<models::Q3SkinOption>& options,
+    std::string_view raw_path_or_name) {
+    const std::string norm = util::ToLowerAscii(util::NormalizeVirtualPath(raw_path_or_name));
+    if (norm.empty()) {
+        return -1;
+    }
+    const std::string target_stem = util::ToLowerAscii(util::FileStem(norm));
+
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        if (util::EqualsIgnoreCase(options[i].virtual_path, norm)) {
+            return static_cast<int>(i);
+        }
+    }
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        if (util::EqualsIgnoreCase(options[i].skin_name, target_stem)) {
+            return static_cast<int>(i);
+        }
+    }
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        const std::string opt_stem = util::ToLowerAscii(util::FileStem(options[i].virtual_path));
+        if (!opt_stem.empty() && opt_stem == target_stem) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::string FindPlayerSkinFileInVfs(
+    const vfs::VirtualFileSystem& vfs,
+    const std::string& norm_prefix,
+    std::string_view player_skin_value) {
+    const std::string norm = util::ToLowerAscii(util::NormalizeVirtualPath(player_skin_value));
+    if (norm.empty()) {
+        return {};
+    }
+    static constexpr std::array<std::string_view, 6> kExts = {
+        ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx"
+    };
+
+    std::vector<std::string> stems;
+    if (!norm_prefix.empty() && !norm.starts_with(norm_prefix)) {
+        stems.push_back(norm_prefix + "players/" + norm);
+        stems.push_back(norm_prefix + norm);
+    }
+    stems.push_back("players/" + norm);
+    stems.push_back(norm);
+
+    for (const auto& base : stems) {
+        if (vfs.Exists(base)) {
+            return base;
+        }
+        for (const auto ext : kExts) {
+            const std::string cand = base + std::string(ext);
+            if (vfs.Exists(cand)) {
+                return cand;
+            }
+        }
+    }
+    return {};
+}
+
+QString BuildSearchDirsTooltip(const QString& base_tip, const std::vector<std::string>& dirs) {
+    if (dirs.empty()) {
+        return base_tip + "\nExternal folders: <none>";
+    }
+    QString tip = base_tip + "\nExternal folders:";
+    for (const auto& d : dirs) {
+        tip += "\n  • " + QString::fromStdString(d);
+    }
+    return tip;
+}
+
+bool EditExternalSearchDirsDialog(
+    QWidget* parent,
+    const QString& title,
+    const QString& header_hint,
+    const std::string& manifest_vpath,
+    const std::vector<std::string>& candidate_dirs,
+    std::vector<std::string>& in_out_dirs) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle(title);
+    dlg.resize(540, 380);
+
+    auto* root = new QVBoxLayout(&dlg);
+    root->setSpacing(6);
+
+    auto* hint_lbl = new QLabel(header_hint, &dlg);
+    hint_lbl->setWordWrap(true);
+    hint_lbl->setStyleSheet("color: #cbd5e1;");
+    root->addWidget(hint_lbl);
+
+    auto* add_row = new QHBoxLayout();
+    auto* dir_combo = new QComboBox(&dlg);
+    dir_combo->setEditable(true);
+    dir_combo->setInsertPolicy(QComboBox::NoInsert);
+    dir_combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    dir_combo->lineEdit()->setPlaceholderText("Select or type VFS folder (e.g. players/female/)");
+
+    QStringList cand_list;
+    cand_list.reserve(static_cast<qsizetype>(candidate_dirs.size()));
+    for (const auto& d : candidate_dirs) {
+        const QString qd = QString::fromStdString(d);
+        dir_combo->addItem(qd);
+        cand_list.push_back(qd);
+    }
+    dir_combo->setCurrentText(QString{});
+
+    auto* completer = new QCompleter(cand_list, dir_combo);
+    completer->setCaseSensitivity(Qt::CaseInsensitive);
+    completer->setFilterMode(Qt::MatchContains);
+    dir_combo->setCompleter(completer);
+
+    auto* add_btn = new QPushButton("+ Add", &dlg);
+    add_btn->setFixedWidth(68);
+    add_row->addWidget(dir_combo, 1);
+    add_row->addWidget(add_btn);
+    root->addLayout(add_row);
+
+    auto* list = new QListWidget(&dlg);
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    for (const auto& d : in_out_dirs) {
+        list->addItem(QString::fromStdString(d));
+    }
+    root->addWidget(list, 1);
+
+    auto* btn_row = new QHBoxLayout();
+    auto* up_btn = new QPushButton("Up", &dlg);
+    auto* dn_btn = new QPushButton("Down", &dlg);
+    auto* rm_btn = new QPushButton("Remove", &dlg);
+    auto* clr_btn = new QPushButton("Clear All", &dlg);
+    btn_row->addWidget(up_btn);
+    btn_row->addWidget(dn_btn);
+    btn_row->addWidget(rm_btn);
+    btn_row->addStretch(1);
+    btn_row->addWidget(clr_btn);
+    root->addLayout(btn_row);
+
+    auto* manifest_lbl = new QLabel(
+        QString("Saved to workspace manifest: %1\nLocal files of the model always keep higher priority.")
+            .arg(QString::fromStdString(manifest_vpath)),
+        &dlg);
+    manifest_lbl->setWordWrap(true);
+    manifest_lbl->setStyleSheet("color: #94a3b8; font-size: 11px;");
+    root->addWidget(manifest_lbl);
+
+    auto* box = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dlg);
+    root->addWidget(box);
+    QObject::connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    auto add_current_dir = [&]() {
+        const std::string raw = dir_combo->currentText().trimmed().toStdString();
+        const std::string norm = util::EnsureTrailingSlash(util::NormalizeVirtualPath(raw));
+        if (norm.empty()) {
+            return;
+        }
+        for (int i = 0; i < list->count(); ++i) {
+            if (util::EqualsIgnoreCase(list->item(i)->text().toStdString(), norm)) {
+                list->setCurrentRow(i);
+                return;
+            }
+        }
+        list->addItem(QString::fromStdString(norm));
+        list->setCurrentRow(list->count() - 1);
+        dir_combo->setCurrentText(QString{});
+    };
+
+    QObject::connect(add_btn, &QPushButton::clicked, &dlg, add_current_dir);
+    QObject::connect(rm_btn, &QPushButton::clicked, &dlg, [&]() {
+        const int r = list->currentRow();
+        if (r >= 0) {
+            delete list->takeItem(r);
+        }
+    });
+    QObject::connect(clr_btn, &QPushButton::clicked, &dlg, [&]() {
+        list->clear();
+    });
+    QObject::connect(up_btn, &QPushButton::clicked, &dlg, [&]() {
+        const int r = list->currentRow();
+        if (r <= 0) return;
+        QListWidgetItem* item = list->takeItem(r);
+        list->insertItem(r - 1, item);
+        list->setCurrentRow(r - 1);
+    });
+    QObject::connect(dn_btn, &QPushButton::clicked, &dlg, [&]() {
+        const int r = list->currentRow();
+        if (r < 0 || r + 1 >= list->count()) return;
+        QListWidgetItem* item = list->takeItem(r);
+        list->insertItem(r + 1, item);
+        list->setCurrentRow(r + 1);
+    });
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return false;
+    }
+
+    in_out_dirs.clear();
+    for (int i = 0; i < list->count(); ++i) {
+        const std::string d = util::EnsureTrailingSlash(
+            util::NormalizeVirtualPath(list->item(i)->text().toStdString()));
+        if (!d.empty()) {
+            in_out_dirs.push_back(d);
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -227,7 +558,7 @@ void ModelStudioWidget::BuildUi() {
     speed_spin_->setSingleStep(0.10);
     speed_spin_->setValue(1.00);
     speed_spin_->setSuffix("x");
-    speed_spin_->setFixedWidth(72);
+    speed_spin_->setFixedWidth(92);
     tl_layout->addWidget(speed_spin_);
 
     center_layout->addWidget(timeline_bar);
@@ -288,6 +619,12 @@ void ModelStudioWidget::BuildUi() {
             weapon_variant_combo_->setEnabled(false);
             weapon_variant_combo_->addItem("<None>", -1);
             wep_row->addWidget(weapon_variant_combo_, 1);
+
+            weapon_dirs_btn_ = new QPushButton("+Dir", slot_box);
+            weapon_dirs_btn_->setFixedWidth(44);
+            weapon_dirs_btn_->setEnabled(false);
+            weapon_dirs_btn_->setToolTip("Manage external VFS folders for searching compatible weapons");
+            wep_row->addWidget(weapon_dirs_btn_);
             s_layout->addLayout(wep_row);
         }
 
@@ -296,6 +633,12 @@ void ModelStudioWidget::BuildUi() {
         slot_ui_[i].skin_combo = new QComboBox(slot_box);
         slot_ui_[i].skin_combo->setEnabled(false);
         skin_row->addWidget(slot_ui_[i].skin_combo, 1);
+
+        slot_ui_[i].skin_dirs_button = new QPushButton("+Dir", slot_box);
+        slot_ui_[i].skin_dirs_button->setFixedWidth(44);
+        slot_ui_[i].skin_dirs_button->setEnabled(false);
+        slot_ui_[i].skin_dirs_button->setToolTip("Manage external VFS folders for searching skins of this model");
+        skin_row->addWidget(slot_ui_[i].skin_dirs_button);
         s_layout->addLayout(skin_row);
 
         if (slot == ModelSlot::Upper) {
@@ -320,6 +663,9 @@ void ModelStudioWidget::BuildUi() {
 
         connect(slot_ui_[i].edit_tex_button, &QPushButton::clicked, this, [this, slot]() {
             OpenSlotTextureInStudio(slot);
+        });
+        connect(slot_ui_[i].skin_dirs_button, &QPushButton::clicked, this, [this, slot]() {
+            OnManageSkinSearchDirs(slot);
         });
         connect(slot_ui_[i].clear_button, &QPushButton::clicked, this, [this, slot]() {
             OnClearSlot(slot);
@@ -599,6 +945,8 @@ void ModelStudioWidget::BuildUi() {
             this, &ModelStudioWidget::OnHeadVariantChanged);
     connect(weapon_variant_combo_, &QComboBox::currentIndexChanged,
             this, &ModelStudioWidget::OnWeaponVariantChanged);
+    connect(weapon_dirs_btn_, &QPushButton::clicked,
+            this, &ModelStudioWidget::OnManageWeaponSearchDirs);
 
     // Таймлайн
     connect(play_pause_btn_, &QPushButton::clicked, this, [this]() {
@@ -827,38 +1175,15 @@ void ModelStudioWidget::RefreshAfterWorkspaceChange(const QString& affected_id, 
 
         any_loaded = true;
         if (path_affected(vpath)) {
-            // Перезагружаем слот, чтобы подхватить восстановленный оригинал модели из архива
             const SlotAttachment att = viewport_->SlotAttachmentOf(slot);
             LoadModelIntoSlot(slot, vpath, false, att, false);
             continue;
         }
 
-        // Обновляем список доступных скинов слота (если кастомный скин был удалён или восстановлен из архива)
-        auto& ui = slot_ui_[i];
         const std::string prev_skin_path = CurrentSlotSkinPath(slot);
-        const std::string prev_skin_stem = util::ToLowerAscii(util::FileStem(prev_skin_path));
-        ui.skin_options = models::ModelLoader::FindSkinOptions(*vfs_, *asset);
+        RefreshSlotSkinOptions(slot, true);
 
-        {
-            QSignalBlocker b(ui.skin_combo);
-            ui.skin_combo->clear();
-            int matched_idx = -1;
-            for (std::size_t si = 0; si < ui.skin_options.size(); ++si) {
-                const auto& opt = ui.skin_options[si];
-                ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
-                if (!prev_skin_path.empty() &&
-                    (util::EqualsIgnoreCase(opt.virtual_path, prev_skin_path) ||
-                     (!prev_skin_stem.empty() && util::EqualsIgnoreCase(opt.skin_name, prev_skin_stem)))) {
-                    matched_idx = static_cast<int>(si);
-                }
-            }
-            ui.skin_combo->setEnabled(!ui.skin_options.empty());
-            if (!ui.skin_options.empty()) {
-                ui.skin_combo->setCurrentIndex(matched_idx >= 0 ? matched_idx : 0);
-            }
-        }
-
-        // Если текущий выбранный кастомный скин исчез полностью — переключаемся на первый доступный
+        auto& ui = slot_ui_[i];
         if (!prev_skin_path.empty() && path_affected(prev_skin_path) &&
             !vfs_->Exists(prev_skin_path) && !ui.skin_options.empty()) {
             models::ModelLoader::ApplySkinOption(*vfs_, *asset, ui.skin_options[0].virtual_path);
@@ -867,10 +1192,46 @@ void ModelStudioWidget::RefreshAfterWorkspaceChange(const QString& affected_id, 
         need_texture_reload = true;
     }
 
+    RefreshWeaponVariantList(false, false);
+
     if (any_loaded && need_texture_reload) {
         viewport_->ReloadAllTextures(prefer_hd_textures_);
     } else {
         RefreshMaterialDiagnostics();
+    }
+}
+
+void ModelStudioWidget::EnsureBrowserItemVisible(const std::string& virtual_path) {
+    if (virtual_path.empty()) {
+        return;
+    }
+    if (format_filter_combo_) {
+        const QString fmt_filter = format_filter_combo_->currentData().toString();
+        const std::string low = util::ToLowerAscii(virtual_path);
+        bool matches_fmt = true;
+        if (fmt_filter == "gltf") {
+            matches_fmt = low.ends_with(".gltf") || low.ends_with(".glb");
+        } else if (fmt_filter == "fbxobj") {
+            matches_fmt = low.ends_with(".fbx") || low.ends_with(".obj");
+        } else if (!fmt_filter.isEmpty()) {
+            matches_fmt = low.ends_with(fmt_filter.toStdString());
+        }
+        if (!matches_fmt) {
+            format_filter_combo_->setCurrentIndex(0);
+        }
+    }
+    if (model_browser_) {
+        if (model_browser_->IsModifiedOnly() &&
+            ResourceStatusStyle::DetectVfsState(vfs_, virtual_path, {}, false) == ResourceModState::Original) {
+            model_browser_->SetModifiedOnly(false);
+        }
+        const QString cur_filter = model_browser_->FilterText().trimmed();
+        if (!cur_filter.isEmpty() &&
+            !QString::fromStdString(virtual_path).contains(cur_filter, Qt::CaseInsensitive)) {
+            model_browser_->SetFilterText(QString{});
+        }
+        model_browser_->SetActiveId(virtual_path);
+        model_browser_->SelectById(virtual_path);
     }
 }
 
@@ -965,12 +1326,240 @@ void ModelStudioWidget::SelectSlotSkinByPath(ModelSlot slot, std::string_view sk
     }
     if (vfs_) {
         if (auto asset = viewport_->SlotAsset(slot)) {
-            if (const auto skin_map = models::Q3SkinParser::LoadFromVfs(*vfs_, norm)) {
-                models::ModelLoader::ApplyQ3Skin(*asset, *skin_map);
+            if (models::ModelLoader::ApplySkinOption(*vfs_, *asset, norm)) {
                 viewport_->RefreshSlotMaterials(slot, prefer_hd_textures_);
             }
         }
     }
+}
+
+void ModelStudioWidget::RefreshSlotSkinOptions(ModelSlot slot, bool preserve_current_selection) {
+    auto& ui = slot_ui_[SlotIdx(slot)];
+    if (!ui.skin_combo) {
+        return;
+    }
+
+    const auto asset = viewport_->SlotAsset(slot);
+    if (!vfs_ || !asset) {
+        ui.skin_options.clear();
+        QSignalBlocker b(ui.skin_combo);
+        ui.skin_combo->clear();
+        ui.skin_combo->setEnabled(false);
+        return;
+    }
+
+    std::string target_path = preserve_current_selection ? CurrentSlotSkinPath(slot) : std::string{};
+    if (target_path.empty() && !asset->materials.empty()) {
+        target_path = asset->materials[0].diffuse_texture_path;
+    }
+    const std::string target_stem = util::ToLowerAscii(util::FileStem(target_path));
+
+    ui.skin_options = models::ModelLoader::FindSkinOptions(*vfs_, *asset);
+
+    {
+        QSignalBlocker b(ui.skin_combo);
+        ui.skin_combo->clear();
+        int exact_idx = -1;
+        int stem_idx = -1;
+
+        for (std::size_t i = 0; i < ui.skin_options.size(); ++i) {
+            const auto& opt = ui.skin_options[i];
+            ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
+            if (!target_path.empty()) {
+                if (exact_idx < 0 && util::EqualsIgnoreCase(opt.virtual_path, target_path)) {
+                    exact_idx = static_cast<int>(i);
+                } else if (stem_idx < 0 && !target_stem.empty() &&
+                           util::EqualsIgnoreCase(opt.skin_name, target_stem)) {
+                    stem_idx = static_cast<int>(i);
+                }
+            }
+        }
+
+        ui.skin_combo->setEnabled(!ui.skin_options.empty());
+        if (!ui.skin_options.empty()) {
+            const int chosen = (exact_idx >= 0) ? exact_idx : ((stem_idx >= 0) ? stem_idx : 0);
+            ui.skin_combo->setCurrentIndex(chosen);
+        }
+    }
+
+    RefreshSlotSkinIndicators();
+}
+
+std::vector<std::string> ModelStudioWidget::CollectCandidateSkinDirs() const {
+    if (!vfs_) {
+        return {};
+    }
+
+    std::set<std::string> player_dirs;
+    std::set<std::string> model_dirs;
+    static constexpr std::array<std::string_view, 7> kExts = {
+        ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx", ".skin"
+    };
+
+    for (const auto ext : kExts) {
+        for (const auto& entry : vfs_->FindByExtension(ext)) {
+            const std::string dir = util::ParentDir(entry.virtual_path);
+            if (dir.empty()) continue;
+            const std::string low = util::ToLowerAscii(dir);
+            if (low.starts_with("players/") || low.find("/players/") != std::string::npos) {
+                player_dirs.insert(dir);
+            } else if (low.starts_with("models/") || low.find("/models/") != std::string::npos) {
+                model_dirs.insert(dir);
+            }
+        }
+    }
+
+    std::vector<std::string> out;
+    out.reserve(player_dirs.size() + model_dirs.size());
+    out.insert(out.end(), player_dirs.begin(), player_dirs.end());
+    out.insert(out.end(), model_dirs.begin(), model_dirs.end());
+    return out;
+}
+
+std::vector<std::string> ModelStudioWidget::CollectCandidateWeaponDirs() const {
+    if (!vfs_) {
+        return {};
+    }
+
+    std::set<std::string> player_dirs;
+    std::set<std::string> weapon_dirs;
+    static constexpr std::array<std::string_view, 4> kExts = {
+        ".md5mesh", ".md2", ".md3", ".mdc"
+    };
+
+    for (const auto ext : kExts) {
+        for (const auto& entry : vfs_->FindByExtension(ext)) {
+            const std::string& p = entry.virtual_path;
+            const std::string dir = util::ParentDir(p);
+            if (dir.empty()) continue;
+            const std::string stem = util::ToLowerAscii(util::FileStem(p));
+            const std::string low_dir = util::ToLowerAscii(dir);
+
+            if (stem.starts_with("w_") || stem == "weapon") {
+                player_dirs.insert(dir);
+            } else if (low_dir.find("/weapons/") != std::string::npos ||
+                       low_dir.find("/weapons2/") != std::string::npos ||
+                       low_dir.starts_with("models/weapons/") ||
+                       low_dir.starts_with("models/weapons2/")) {
+                weapon_dirs.insert(dir);
+            }
+        }
+    }
+
+    std::vector<std::string> out;
+    out.reserve(player_dirs.size() + weapon_dirs.size());
+    out.insert(out.end(), player_dirs.begin(), player_dirs.end());
+    out.insert(out.end(), weapon_dirs.begin(), weapon_dirs.end());
+    return out;
+}
+
+void ModelStudioWidget::OnManageSkinSearchDirs(ModelSlot slot) {
+    if (!vfs_) {
+        return;
+    }
+    const auto asset = viewport_->SlotAsset(slot);
+    if (!asset) {
+        return;
+    }
+
+    models::ModelSearchDirs dirs =
+        models::ModelLoader::ResolveExternalSearchDirs(*vfs_, asset->source_virtual_path);
+    const std::string manifest_vpath =
+        models::ModelLoader::ResolveManifestVirtualPath(*vfs_, asset->source_virtual_path);
+    const auto candidates = CollectCandidateSkinDirs();
+
+    const QString hint =
+        QString("Additional VFS folders to search for skins of <b>%1</b> (%2):")
+            .arg(QString::fromStdString(asset->source_virtual_path).toHtmlEscaped())
+            .arg(SlotShortName(slot));
+
+    if (!EditExternalSearchDirsDialog(
+            this,
+            "External Skin Search Folders",
+            hint,
+            manifest_vpath,
+            candidates,
+            dirs.skin_dirs)) {
+        return;
+    }
+
+    const std::filesystem::path ws_root = workspace_output_dir_.empty()
+                                              ? (std::filesystem::current_path() / "overrides")
+                                              : workspace_output_dir_;
+
+    std::string err;
+    if (!models::ModelLoader::SaveExternalSearchDirs(
+            ws_root, asset->source_virtual_path, dirs, vfs_, &err)) {
+        QMessageBox::warning(this, "Save Search Folders Failed", QString::fromStdString(err));
+        return;
+    }
+
+    emit workspaceFilesChanged(
+        QString("Updated skin search folders for %1")
+            .arg(ToQString(util::FileName(asset->source_virtual_path))));
+
+    RefreshSlotSkinOptions(slot, true);
+    RefreshSlotInfoUi();
+
+    emit statusMessageRequested(
+        QString("Saved %1 external skin folder(s) for %2")
+            .arg(dirs.skin_dirs.size())
+            .arg(ToQString(util::FileName(asset->source_virtual_path))),
+        4000);
+}
+
+void ModelStudioWidget::OnManageWeaponSearchDirs() {
+    if (!vfs_) {
+        return;
+    }
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return;
+    }
+
+    models::ModelSearchDirs dirs =
+        models::ModelLoader::ResolveExternalSearchDirs(*vfs_, primary->source_virtual_path);
+    const std::string manifest_vpath =
+        models::ModelLoader::ResolveManifestVirtualPath(*vfs_, primary->source_virtual_path);
+    const auto candidates = CollectCandidateWeaponDirs();
+
+    const QString hint =
+        QString("Additional VFS folders to search for compatible weapons of <b>%1</b>:")
+            .arg(QString::fromStdString(primary->source_virtual_path).toHtmlEscaped());
+
+    if (!EditExternalSearchDirsDialog(
+            this,
+            "External Weapon Search Folders",
+            hint,
+            manifest_vpath,
+            candidates,
+            dirs.weapon_dirs)) {
+        return;
+    }
+
+    const std::filesystem::path ws_root = workspace_output_dir_.empty()
+                                              ? (std::filesystem::current_path() / "overrides")
+                                              : workspace_output_dir_;
+
+    std::string err;
+    if (!models::ModelLoader::SaveExternalSearchDirs(
+            ws_root, primary->source_virtual_path, dirs, vfs_, &err)) {
+        QMessageBox::warning(this, "Save Search Folders Failed", QString::fromStdString(err));
+        return;
+    }
+
+    emit workspaceFilesChanged(
+        QString("Updated weapon search folders for %1")
+            .arg(ToQString(util::FileName(primary->source_virtual_path))));
+
+    RefreshWeaponVariantList(false, false);
+    RefreshSlotInfoUi();
+
+    emit statusMessageRequested(
+        QString("Saved %1 external weapon folder(s) for %2")
+            .arg(dirs.weapon_dirs.size())
+            .arg(ToQString(util::FileName(primary->source_virtual_path))),
+        4000);
 }
 
 TextureUvOverlay ModelStudioWidget::BuildUvOverlayForSlot(
@@ -1274,6 +1863,165 @@ void ModelStudioWidget::OpenModel(const std::string& virtual_path) {
     SyncBakePanel(true);
 }
 
+bool ModelStudioWidget::OpenModelFromEntity(
+    const std::string& model_path,
+    const std::string& map_prefix,
+    bool prefer_hd,
+    const std::string& player_skin,
+    int skin_index,
+    const std::string& weapon_model_path) {
+    if (!vfs_ || model_path.empty()) {
+        return false;
+    }
+
+    const std::string norm_prefix = util::EnsureTrailingSlash(util::NormalizeVirtualPath(map_prefix));
+    const std::string norm_model = util::NormalizeVirtualPath(model_path);
+
+    std::string base_model = ResolveBaseVfsPath(*vfs_, norm_model, norm_prefix);
+    std::string resolved_model = base_model;
+
+    if (prefer_hd) {
+        std::string md5_cand;
+        if (!base_model.empty()) {
+            md5_cand = TryFindCompanionMd5(*vfs_, base_model, norm_prefix, false);
+        } else {
+            if (!norm_prefix.empty() && !norm_model.starts_with(norm_prefix)) {
+                md5_cand = TryFindCompanionMd5(*vfs_, norm_prefix + norm_model, norm_prefix, false);
+            }
+            if (md5_cand.empty()) {
+                md5_cand = TryFindCompanionMd5(*vfs_, norm_model, norm_prefix, false);
+            }
+        }
+        if (!md5_cand.empty()) {
+            resolved_model = std::move(md5_cand);
+        }
+    }
+
+    if (resolved_model.empty()) {
+        emit statusMessageRequested(
+            QString("Model not found in VFS: %1").arg(QString::fromStdString(model_path)), 4500);
+        return false;
+    }
+
+    OpenModel(resolved_model);
+
+    const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (!primary) {
+        return false;
+    }
+
+    EnsureBrowserItemVisible(primary->source_virtual_path);
+
+    // 1. Применяем скин сущности (dequake_player_skin имеет приоритет над skin_index)
+    auto& primary_ui = slot_ui_[SlotIdx(ModelSlot::Primary)];
+    if (!player_skin.empty()) {
+        const int idx = FindSkinOptionIndexByPathOrStem(primary_ui.skin_options, player_skin);
+        if (idx >= 0) {
+            if (primary_ui.skin_combo->currentIndex() != idx) {
+                primary_ui.skin_combo->setCurrentIndex(idx);
+            }
+        } else {
+            const std::string fallback_skin = FindPlayerSkinFileInVfs(*vfs_, norm_prefix, player_skin);
+            if (!fallback_skin.empty()) {
+                SelectSlotSkinByPath(ModelSlot::Primary, fallback_skin);
+            }
+        }
+    } else if (skin_index > 0) {
+        const std::string manifest_skin = LookupManifestSkinPath(*vfs_, primary->source_virtual_path, skin_index);
+        if (!manifest_skin.empty()) {
+            const int idx = FindSkinOptionIndexByPathOrStem(primary_ui.skin_options, manifest_skin);
+            if (idx >= 0) {
+                if (primary_ui.skin_combo->currentIndex() != idx) {
+                    primary_ui.skin_combo->setCurrentIndex(idx);
+                }
+            } else {
+                const std::string resolved_skin = ResolveBaseVfsPath(*vfs_, manifest_skin, norm_prefix);
+                if (!resolved_skin.empty()) {
+                    SelectSlotSkinByPath(ModelSlot::Primary, resolved_skin);
+                }
+            }
+        } else {
+            int idx = FindSkinOptionIndexByPathOrStem(
+                primary_ui.skin_options, "skin_" + std::to_string(skin_index));
+            if (idx < 0) {
+                idx = FindSkinOptionIndexByPathOrStem(
+                    primary_ui.skin_options, "skin" + std::to_string(skin_index));
+            }
+            if (idx >= 0 && primary_ui.skin_combo->currentIndex() != idx) {
+                primary_ui.skin_combo->setCurrentIndex(idx);
+            }
+        }
+    }
+
+    // 2. Применяем оружие сущности (model2)
+    if (!weapon_model_path.empty()) {
+        if (util::IsNoneSentinel(weapon_model_path)) {
+            if (viewport_->SlotAsset(ModelSlot::Weapon)) {
+                OnClearSlot(ModelSlot::Weapon);
+            }
+        } else {
+            const std::string base_dir = !base_model.empty()
+            ? util::ParentDir(base_model)
+            : util::ParentDir(primary->source_virtual_path);
+            std::string resolved_wep = ResolveBaseVfsPath(*vfs_, weapon_model_path, norm_prefix, base_dir);
+            if (resolved_wep.empty()) {
+                resolved_wep = ResolveBaseVfsPath(
+                    *vfs_, weapon_model_path, norm_prefix, util::ParentDir(primary->source_virtual_path));
+            }
+
+            if (prefer_hd) {
+                std::string md5_wep;
+                if (!resolved_wep.empty()) {
+                    md5_wep = TryFindCompanionMd5(*vfs_, resolved_wep, norm_prefix, true);
+                } else {
+                    const std::string norm_wep = util::NormalizeVirtualPath(weapon_model_path);
+                    if (!norm_prefix.empty() && !norm_wep.starts_with(norm_prefix)) {
+                        md5_wep = TryFindCompanionMd5(*vfs_, norm_prefix + norm_wep, norm_prefix, true);
+                    }
+                    if (md5_wep.empty()) {
+                        md5_wep = TryFindCompanionMd5(*vfs_, norm_wep, norm_prefix, true);
+                    }
+                    if (md5_wep.empty() && norm_wep.find('/') == std::string::npos && !base_dir.empty()) {
+                        md5_wep = TryFindCompanionMd5(*vfs_, base_dir + norm_wep, norm_prefix, true);
+                    }
+                }
+                if (!md5_wep.empty()) {
+                    resolved_wep = std::move(md5_wep);
+                }
+            }
+
+            if (!resolved_wep.empty()) {
+                const auto cur_wep = viewport_->SlotAsset(ModelSlot::Weapon);
+                if (!cur_wep || !util::EqualsIgnoreCase(cur_wep->source_virtual_path, resolved_wep)) {
+                    SlotAttachment att;
+                    bool matched_option = false;
+                    for (const auto& opt : weapon_variant_options_) {
+                        if (util::EqualsIgnoreCase(opt.mesh_path, resolved_wep)) {
+                            att.joint_name = opt.attach_joint;
+                            att.sync_with_primary = opt.sync_with_primary;
+                            matched_option = true;
+                            break;
+                        }
+                    }
+                    if (!matched_option) {
+                        const std::string wstem = util::ToLowerAscii(util::FileStem(resolved_wep));
+                        if (wstem.starts_with("w_") || wstem == "weapon") {
+                            att.sync_with_primary = true;
+                        } else {
+                            att.joint_name = "tag_weapon";
+                        }
+                    }
+                    LoadModelIntoSlot(ModelSlot::Weapon, resolved_wep, false, att, false);
+                }
+            }
+        }
+    }
+
+    emit statusMessageRequested(
+        QString("Opened '%1' in Model Studio").arg(QString::fromStdString(primary->source_virtual_path)), 4000);
+    return true;
+}
+
 bool ModelStudioWidget::LoadModelIntoSlot(
     ModelSlot slot,
     const std::string& virtual_path,
@@ -1295,32 +2043,7 @@ bool ModelStudioWidget::LoadModelIntoSlot(
         viewport_->SetSlotModel(
             slot, asset, std::move(tex_loader), prefer_hd_textures_, reset_camera, attachment);
 
-        auto& ui = slot_ui_[SlotIdx(slot)];
-        ui.skin_options = models::ModelLoader::FindSkinOptions(*vfs_, *asset);
-
-        {
-            QSignalBlocker b(ui.skin_combo);
-            ui.skin_combo->clear();
-            int active_idx = 0;
-            const std::string active_tex =
-                (!asset->materials.empty()) ? asset->materials[0].diffuse_texture_path : std::string{};
-            const std::string active_stem = util::ToLowerAscii(util::FileStem(active_tex));
-
-            for (std::size_t i = 0; i < ui.skin_options.size(); ++i) {
-                const auto& opt = ui.skin_options[i];
-                ui.skin_combo->addItem(QString::fromStdString(opt.skin_name));
-                if (!active_tex.empty() &&
-                    (util::EqualsIgnoreCase(opt.virtual_path, active_tex) ||
-                     (!active_stem.empty() && util::EqualsIgnoreCase(opt.skin_name, active_stem)))) {
-                    active_idx = static_cast<int>(i);
-                }
-            }
-            ui.skin_combo->setEnabled(!ui.skin_options.empty());
-            if (!ui.skin_options.empty()) {
-                ui.skin_combo->setCurrentIndex(active_idx);
-            }
-        }
-        RefreshSlotSkinIndicators();
+        RefreshSlotSkinOptions(slot, false);
 
         if (!defer_ui_refresh) {
             if (slot == ModelSlot::Primary || slot == ModelSlot::Upper) {
@@ -1767,6 +2490,21 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
                 ui.edit_tex_button->setToolTip(
                     "Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)");
             }
+
+            if (ui.skin_dirs_button) {
+                const auto ext_dirs = vfs_
+                                          ? models::ModelLoader::ResolveExternalSearchDirs(*vfs_, asset->source_virtual_path)
+                                          : models::ModelSearchDirs{};
+                ui.skin_dirs_button->setEnabled(vfs_ != nullptr);
+                ui.skin_dirs_button->setStyleSheet(
+                    ext_dirs.skin_dirs.empty()
+                        ? QString{}
+                        : QString("QPushButton { color: #93c5fd; font-weight: bold; }"));
+                ui.skin_dirs_button->setToolTip(
+                    BuildSearchDirsTooltip(
+                        "Manage external VFS folders for searching skins of this model",
+                        ext_dirs.skin_dirs));
+            }
             ui.clear_button->setEnabled(true);
         } else {
             ui.path_label->setText("<span style='color:#64748b;'>&lt;empty&gt;</span>");
@@ -1775,11 +2513,36 @@ void ModelStudioWidget::RefreshSlotInfoUi() {
             ui.edit_tex_button->setToolTip(
                 "Edit slot texture in Texture Studio (with UV wireframe & anchor vertices)");
             ui.edit_tex_button->setEnabled(false);
+            if (ui.skin_dirs_button) {
+                ui.skin_dirs_button->setEnabled(false);
+                ui.skin_dirs_button->setStyleSheet({});
+                ui.skin_dirs_button->setToolTip("Manage external VFS folders for searching skins of this model");
+            }
             ui.clear_button->setEnabled(false);
         }
     }
 
     const auto primary = viewport_->SlotAsset(ModelSlot::Primary);
+    if (weapon_dirs_btn_) {
+        if (primary && vfs_) {
+            const auto ext_dirs =
+                models::ModelLoader::ResolveExternalSearchDirs(*vfs_, primary->source_virtual_path);
+            weapon_dirs_btn_->setEnabled(true);
+            weapon_dirs_btn_->setStyleSheet(
+                ext_dirs.weapon_dirs.empty()
+                    ? QString{}
+                    : QString("QPushButton { color: #93c5fd; font-weight: bold; }"));
+            weapon_dirs_btn_->setToolTip(
+                BuildSearchDirsTooltip(
+                    "Manage external VFS folders for searching compatible weapons",
+                    ext_dirs.weapon_dirs));
+        } else {
+            weapon_dirs_btn_->setEnabled(false);
+            weapon_dirs_btn_->setStyleSheet({});
+            weapon_dirs_btn_->setToolTip("Manage external VFS folders for searching compatible weapons");
+        }
+    }
+
     if (model_browser_) {
         model_browser_->SetActiveId(primary ? primary->source_virtual_path : std::string{});
     }

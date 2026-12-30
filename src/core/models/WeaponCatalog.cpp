@@ -1,4 +1,5 @@
 #include "models/WeaponCatalog.hpp"
+#include "models/ModelLoader.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -78,10 +79,37 @@ bool IsSelfWeaponModel(std::string_view norm_path) noexcept {
            util::ContainsIgnoreCase(norm_path, "/weapons2/");
 }
 
-bool IsAuxiliaryWorldWeaponPart(std::string_view stem_lower) noexcept {
-    if (stem_lower.empty() || stem_lower.starts_with("v_")) {
+bool IsAuxiliaryWorldWeaponPart(
+    std::string_view stem_lower,
+    std::string_view rel_path = {},
+    bool filter_pickups = true) noexcept {
+    if (stem_lower.empty() || stem_lower.starts_with("v_") ||
+        (filter_pickups && stem_lower.starts_with("g_"))) {
         return true;
     }
+
+    // Отсеиваем папки pickup-моделей Quake II (g_*) и viewmodel-папки (v_*) при глобальном сканировании
+    if (!rel_path.empty()) {
+        std::size_t pos = 0;
+        while (pos < rel_path.size()) {
+            const std::size_t slash = rel_path.find('/', pos);
+            const std::size_t len = (slash == std::string_view::npos)
+                                        ? (rel_path.size() - pos)
+                                        : (slash - pos);
+            const std::string_view seg = rel_path.substr(pos, len);
+            if ((filter_pickups && seg.starts_with("g_")) ||
+                seg.starts_with("v_") ||
+                seg == "view" ||
+                seg == "viewmodel") {
+                return true;
+            }
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            pos = slash + 1U;
+        }
+    }
+
     static constexpr std::array<std::string_view, 15> kSkipSubstrings = {
         "_flash", "_hand", "_barrel", "_barrels", "_stand",
         "_scope", "_clip", "_ammo", "_shell", "_brass",
@@ -104,6 +132,14 @@ std::string ParentDirOfDir(std::string_view dir_with_slash) {
     return util::ParentDir(trimmed);
 }
 
+std::string StripTrailingSlash(std::string_view dir_with_slash) {
+    std::string_view trimmed = dir_with_slash;
+    while (!trimmed.empty() && trimmed.ends_with('/')) {
+        trimmed.remove_suffix(1U);
+    }
+    return std::string(trimmed);
+}
+
 std::string DetectMd5WeaponJoint(const ModelAsset& asset) {
     static constexpr std::array<std::string_view, 10> kCandidates = {
         "tag_weapon", "attacher", "weapon", "w_bone",
@@ -119,14 +155,21 @@ std::string DetectMd5WeaponJoint(const ModelAsset& asset) {
     return {};
 }
 
+struct RankedWeaponOption {
+    WeaponAttachmentOption option;
+    bool is_external = false;
+};
+
 void CollectQ2VWeapInDir(
     const vfs::VirtualFileSystem& vfs,
     const std::string& dir,
     std::string_view ext,
     std::unordered_set<std::string>& seen_paths,
-    std::vector<WeaponAttachmentOption>& out) {
+    std::vector<RankedWeaponOption>& out,
+    bool is_external = false) {
     if (dir.empty()) return;
 
+    const std::string dir_label = is_external ? StripTrailingSlash(dir) : std::string{};
     for (const auto& entry : vfs.FindInDirectory(dir, ext, false)) {
         const std::string stem_lower = util::ToLowerAscii(util::FileStem(entry.virtual_path));
         const bool is_vweap = stem_lower.starts_with("w_") || stem_lower == "weapon";
@@ -134,11 +177,15 @@ void CollectQ2VWeapInDir(
         if (!seen_paths.insert(entry.virtual_path).second) continue;
 
         WeaponAttachmentOption opt;
-        opt.label = PrettyWeaponTitle(stem_lower) + " (" + std::string(util::FileName(entry.virtual_path)) + ")";
+        opt.label = PrettyWeaponTitle(stem_lower) + " (" + std::string(util::FileName(entry.virtual_path));
+        if (!dir_label.empty()) {
+            opt.label += " — " + dir_label;
+        }
+        opt.label += ")";
         opt.mesh_path = entry.virtual_path;
-        opt.attach_joint.clear(); // Q2 VWeap делит систему координат с tris.md2
+        opt.attach_joint.clear(); // Q2 VWeap делит систему координат с телом
         opt.sync_with_primary = true;
-        out.push_back(std::move(opt));
+        out.push_back(RankedWeaponOption{ std::move(opt), is_external });
     }
 }
 
@@ -148,29 +195,65 @@ void CollectTagWeaponsInDir(
     std::initializer_list<std::string_view> exts,
     const std::string& attach_joint,
     std::unordered_set<std::string>& seen_paths,
-    std::vector<WeaponAttachmentOption>& out) {
+    std::vector<RankedWeaponOption>& out,
+    bool is_external = false,
+    bool filter_pickups = true) {
     if (weapons_dir.empty()) return;
 
+    const std::string dir_label = is_external ? StripTrailingSlash(weapons_dir) : std::string{};
     for (const auto ext : exts) {
         for (const auto& entry : vfs.FindInDirectory(weapons_dir, ext, true)) {
-            const std::string stem_lower = util::ToLowerAscii(util::FileStem(entry.virtual_path));
-            if (IsAuxiliaryWorldWeaponPart(stem_lower)) continue;
-            if (!seen_paths.insert(entry.virtual_path).second) continue;
-
-            // Красивая метка вида "machinegun / machinegun.md3" или "mp40 / mp40_3rd.mdc"
             std::string rel = entry.virtual_path;
             if (rel.starts_with(weapons_dir)) {
                 rel.erase(0, weapons_dir.size());
             }
+            const std::string stem_lower = util::ToLowerAscii(util::FileStem(entry.virtual_path));
+            if (IsAuxiliaryWorldWeaponPart(stem_lower, rel, filter_pickups)) continue;
+            if (!seen_paths.insert(entry.virtual_path).second) continue;
 
             WeaponAttachmentOption opt;
-            opt.label = rel;
+            opt.label = dir_label.empty() ? rel : (rel + " (" + dir_label + ")");
             opt.mesh_path = entry.virtual_path;
             opt.attach_joint = attach_joint;
             opt.sync_with_primary = false;
-            out.push_back(std::move(opt));
+            out.push_back(RankedWeaponOption{ std::move(opt), is_external });
         }
     }
+}
+
+std::vector<WeaponAttachmentOption> FinalizeVWeapList(std::vector<RankedWeaponOption> ranked) {
+    std::sort(ranked.begin(), ranked.end(), [](const RankedWeaponOption& a, const RankedWeaponOption& b) {
+        if (a.is_external != b.is_external) {
+            return !a.is_external; // Локальное оружие модели всегда выше внешних папок
+        }
+        const int pa = Q2WeaponPriority(util::ToLowerAscii(util::FileStem(a.option.mesh_path)));
+        const int pb = Q2WeaponPriority(util::ToLowerAscii(util::FileStem(b.option.mesh_path)));
+        if (pa != pb) return pa < pb;
+        return a.option.label < b.option.label;
+    });
+
+    std::vector<WeaponAttachmentOption> out;
+    out.reserve(ranked.size());
+    for (auto& r : ranked) {
+        out.push_back(std::move(r.option));
+    }
+    return out;
+}
+
+std::vector<WeaponAttachmentOption> FinalizeTagWeaponList(std::vector<RankedWeaponOption> ranked) {
+    std::sort(ranked.begin(), ranked.end(), [](const RankedWeaponOption& a, const RankedWeaponOption& b) {
+        if (a.is_external != b.is_external) {
+            return !a.is_external;
+        }
+        return a.option.label < b.option.label;
+    });
+
+    std::vector<WeaponAttachmentOption> out;
+    out.reserve(ranked.size());
+    for (auto& r : ranked) {
+        out.push_back(std::move(r.option));
+    }
+    return out;
 }
 
 } // namespace
@@ -179,78 +262,99 @@ std::vector<WeaponAttachmentOption> WeaponCatalog::FindWeaponsForModel(
     const vfs::VirtualFileSystem& vfs,
     const ModelAsset& primary,
     const ModelAsset* upper) {
-    std::vector<WeaponAttachmentOption> out;
     const std::string norm = util::NormalizeVirtualPath(primary.source_virtual_path);
     if (norm.empty() || IsSelfWeaponModel(norm)) {
-        return out;
+        return {};
     }
 
     const std::string dir = util::ParentDir(norm);
     const std::string prefix = util::EnsureTrailingSlash(vfs.FindMountPrefix(norm));
+    const auto extra_dirs = ModelLoader::ResolveExternalSearchDirs(vfs, norm);
     std::unordered_set<std::string> seen;
+    std::vector<RankedWeaponOption> ranked;
 
-    // 1. Quake II MD2 (players/*/tris.md2, models/dequake/*/tris.md2 и т.д.) -> VWeap из той же папки
+    // 1. Quake II MD2 (players/*/tris.md2, models/dequake/*/tris.md2 и т.д.) -> VWeap из своей и внешних папок
     if (primary.format == ModelFormat::Md2) {
-        CollectQ2VWeapInDir(vfs, dir, ".md2", seen, out);
+        CollectQ2VWeapInDir(vfs, dir, ".md2", seen, ranked, false);
 
         // Фоллбэк: если модель открыта с префиксом (напр. q2_classic/players/cyborg/), а w_*.md2 лежат в корневом players/cyborg/
-        if (out.empty() && !prefix.empty() && dir.starts_with(prefix)) {
+        if (ranked.empty() && !prefix.empty() && dir.starts_with(prefix)) {
             const std::string unprefixed_dir = dir.substr(prefix.size());
-            CollectQ2VWeapInDir(vfs, unprefixed_dir, ".md2", seen, out);
+            CollectQ2VWeapInDir(vfs, unprefixed_dir, ".md2", seen, ranked, true);
         }
 
-        std::sort(out.begin(), out.end(), [](const WeaponAttachmentOption& a, const WeaponAttachmentOption& b) {
-            const std::string sa = util::ToLowerAscii(util::FileStem(a.mesh_path));
-            const std::string sb = util::ToLowerAscii(util::FileStem(b.mesh_path));
-            const int pa = Q2WeaponPriority(sa);
-            const int pb = Q2WeaponPriority(sb);
-            if (pa != pb) return pa < pb;
-            return a.label < b.label;
-        });
-        return out;
+        for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+            CollectQ2VWeapInDir(vfs, ext_dir, ".md2", seen, ranked, true);
+        }
+
+        return FinalizeVWeapList(std::move(ranked));
     }
 
-    // 2. Quake III (MD3) и RTCW (MDS / MDC) -> мировые модели из models/weapons2/
+    // 2. Quake III (MD3) и RTCW (MDS / MDC) -> внешние папки + мировые модели из models/weapons2/
     if (primary.format == ModelFormat::Md3 ||
         primary.format == ModelFormat::Mds ||
         primary.format == ModelFormat::Mdc) {
-        const std::string weapons_dir = prefix + "models/weapons2/";
-        CollectTagWeaponsInDir(vfs, weapons_dir, { ".md3", ".mdc" }, "tag_weapon", seen, out);
-
-        // Приоритет для RTCW: если есть *_3rd.mdc и базовый .md3, держим список отсортированным по пути
-        std::sort(out.begin(), out.end(), [](const WeaponAttachmentOption& a, const WeaponAttachmentOption& b) {
-            return a.label < b.label;
-        });
-        return out;
+        for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+            CollectTagWeaponsInDir(vfs, ext_dir, { ".md3", ".mdc" }, "tag_weapon", seen, ranked, true, false);
+        }
+        CollectTagWeaponsInDir(
+            vfs, prefix + "models/weapons2/", { ".md3", ".mdc" }, "tag_weapon", seen, ranked, false, true);
+        return FinalizeTagWeaponList(std::move(ranked));
     }
 
-    // 3. MD5 (Quake II Remastered VWeap в players/*/md5/ или Quake 4 world weapons)
+    // 3. MD5 (Quake II Remastered VWeap в players/*/md5/, extra_weapon_dirs или Quake 4 world weapons)
     if (primary.format == ModelFormat::Md5) {
-        // Сначала проверяем синхронные VWeap рядом с моделью (players/*/md5/w_*.md5mesh или models/dequake/*/weapon.md5mesh)
-        CollectQ2VWeapInDir(vfs, dir, ".md5mesh", seen, out);
-        if (out.empty() && dir.ends_with("/md5/")) {
-            CollectQ2VWeapInDir(vfs, ParentDirOfDir(dir), ".md5mesh", seen, out);
-        }
-        if (!out.empty()) {
-            std::sort(out.begin(), out.end(), [](const WeaponAttachmentOption& a, const WeaponAttachmentOption& b) {
-                const int pa = Q2WeaponPriority(util::ToLowerAscii(util::FileStem(a.mesh_path)));
-                const int pb = Q2WeaponPriority(util::ToLowerAscii(util::FileStem(b.mesh_path)));
-                if (pa != pb) return pa < pb;
-                return a.label < b.label;
-            });
-            return out;
+        CollectQ2VWeapInDir(vfs, dir, ".md5mesh", seen, ranked, false);
+        if (dir.ends_with("/md5/")) {
+            CollectQ2VWeapInDir(vfs, ParentDirOfDir(dir), ".md5mesh", seen, ranked, false);
         }
 
-        // Для Quake 4 и других скелетных MD5 — ищем кость кисти/оружия и модели в models/weapons/
+        // Проверяем синхронные VWeap .md5mesh из внешних каталогов (напр. players/female/md5/ для female_human)
+        for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+            CollectQ2VWeapInDir(vfs, ext_dir, ".md5mesh", seen, ranked, true);
+        }
+        if (!ranked.empty()) {
+            return FinalizeVWeapList(std::move(ranked));
+        }
+
+        // Фоллбэк: если в extra_weapon_dirs лежат VWeap только в .md2 (без .md5mesh)
+        for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+            CollectQ2VWeapInDir(vfs, ext_dir, ".md2", seen, ranked, true);
+        }
+        if (!ranked.empty()) {
+            return FinalizeVWeapList(std::move(ranked));
+        }
+
+        // Для Quake 4 и других скелетных MD5 — ищем кость кисти/оружия
+        const std::string joint = upper ? DetectMd5WeaponJoint(*upper) : DetectMd5WeaponJoint(primary);
+        if (!joint.empty()) {
+            for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+                CollectTagWeaponsInDir(vfs, ext_dir, { ".md5mesh", ".md3", ".mdc" }, joint, seen, ranked, true, false);
+            }
+            CollectTagWeaponsInDir(
+                vfs, prefix + "models/weapons/", { ".md5mesh" }, joint, seen, ranked, false, true);
+        } else if (!extra_dirs.weapon_dirs.empty()) {
+            // Если пользователь явно добавил папку с мировыми моделями оружия, оставляем их доступными
+            for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+                CollectTagWeaponsInDir(
+                    vfs, ext_dir, { ".md5mesh", ".md3", ".mdc" }, "tag_weapon", seen, ranked, true, false);
+            }
+        }
+        return FinalizeTagWeaponList(std::move(ranked));
+    }
+
+    // 4. Прочие форматы (IQM / glTF / FBX / OBJ) — только явно указанные extra_weapon_dirs
+    if (!extra_dirs.weapon_dirs.empty()) {
         const std::string joint = upper ? DetectMd5WeaponJoint(*upper) : DetectMd5WeaponJoint(primary);
         const std::string attach = joint.empty() ? std::string("tag_weapon") : joint;
-        CollectTagWeaponsInDir(vfs, prefix + "models/weapons/", { ".md5mesh" }, attach, seen, out);
-        std::sort(out.begin(), out.end(), [](const WeaponAttachmentOption& a, const WeaponAttachmentOption& b) {
-            return a.label < b.label;
-        });
+        for (const auto& ext_dir : extra_dirs.weapon_dirs) {
+            CollectTagWeaponsInDir(
+                vfs, ext_dir, { ".md5mesh", ".md3", ".mdc", ".iqm", ".gltf", ".glb" }, attach, seen, ranked, true, false);
+        }
+        return FinalizeTagWeaponList(std::move(ranked));
     }
 
-    return out;
+    return {};
 }
 
 int WeaponCatalog::PickDefaultWeaponIndex(

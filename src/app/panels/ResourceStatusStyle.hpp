@@ -81,9 +81,9 @@ inline QString TooltipNote(ResourceModState state) {
 inline QString HtmlBadge(ResourceModState state) {
     switch (state) {
     case ResourceModState::LiveUnsaved:
-        return QString::fromUtf8("<span style='color:#4ade80;'><b>\u25CF [LIVE]</b></span>");
+        return QString::fromUtf8("<span style='color:#4ade80; white-space:nowrap;'><b>\u25CF [LIVE]</b></span>");
     case ResourceModState::ModOverride:
-        return QString::fromUtf8("<span style='color:#fbbf24;'><b>\u25CF [MOD]</b></span>");
+        return QString::fromUtf8("<span style='color:#fbbf24; white-space:nowrap;'><b>\u25CF [MOD]</b></span>");
     case ResourceModState::Original:
     default:
         return {};

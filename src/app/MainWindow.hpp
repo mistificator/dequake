@@ -71,6 +71,10 @@ private:
                       const QString& actor_id,
                       const QString& baked_model_vpath);
     void OnEditDialogueRequested(const QString& dialogue_id);
+    void OnOpenEntityModelInStudio(const QString& model_path,
+                                   const QString& player_skin,
+                                   int skin_index,
+                                   const QString& weapon_model_path);
     void OnDialogueSaved(const QString& dialogue_id, const QString& saved_path);
     void OnWorkspaceResourceDeleted(const QString& id_or_folder,
                                     const QString& deleted_disk_path,

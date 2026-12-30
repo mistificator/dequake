@@ -4,6 +4,7 @@
 #include "panels/ModPackagerDialog.hpp"
 #include "panels/ResourceStatusStyle.hpp"
 #include "textures/LiveTextureOverlay.hpp"
+#include "textures/TextureLoader.hpp"
 #include "util/PathUtil.hpp"
 #include "util/StringUtil.hpp"
 
@@ -666,6 +667,8 @@ void MainWindow::WireMapControllerSignals() {
             viewport_, &ViewportWidget::FocusOnEntity);
     connect(entity_inspector_dock_, &EntityInspectorDock::editDialogueRequested,
             this, &MainWindow::OnEditDialogueRequested);
+    connect(entity_inspector_dock_, &EntityInspectorDock::openModelInStudioRequested,
+            this, &MainWindow::OnOpenEntityModelInStudio);
 
     // Правки сущностей -> MapDocumentController
     connect(entity_inspector_dock_, &EntityInspectorDock::propertySetRequested,
@@ -808,6 +811,13 @@ void MainWindow::WireMapControllerSignals() {
     connect(model_studio_, &ModelStudioWidget::actorBaked, this, &MainWindow::OnActorBaked);
     connect(model_studio_, &ModelStudioWidget::editTextureInStudioRequested,
             this, &MainWindow::OnEditModelTextureInStudio);
+    connect(model_studio_, &ModelStudioWidget::workspaceFilesChanged, this, [this](const QString& reason) {
+        vfs_.MountOrRefreshDirectory("workspace", EffectiveWorkspaceDir(), "");
+        RefreshAllCatalogs();
+        if (debug_bridge_dock_) {
+            debug_bridge_dock_->TriggerHotReload(reason);
+        }
+    });
     connect(model_studio_, &ModelStudioWidget::workspaceResourceDeleted,
             this, &MainWindow::OnWorkspaceResourceDeleted);
 
@@ -1277,6 +1287,39 @@ void MainWindow::OnEditDialogueRequested(const QString& dialogue_id) {
     }
     workspace_tabs_->setCurrentIndex(TabDialogueEditor);
     dialogue_editor_->OpenDialogueById(dialogue_id.trimmed().toStdString());
+}
+
+void MainWindow::OnOpenEntityModelInStudio(
+    const QString& model_path,
+    const QString& player_skin,
+    int skin_index,
+    const QString& weapon_model_path) {
+    if (!model_studio_ || model_path.trimmed().isEmpty()) {
+        return;
+    }
+
+    std::string map_prefix;
+    bool prefer_hd = true;
+    if (map_doc_) {
+        prefer_hd = map_doc_->PreferHdTextures();
+        if (map_doc_->HasMap()) {
+            const std::string& cur_map = map_doc_->CurrentMapPath();
+            map_prefix = textures::TextureLoader::ExtractMapPrefix(cur_map);
+            if (map_prefix.empty()) {
+                map_prefix = vfs_.FindMountPrefix(cur_map);
+            }
+        }
+    }
+
+    if (model_studio_->OpenModelFromEntity(
+            model_path.trimmed().toStdString(),
+            map_prefix,
+            prefer_hd,
+            player_skin.trimmed().toStdString(),
+            skin_index,
+            weapon_model_path.trimmed().toStdString())) {
+        workspace_tabs_->setCurrentIndex(TabModelStudio);
+    }
 }
 
 void MainWindow::OnDialogueSaved(const QString& dialogue_id, const QString& /*saved_path*/) {

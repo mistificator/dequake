@@ -50,6 +50,11 @@ std::string SanitizeIdentifier(std::string_view raw) {
     return out;
 }
 
+bool IsSyncedVWeapPath(std::string_view vpath) noexcept {
+    const std::string stem = util::ToLowerAscii(util::FileStem(vpath));
+    return stem.starts_with("w_") || stem == "weapon";
+}
+
 } // namespace
 
 void ModelStudioWidget::SyncBakePanel(bool reset_recipe) {
@@ -99,6 +104,12 @@ models::ActorBakeRecipe ModelStudioWidget::BuildRecipeFromCurrentScene() const {
     if (const auto a = viewport_->SlotAsset(ModelSlot::Primary)) {
         rec.primary_path = a->source_virtual_path;
         rec.actor_id = models::ActorBakeRecipe::SuggestActorId(a->source_virtual_path);
+        if (vfs_) {
+            const auto ext_dirs =
+                models::ModelLoader::ResolveExternalSearchDirs(*vfs_, a->source_virtual_path);
+            rec.extra_skin_dirs = ext_dirs.skin_dirs;
+            rec.extra_weapon_dirs = ext_dirs.weapon_dirs;
+        }
     }
     if (const auto a = viewport_->SlotAsset(ModelSlot::Upper))  rec.upper_path  = a->source_virtual_path;
     if (const auto a = viewport_->SlotAsset(ModelSlot::Head))   rec.head_path   = a->source_virtual_path;
@@ -173,10 +184,10 @@ void ModelStudioWidget::OnAutoFillBakeClips() {
             for (std::size_t i = 0; i < models::kActorAnimSlotCount; ++i) {
                 const auto slot = static_cast<models::ActorAnimSlot>(i);
                 const auto& avoid = (slot == models::ActorAnimSlot::Pain1 || slot == models::ActorAnimSlot::Pain2)
-                    ? used_pain
-                    : ((slot == models::ActorAnimSlot::Death1 || slot == models::ActorAnimSlot::Death2)
-                           ? used_death
-                           : std::vector<std::string>{});
+                                        ? used_pain
+                                        : ((slot == models::ActorAnimSlot::Death1 || slot == models::ActorAnimSlot::Death2)
+                                               ? used_death
+                                               : std::vector<std::string>{});
 
                 const std::string chosen =
                     models::ActorBakeRecipe::PickBestExternalMd5Anim(slot, all_anims, avoid);
@@ -301,8 +312,8 @@ void ModelStudioWidget::OnSaveBakeRecipe() {
 
     const auto recipe = BuildRecipeFromCurrentScene();
     const std::filesystem::path base_dir = workspace_output_dir_.empty()
-        ? (std::filesystem::current_path() / "recipes")
-        : (workspace_output_dir_ / "recipes");
+                                               ? (std::filesystem::current_path() / "recipes")
+                                               : (workspace_output_dir_ / "recipes");
     std::error_code ec;
     std::filesystem::create_directories(base_dir, ec);
 
@@ -330,8 +341,8 @@ void ModelStudioWidget::OnLoadBakeRecipe() {
     }
 
     const std::filesystem::path start_dir = workspace_output_dir_.empty()
-        ? (std::filesystem::current_path() / "recipes")
-        : (workspace_output_dir_ / "recipes");
+                                                ? (std::filesystem::current_path() / "recipes")
+                                                : (workspace_output_dir_ / "recipes");
     const QString chosen = QFileDialog::getOpenFileName(
         this,
         "Load Actor Bake Recipe",
@@ -349,6 +360,7 @@ void ModelStudioWidget::OnLoadBakeRecipe() {
         }
 
         ClearHeadVariantCombo();
+        ClearWeaponVariantCombo();
         markers_.clear();
         RebuildMarkersTable();
 
@@ -363,11 +375,12 @@ void ModelStudioWidget::OnLoadBakeRecipe() {
             }
             if (!recipe.head_path.empty() && vfs_->Exists(recipe.head_path)) {
                 LoadModelIntoSlot(ModelSlot::Head, recipe.head_path, false,
-                                  SlotAttachment{ recipe.head_joint, recipe.head_offset }, true);
+                                  SlotAttachment{ recipe.head_joint, recipe.head_offset, false }, true);
             }
             if (!recipe.weapon_path.empty() && vfs_->Exists(recipe.weapon_path)) {
+                const bool sync_wep = recipe.weapon_joint.empty() && IsSyncedVWeapPath(recipe.weapon_path);
                 LoadModelIntoSlot(ModelSlot::Weapon, recipe.weapon_path, false,
-                                  SlotAttachment{ recipe.weapon_joint, recipe.weapon_offset }, true);
+                                  SlotAttachment{ recipe.weapon_joint, recipe.weapon_offset, sync_wep }, true);
             }
 
             if (auto primary = viewport_->SlotAsset(ModelSlot::Primary);
@@ -396,6 +409,8 @@ void ModelStudioWidget::OnLoadBakeRecipe() {
         viewport_->EndBatchUpdate(true);
 
         if (ok) {
+            RefreshWeaponVariantList(false, false);
+
             SelectSlotSkinByPath(ModelSlot::Primary, recipe.primary_skin_path);
             SelectSlotSkinByPath(ModelSlot::Upper, recipe.upper_skin_path);
             SelectSlotSkinByPath(ModelSlot::Head, recipe.head_skin_path);
@@ -427,8 +442,8 @@ void ModelStudioWidget::OnBakeMd2() {
 
     auto recipe = BuildRecipeFromCurrentScene();
     const std::filesystem::path default_root = workspace_output_dir_.empty()
-        ? (std::filesystem::current_path() / "overrides")
-        : workspace_output_dir_;
+                                                   ? (std::filesystem::current_path() / "overrides")
+                                                   : workspace_output_dir_;
     std::error_code ec;
     std::filesystem::create_directories(default_root, ec);
 
@@ -466,8 +481,8 @@ void ModelStudioWidget::OnBakeMd2() {
         QApplication::restoreOverrideCursor();
 
         const QString skin_ext_label = (recipe.skin_format == models::ActorSkinFormat::TgaRle)
-            ? "skin.tga + skin.pcx"
-            : "skin.png + skin.pcx";
+                                           ? "skin.tga + skin.pcx"
+                                           : "skin.png + skin.pcx";
 
         QStringList skin_list;
         for (std::size_t i = 0; i < res.skin_names.size(); ++i) {
@@ -506,31 +521,31 @@ void ModelStudioWidget::OnBakeMd2() {
 
         if (res.has_separate_weapon) {
             summary += QString("<br><b>Weapon VWeap MD2:</b> %1 verts, %2 tris (%3 KB)")
-                           .arg(res.weapon_stats.final_xyz_vertices)
-                           .arg(res.weapon_stats.final_triangles)
-                           .arg(res.weapon_stats.file_size_bytes / 1024);
+            .arg(res.weapon_stats.final_xyz_vertices)
+                .arg(res.weapon_stats.final_triangles)
+                .arg(res.weapon_stats.file_size_bytes / 1024);
         }
 
         if (res.has_md5) {
             summary += QString("<br><b>Body MD5:</b> %1 verts, %2 tris, %3 joints, %4 frames (%5 + %6 KB)")
-                           .arg(res.body_md5_stats.vertex_count)
-                           .arg(res.body_md5_stats.triangle_count)
-                           .arg(res.body_md5_stats.joint_count)
-                           .arg(res.body_md5_stats.frame_count)
-                           .arg(res.body_md5_stats.mesh_file_bytes / 1024)
-                           .arg(res.body_md5_stats.anim_file_bytes / 1024);
+            .arg(res.body_md5_stats.vertex_count)
+                .arg(res.body_md5_stats.triangle_count)
+                .arg(res.body_md5_stats.joint_count)
+                .arg(res.body_md5_stats.frame_count)
+                .arg(res.body_md5_stats.mesh_file_bytes / 1024)
+                .arg(res.body_md5_stats.anim_file_bytes / 1024);
         }
         if (res.has_weapon_md5) {
             summary += QString("<br><b>Weapon MD5:</b> %1 verts, %2 tris (%3 + %4 KB)")
-                           .arg(res.weapon_md5_stats.vertex_count)
-                           .arg(res.weapon_md5_stats.triangle_count)
-                           .arg(res.weapon_md5_stats.mesh_file_bytes / 1024)
-                           .arg(res.weapon_md5_stats.anim_file_bytes / 1024);
+            .arg(res.weapon_md5_stats.vertex_count)
+                .arg(res.weapon_md5_stats.triangle_count)
+                .arg(res.weapon_md5_stats.mesh_file_bytes / 1024)
+                .arg(res.weapon_md5_stats.anim_file_bytes / 1024);
         }
 
         if (!res.warnings.empty()) {
             summary += QString("<br><br><span style='color:#ffb84d;'><b>Notes / Warnings (%1):</b></span><br>")
-                           .arg(res.warnings.size());
+            .arg(res.warnings.size());
             const std::size_t show_n = std::min<std::size_t>(res.warnings.size(), 6U);
             for (std::size_t i = 0; i < show_n; ++i) {
                 summary += "• " + QString::fromStdString(res.warnings[i]).toHtmlEscaped() + "<br>";
@@ -547,8 +562,8 @@ void ModelStudioWidget::OnBakeMd2() {
         box.setText(summary);
         QPushButton* open_baked_btn = box.addButton("Open Baked MD2", QMessageBox::AcceptRole);
         QPushButton* open_md5_btn = res.has_md5
-            ? box.addButton("Open Baked MD5", QMessageBox::ActionRole)
-            : nullptr;
+                                        ? box.addButton("Open Baked MD5", QMessageBox::ActionRole)
+                                        : nullptr;
         box.addButton(QMessageBox::Ok);
         box.exec();
 
@@ -683,8 +698,8 @@ void ModelStudioWidget::OnRenderPortrait() {
     }
 
     const std::filesystem::path default_root = workspace_output_dir_.empty()
-        ? (std::filesystem::current_path() / "overrides")
-        : workspace_output_dir_;
+                                                   ? (std::filesystem::current_path() / "overrides")
+                                                   : workspace_output_dir_;
 
     QDialog dlg(this);
     dlg.setWindowTitle("Render Dialogue Portrait (pics/dequake/portraits/)");
@@ -941,8 +956,8 @@ void ModelStudioWidget::ExportMarkersJson() {
     }
 
     const QString default_dir = workspace_output_dir_.empty()
-        ? QString{}
-        : PathToQString(workspace_output_dir_);
+                                    ? QString{}
+                                    : PathToQString(workspace_output_dir_);
     const QString path = QFileDialog::getSaveFileName(
         this, "Export Animation Table (JSON)", default_dir, "JSON Files (*.json)");
     if (path.isEmpty()) {
@@ -998,8 +1013,8 @@ void ModelStudioWidget::ExportMarkersCppHeader() {
     }
 
     const QString default_dir = workspace_output_dir_.empty()
-        ? QString{}
-        : PathToQString(workspace_output_dir_);
+                                    ? QString{}
+                                    : PathToQString(workspace_output_dir_);
     const QString path = QFileDialog::getSaveFileName(
         this, "Export Quake II C++ Animation Header", default_dir, "C++ Headers (*.hpp *.h)");
     if (path.isEmpty()) {

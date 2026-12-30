@@ -35,6 +35,24 @@ std::string SanitizeActorSlug(std::string_view raw) {
     return out;
 }
 
+std::vector<std::string> ReadNormalizedDirList(const nlohmann::json& obj, const char* key) {
+    std::vector<std::string> out;
+    if (!obj.contains(key) || !obj[key].is_array()) {
+        return out;
+    }
+    std::unordered_set<std::string> seen;
+    for (const auto& item : obj[key]) {
+        if (!item.is_string()) {
+            continue;
+        }
+        std::string dir = util::EnsureTrailingSlash(util::NormalizeVirtualPath(item.get<std::string>()));
+        if (!dir.empty() && seen.insert(util::ToLowerAscii(dir)).second) {
+            out.push_back(std::move(dir));
+        }
+    }
+    return out;
+}
+
 bool ContainsAny(std::string_view text, std::initializer_list<std::string_view> tokens) noexcept {
     for (const auto t : tokens) {
         if (text.find(t) != std::string_view::npos) {
@@ -54,11 +72,11 @@ int ScoreClipNameForSlot(ActorAnimSlot slot, std::string_view raw_name) {
         name == "crstnd" || name == "crwalk" || name == "crattak" ||
         name == "crpain" || name == "crdeath";
     const bool is_crouch_or_special = is_q2_crouch || ContainsAny(name, {
-        "crouch", "cr_", "_cr", "kneel", "duck", "cover", "low", "squat",
-        "crawl", "lean", "prone", "swim", "climb", "ladder", "pray",
-        "chair", "sit", "sleep", "table", "talk", "salute", "smoke", "cine",
-        "injured", "wound"
-    });
+                                                                            "crouch", "cr_", "_cr", "kneel", "duck", "cover", "low", "squat",
+                                                                            "crawl", "lean", "prone", "swim", "climb", "ladder", "pray",
+                                                                            "chair", "sit", "sleep", "table", "talk", "salute", "smoke", "cine",
+                                                                            "injured", "wound"
+                                                                        });
     const bool is_death = ContainsAny(name, { "death", "dead", "die" });
     const bool is_pain  = ContainsAny(name, { "pain", "flinch", "hit" });
 
@@ -559,6 +577,9 @@ ActorBakeRecipe ActorBakeRecipe::LoadFromFile(const std::filesystem::path& file_
         if (sl.contains("weapon_offset")) r.weapon_offset = ReadVec3(sl["weapon_offset"], r.weapon_offset);
     }
 
+    r.extra_skin_dirs   = ReadNormalizedDirList(root, "extra_skin_dirs");
+    r.extra_weapon_dirs = ReadNormalizedDirList(root, "extra_weapon_dirs");
+
     if (root.contains("skin_variants") && root["skin_variants"].is_array()) {
         for (const auto& item : root["skin_variants"]) {
             if (!item.is_object()) continue;
@@ -643,6 +664,13 @@ void ActorBakeRecipe::SaveToFile(const std::filesystem::path& file_path) const {
         { "weapon_joint",  weapon_joint },
         { "weapon_offset", { weapon_offset.x, weapon_offset.y, weapon_offset.z } }
     };
+
+    if (!extra_skin_dirs.empty()) {
+        root["extra_skin_dirs"] = extra_skin_dirs;
+    }
+    if (!extra_weapon_dirs.empty()) {
+        root["extra_weapon_dirs"] = extra_weapon_dirs;
+    }
 
     if (!skin_variants.empty()) {
         nlohmann::json sv_arr = nlohmann::json::array();

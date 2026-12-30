@@ -135,9 +135,19 @@ void EntityInspectorDock::BuildUi() {
     header_row->addWidget(focus_button_);
     detail_layout->addLayout(header_row);
 
+    auto* model_row = new QHBoxLayout();
+    model_row->setContentsMargins(0, 0, 0, 0);
+    model_row->setSpacing(4);
+
     model_status_label_ = new QLabel("", detail_panel);
     model_status_label_->setWordWrap(true);
-    detail_layout->addWidget(model_status_label_);
+    model_row->addWidget(model_status_label_, 1);
+
+    open_model_studio_btn_ = new QPushButton("Model Studio", detail_panel);
+    open_model_studio_btn_->setEnabled(false);
+    open_model_studio_btn_->setToolTip("Open this entity's 3D model in Model Studio");
+    model_row->addWidget(open_model_studio_btn_);
+    detail_layout->addLayout(model_row);
 
     detail_tabs_ = new QTabWidget(detail_panel);
 
@@ -431,6 +441,8 @@ void EntityInspectorDock::BuildUi() {
             emit focusEntityRequested(selected_entity_index_);
         }
     });
+
+    connect(open_model_studio_btn_, &QPushButton::clicked, this, &EntityInspectorDock::OnOpenModelInStudio);
 
     connect(class_combo_, &QComboBox::activated, this, [this](int) {
         if (read_only_ || selected_entity_index_ <= 0) return;
@@ -1066,6 +1078,72 @@ void EntityInspectorDock::PopulateCompanionControls(const bsp::Entity* entity) {
     }
 }
 
+std::string EntityInspectorDock::ResolveSelectedModelPath(const bsp::Entity* entity) const {
+    if (!entity || entity->index <= 0) {
+        return {};
+    }
+    const bool is_brush = entity->brush_model_index.has_value() && *entity->brush_model_index > 0;
+    if (is_brush) {
+        return {};
+    }
+    if (const auto* box = FindBoxByEntityIndex(entity->index)) {
+        if (!box->is_brush && !box->model_path.empty() && !box->model_path.starts_with('*')) {
+            return util::NormalizeVirtualPath(box->model_path);
+        }
+    }
+    if (const auto prop_model = entity->FindProperty(DEQ_KEY_MODEL);
+        prop_model && !prop_model->empty() && !prop_model->starts_with('*')) {
+        return util::NormalizeVirtualPath(*prop_model);
+    }
+    const auto def = registry_.Resolve(entity->classname, false);
+    if (!def.model_path.empty() && !def.model_path.starts_with('*')) {
+        return util::NormalizeVirtualPath(def.model_path);
+    }
+    return {};
+}
+
+void EntityInspectorDock::OnOpenModelInStudio() {
+    const bsp::Entity* entity = FindEntityByIndex(selected_entity_index_);
+    const std::string model_path = ResolveSelectedModelPath(entity);
+    if (!entity || model_path.empty()) {
+        return;
+    }
+
+    const config::EntityBox* box = FindBoxByEntityIndex(entity->index);
+
+    std::string player_skin;
+    if (const auto p = entity->FindProperty(DEQ_KEY_PLAYER_SKIN); p && !p->empty()) {
+        player_skin = util::NormalizeVirtualPath(*p);
+    } else if (box && !box->player_skin.empty()) {
+        player_skin = util::NormalizeVirtualPath(box->player_skin);
+    }
+
+    int skin_index = box ? box->skin_index : 0;
+    if (const auto s = entity->FindProperty(DEQ_KEY_SKIN)) {
+        if (const auto parsed = util::ParseInt(*s); parsed && *parsed >= 0) {
+            skin_index = *parsed;
+        }
+    }
+
+    std::string weapon_path;
+    const auto prop_wep = entity->FindProperty(DEQ_KEY_MODEL2)
+                              ? entity->FindProperty(DEQ_KEY_MODEL2)
+                              : entity->FindProperty(DEQ_KEY_WEAPON_MODEL);
+    if (prop_wep && !prop_wep->empty()) {
+        weapon_path = util::IsNoneSentinel(*prop_wep)
+        ? std::string("none")
+        : util::NormalizeVirtualPath(*prop_wep);
+    } else if (box && !box->weapon_model_path.empty()) {
+        weapon_path = util::NormalizeVirtualPath(box->weapon_model_path);
+    }
+
+    emit openModelInStudioRequested(
+        QString::fromStdString(model_path),
+        QString::fromStdString(player_skin),
+        skin_index,
+        QString::fromStdString(weapon_path));
+}
+
 void EntityInspectorDock::ApplyRpgTextField(const char* key, const QString& raw_text) {
     if (read_only_ || selected_entity_index_ <= 0 || !key) return;
     const QString trimmed = raw_text.trimmed();
@@ -1296,6 +1374,15 @@ void EntityInspectorDock::UpdateEditButtonsState(const bsp::Entity* entity) {
     const bool non_world = has_ent && (entity->index > 0);
     const bool is_brush = has_ent && entity->brush_model_index.has_value() && *entity->brush_model_index > 0;
     const auto pstatus = has_ent ? PatchStatusOf(entity->index) : patches::EntityPatchStatus::Unchanged;
+
+    const std::string model_path = ResolveSelectedModelPath(entity);
+    if (open_model_studio_btn_) {
+        open_model_studio_btn_->setEnabled(!model_path.empty());
+        open_model_studio_btn_->setToolTip(
+            model_path.empty()
+                ? QString("Selected entity has no 3D model")
+                : QString("Open '%1' in Model Studio").arg(QString::fromStdString(model_path)));
+    }
 
     class_combo_->setEnabled(can_edit && non_world && !is_brush);
     npc_disposition_combo_->setEnabled(can_edit && non_world);

@@ -15,17 +15,26 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 
 #include <glm/common.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <nlohmann/json.hpp>
 
 namespace dequake::models {
 
 namespace {
+
+std::filesystem::path Utf8ToPath(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
 
 bool IsAuxiliarySkinTextureStem(std::string_view stem, bool allow_weapon_stems) noexcept {
     if (stem.empty() || stem.ends_with("_i")) {
@@ -74,6 +83,30 @@ std::string ParentDirectoryOfDir(std::string_view dir_with_slash) {
         trimmed.remove_suffix(1U);
     }
     return util::ParentDir(trimmed);
+}
+
+std::string StripTrailingSlash(std::string_view dir_with_slash) {
+    std::string_view trimmed = dir_with_slash;
+    while (!trimmed.empty() && trimmed.ends_with('/')) {
+        trimmed.remove_suffix(1U);
+    }
+    return std::string(trimmed);
+}
+
+bool IsMd5Subdir(std::string_view dir_with_slash) noexcept {
+    return dir_with_slash == "md5/" || dir_with_slash.ends_with("/md5/");
+}
+
+std::string DefaultManifestVirtualPath(std::string_view model_virtual_path) {
+    const std::string norm = util::NormalizeVirtualPath(model_virtual_path);
+    const std::string dir = util::ParentDir(norm);
+    if (IsMd5Subdir(dir)) {
+        const std::string parent = ParentDirectoryOfDir(dir);
+        if (!parent.empty()) {
+            return parent + "actor.dqmodel.json";
+        }
+    }
+    return dir + "actor.dqmodel.json";
 }
 
 bool IsPlayerModelDirectory(std::string_view dir_with_slash) noexcept {
@@ -413,8 +446,7 @@ void ApplyQ2RemasterMd5Fixups(
 
     const std::string norm = util::NormalizeVirtualPath(asset.source_virtual_path);
     const std::string dir = util::ParentDir(norm);
-    const bool in_md5_subdir = (dir == "md5/" || dir.ends_with("/md5/"));
-    if (!in_md5_subdir) {
+    if (!IsMd5Subdir(dir)) {
         return;
     }
 
@@ -461,7 +493,7 @@ void ApplyQ2RemasterMd5Fixups(
     }
 
     // 1. В Quake II Remastered переработанные MD5-монстры хранят свои переразвёрнутые .png
-    // прямо в папке .../md5/ (напр. boss1/md5/skin.png 512x1024). Они ВСЕГДА имеют приоритет
+    // прямо в папке .../md5/ (напр. boss1/md5/skin.png 512x1024). Они имеют приоритет
     // над старыми .pcx из родительской папки ../.
     // При этом в общей папке players/<model>/md5/ могут лежать модели разных объектов
     // (tris, w_*, flag1), поэтому для players/ не заменяем скин модели случайным файлом другого объекта.
@@ -492,6 +524,14 @@ void ApplyQ2RemasterMd5Fixups(
         }
     }
 
+    std::optional<ModelSearchDirs> cached_extra_dirs;
+    auto get_extra_dirs = [&]() -> const ModelSearchDirs& {
+        if (!cached_extra_dirs) {
+            cached_extra_dirs = ModelLoader::ResolveExternalSearchDirs(vfs, norm);
+        }
+        return *cached_extra_dirs;
+    };
+
     for (auto& mat : asset.materials) {
         const std::string lower_name = util::ToLowerAscii(mat.name);
         const std::string lower_tex = util::ToLowerAscii(mat.diffuse_texture_path);
@@ -503,7 +543,7 @@ void ApplyQ2RemasterMd5Fixups(
         const std::string stem_from_tex = CleanMd5MaterialStem(mat.diffuse_texture_path);
         const std::string stem_from_name = CleanMd5MaterialStem(mat.name);
 
-        // Приоритет А: точное совпадение в самой папке .../md5/ (по материалу, парному .md2, имени модели или weapon)
+        // Приоритет А: точное совпадение в самой папке .../md5/
         std::vector<std::string> exact_md5_stems = {
             stem_from_tex, stem_from_name, companion_skin_stem, stem
         };
@@ -525,7 +565,7 @@ void ApplyQ2RemasterMd5Fixups(
         }
 
         // Приоритет Б: собственные текстуры в .../md5/
-        // Для монстров/пропсов берём лучший локальный скин из md5/; для players/ — только каноничный скин (skin*/tris)
+        // Для монстров/пропсов берём лучший локальный скин; для players/ — только каноничный скин (skin*/tris)
         if (has_local_md5_skins) {
             if (!is_player_dir) {
                 const std::string best_local = PickBestDiffuseFromMap(
@@ -561,10 +601,24 @@ void ApplyQ2RemasterMd5Fixups(
             mat.diffuse_texture_path = hit_parent;
         } else if (!parent_fallback_skin.empty()) {
             mat.diffuse_texture_path = parent_fallback_skin;
-        } else if (has_local_md5_skins) {
-            const std::string fallback_local = PickBestDiffuseFromMap(local_md5_skins, {});
-            if (!fallback_local.empty()) {
-                mat.diffuse_texture_path = fallback_local;
+        } else {
+            // Приоритет Г: пробуем внешние каталоги поиска скинов (extra_skin_dirs)
+            std::string hit_extra;
+            for (const auto& ext_dir : get_extra_dirs().skin_dirs) {
+                for (const auto& cand_stem : exact_md5_stems) {
+                    if (cand_stem.empty()) continue;
+                    hit_extra = FindTextureByStemInDir(vfs, ext_dir, cand_stem);
+                    if (!hit_extra.empty()) break;
+                }
+                if (!hit_extra.empty()) break;
+            }
+            if (!hit_extra.empty()) {
+                mat.diffuse_texture_path = hit_extra;
+            } else if (has_local_md5_skins) {
+                const std::string fallback_local = PickBestDiffuseFromMap(local_md5_skins, {});
+                if (!fallback_local.empty()) {
+                    mat.diffuse_texture_path = fallback_local;
+                }
             }
         }
     }
@@ -628,7 +682,282 @@ void ApplyQ2RemasterMd5Fixups(
     }
 }
 
+void AppendUniqueDir(
+    std::vector<std::string>& out,
+    std::unordered_set<std::string>& seen_lower,
+    std::string_view raw_dir,
+    std::string_view exclude_dir = {}) {
+    std::string d = util::EnsureTrailingSlash(util::NormalizeVirtualPath(raw_dir));
+    if (d.empty()) {
+        return;
+    }
+    const std::string low = util::ToLowerAscii(d);
+    if (!exclude_dir.empty() && low == util::ToLowerAscii(exclude_dir)) {
+        return;
+    }
+    if (seen_lower.insert(low).second) {
+        out.push_back(std::move(d));
+    }
+}
+
+void AppendSourceModelDirs(
+    std::string_view source_model_vpath,
+    std::string_view current_dir,
+    bool current_is_md5,
+    bool want_skins,
+    bool want_weapons,
+    ModelSearchDirs& out,
+    std::unordered_set<std::string>& seen_skins,
+    std::unordered_set<std::string>& seen_weapons) {
+    const std::string src_norm = util::NormalizeVirtualPath(source_model_vpath);
+    const std::string src_dir = util::ParentDir(src_norm);
+    if (src_dir.empty()) {
+        return;
+    }
+
+    const bool src_in_md5 = IsMd5Subdir(src_dir);
+    const std::string src_parent = src_in_md5 ? ParentDirectoryOfDir(src_dir) : std::string{};
+
+    if (want_skins) {
+        AppendUniqueDir(out.skin_dirs, seen_skins, src_dir, current_dir);
+        if (!src_parent.empty()) {
+            AppendUniqueDir(out.skin_dirs, seen_skins, src_parent, current_dir);
+        }
+    }
+    if (want_weapons) {
+        if (current_is_md5 && !src_in_md5) {
+            AppendUniqueDir(out.weapon_dirs, seen_weapons, src_dir + "md5/", current_dir);
+        }
+        AppendUniqueDir(out.weapon_dirs, seen_weapons, src_dir, current_dir);
+        if (!src_parent.empty()) {
+            AppendUniqueDir(out.weapon_dirs, seen_weapons, src_parent, current_dir);
+        }
+    }
+}
+
 } // namespace
+
+std::string ModelLoader::ResolveManifestVirtualPath(
+    const vfs::VirtualFileSystem& vfs,
+    std::string_view model_virtual_path) {
+    const std::string norm = util::NormalizeVirtualPath(model_virtual_path);
+    const std::string dir = util::ParentDir(norm);
+    const std::string in_dir = dir + "actor.dqmodel.json";
+    if (vfs.Exists(in_dir)) {
+        return in_dir;
+    }
+    if (IsMd5Subdir(dir)) {
+        const std::string parent = ParentDirectoryOfDir(dir);
+        if (!parent.empty()) {
+            return parent + "actor.dqmodel.json";
+        }
+    }
+    return in_dir;
+}
+
+ModelSearchDirs ModelLoader::ResolveExternalSearchDirs(
+    const vfs::VirtualFileSystem& vfs,
+    std::string_view model_virtual_path) {
+    ModelSearchDirs result;
+    const std::string norm = util::NormalizeVirtualPath(model_virtual_path);
+    if (norm.empty()) {
+        return result;
+    }
+
+    const std::string dir = util::ParentDir(norm);
+    const bool in_md5 = IsMd5Subdir(dir);
+    const std::string parent_dir = in_md5 ? ParentDirectoryOfDir(dir) : std::string{};
+    const bool current_is_md5 = util::ToLowerAscii(norm).ends_with(".md5mesh") || in_md5;
+
+    std::unordered_set<std::string> seen_skins;
+    std::unordered_set<std::string> seen_weapons;
+
+    bool has_explicit_skin_dirs = false;
+    bool has_explicit_weapon_dirs = false;
+
+    auto read_dir_array = [&](const nlohmann::json& obj,
+                              const char* key,
+                              std::vector<std::string>& dst,
+                              std::unordered_set<std::string>& seen) -> bool {
+        if (!obj.contains(key) || !obj[key].is_array()) {
+            return false;
+        }
+        for (const auto& item : obj[key]) {
+            if (item.is_string()) {
+                AppendUniqueDir(dst, seen, item.get<std::string>(), dir);
+            }
+        }
+        return true;
+    };
+
+    // 1. Явные настройки и source_model из actor.dqmodel.json
+    const std::string manifest_vpath = ResolveManifestVirtualPath(vfs, norm);
+    if (const auto txt = vfs.ReadText(manifest_vpath)) {
+        const auto root = nlohmann::json::parse(*txt, nullptr, false);
+        if (!root.is_discarded() && root.is_object()) {
+            has_explicit_skin_dirs = read_dir_array(root, "extra_skin_dirs", result.skin_dirs, seen_skins);
+            has_explicit_weapon_dirs = read_dir_array(root, "extra_weapon_dirs", result.weapon_dirs, seen_weapons);
+
+            if (!has_explicit_skin_dirs || !has_explicit_weapon_dirs) {
+                if (root.contains("source_model") && root["source_model"].is_string()) {
+                    AppendSourceModelDirs(
+                        root["source_model"].get<std::string>(),
+                        dir,
+                        current_is_md5,
+                        !has_explicit_skin_dirs,
+                        !has_explicit_weapon_dirs,
+                        result,
+                        seen_skins,
+                        seen_weapons);
+                }
+                if (!has_explicit_weapon_dirs &&
+                    root.contains("source_weapon") && root["source_weapon"].is_string()) {
+                    const std::string wep_dir = util::ParentDir(
+                        util::NormalizeVirtualPath(root["source_weapon"].get<std::string>()));
+                    AppendUniqueDir(result.weapon_dirs, seen_weapons, wep_dir, dir);
+                }
+            }
+        }
+    }
+
+    // 2. Фоллбэк для ранее запечённых моделей (напр. female_human):
+    //    читаем исходные папки из парного *.dqrecipe.json рядом с моделью или в ../
+    if (!has_explicit_skin_dirs || !has_explicit_weapon_dirs) {
+        std::vector<std::string> meta_dirs;
+        if (!dir.empty()) meta_dirs.push_back(dir);
+        if (!parent_dir.empty()) meta_dirs.push_back(parent_dir);
+
+        bool recipe_applied = false;
+        for (const auto& mdir : meta_dirs) {
+            if (recipe_applied) break;
+            for (const auto& entry : vfs.FindInDirectory(mdir, ".json", false)) {
+                if (!util::ToLowerAscii(entry.virtual_path).ends_with(".dqrecipe.json")) {
+                    continue;
+                }
+                const auto txt = vfs.ReadText(entry.virtual_path);
+                if (!txt) continue;
+                const auto root = nlohmann::json::parse(*txt, nullptr, false);
+                if (root.is_discarded() || !root.is_object()) continue;
+
+                if (!has_explicit_skin_dirs) {
+                    has_explicit_skin_dirs = read_dir_array(root, "extra_skin_dirs", result.skin_dirs, seen_skins);
+                }
+                if (!has_explicit_weapon_dirs) {
+                    has_explicit_weapon_dirs = read_dir_array(root, "extra_weapon_dirs", result.weapon_dirs, seen_weapons);
+                }
+
+                if (root.contains("slots") && root["slots"].is_object()) {
+                    const auto& sl = root["slots"];
+                    const std::string primary = sl.value("primary", std::string{});
+                    const std::string upper = sl.value("upper", std::string{});
+                    const std::string head = sl.value("head", std::string{});
+                    const std::string weapon = sl.value("weapon", std::string{});
+                    const bool single_body_bake = upper.empty() && head.empty();
+
+                    if (!primary.empty()) {
+                        AppendSourceModelDirs(
+                            primary,
+                            dir,
+                            current_is_md5,
+                            !has_explicit_skin_dirs && single_body_bake,
+                            !has_explicit_weapon_dirs,
+                            result,
+                            seen_skins,
+                            seen_weapons);
+                        recipe_applied = true;
+                    }
+                    if (!has_explicit_weapon_dirs && !weapon.empty()) {
+                        const std::string wep_dir = util::ParentDir(util::NormalizeVirtualPath(weapon));
+                        AppendUniqueDir(result.weapon_dirs, seen_weapons, wep_dir, dir);
+                        recipe_applied = true;
+                    }
+                }
+                if (recipe_applied || (has_explicit_skin_dirs && has_explicit_weapon_dirs)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+bool ModelLoader::SaveExternalSearchDirs(
+    const std::filesystem::path& workspace_output_dir,
+    std::string_view model_virtual_path,
+    const ModelSearchDirs& dirs,
+    const vfs::VirtualFileSystem* vfs,
+    std::string* out_error) {
+    if (workspace_output_dir.empty()) {
+        if (out_error) *out_error = "Workspace output directory is empty.";
+        return false;
+    }
+
+    const std::string norm = util::NormalizeVirtualPath(model_virtual_path);
+    if (norm.empty()) {
+        if (out_error) *out_error = "Model virtual path is empty.";
+        return false;
+    }
+
+    const std::string manifest_vpath = vfs
+                                           ? ResolveManifestVirtualPath(*vfs, norm)
+                                           : DefaultManifestVirtualPath(norm);
+    const std::filesystem::path out_path = workspace_output_dir / Utf8ToPath(manifest_vpath);
+
+    nlohmann::json root = nlohmann::json::object();
+    if (util::IsExistingRegularFile(out_path)) {
+        std::ifstream in(out_path, std::ios::binary);
+        if (in.is_open()) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            auto parsed = nlohmann::json::parse(ss.str(), nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object()) {
+                root = std::move(parsed);
+            }
+        }
+    } else if (vfs) {
+        if (const auto txt = vfs->ReadText(manifest_vpath)) {
+            auto parsed = nlohmann::json::parse(*txt, nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object()) {
+                root = std::move(parsed);
+            }
+        }
+    }
+
+    auto normalize_list = [](const std::vector<std::string>& raw_list) {
+        std::vector<std::string> clean;
+        std::unordered_set<std::string> seen;
+        for (const auto& item : raw_list) {
+            std::string d = util::EnsureTrailingSlash(util::NormalizeVirtualPath(item));
+            if (!d.empty() && seen.insert(util::ToLowerAscii(d)).second) {
+                clean.push_back(std::move(d));
+            }
+        }
+        return clean;
+    };
+
+    root["extra_skin_dirs"] = normalize_list(dirs.skin_dirs);
+    root["extra_weapon_dirs"] = normalize_list(dirs.weapon_dirs);
+
+    std::error_code ec;
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        if (out_error) *out_error = "Failed to open manifest for writing: " + util::PathToUtf8(out_path);
+        return false;
+    }
+
+    const std::string text = root.dump(2) + "\n";
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!out.good()) {
+        if (out_error) *out_error = "Failed to write manifest: " + util::PathToUtf8(out_path);
+        return false;
+    }
+    return true;
+}
 
 ModelAsset ModelLoader::LoadFromVfs(
     const vfs::VirtualFileSystem& vfs,
@@ -752,88 +1081,147 @@ std::vector<Q3SkinOption> ModelLoader::FindSkinOptions(
         return {};
     }
 
-    if (asset.format == ModelFormat::Md3 ||
-        asset.format == ModelFormat::Mdc ||
-        asset.format == ModelFormat::Mds) {
-        return Q3SkinParser::FindSkinsForModel(vfs, norm);
-    }
-
-    if (asset.format != ModelFormat::Md2 &&
-        asset.format != ModelFormat::Md5 &&
-        asset.format != ModelFormat::Iqm) {
-        return {};
-    }
-
     const std::string_view fname = util::FileName(norm);
     const std::string fstem = util::ToLowerAscii(util::FileStem(norm));
     const bool is_weapon_model = (fstem == "weapon" || fname.starts_with("w_") || fname.starts_with("a_"));
     const std::string dir = util::ParentDir(norm);
-
-    std::map<std::string, Q3SkinOption> by_stem;
-    std::unordered_set<std::string> locked_priority_stems;
-
-    auto offer_texture = [&](const std::string& tex_vpath, bool from_builtin, bool respect_locks) {
-        if (tex_vpath.empty()) {
-            return;
-        }
-        const std::string stem = util::ToLowerAscii(util::FileStem(tex_vpath));
-        if (stem.empty()) {
-            return;
-        }
-        if (!from_builtin && IsAuxiliarySkinTextureStem(stem, is_weapon_model)) {
-            return;
-        }
-        if (respect_locks && locked_priority_stems.contains(stem)) {
-            return;
-        }
-
-        const auto it = by_stem.find(stem);
-        if (it == by_stem.end()) {
-            by_stem.emplace(stem, Q3SkinOption{ stem, tex_vpath });
-        } else if (TextureFormatPriority(tex_vpath) > TextureFormatPriority(it->second.virtual_path)) {
-            it->second.virtual_path = tex_vpath;
-        }
-    };
-
-    auto scan_dir_into_map = [&](const std::string& sdir, bool respect_locks) {
-        static constexpr std::array<std::string_view, 6> kExts = { ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx" };
-        for (const auto ext : kExts) {
-            for (const auto& entry : vfs.FindInDirectory(sdir, ext, false)) {
-                offer_texture(entry.virtual_path, false, respect_locks);
-            }
-        }
-    };
-
-    if (!dir.empty()) {
-        scan_dir_into_map(dir, false);
-        for (const auto& [stem, _] : by_stem) {
-            locked_priority_stems.insert(stem);
-        }
-    }
-
-    // Для MD5 в подпапке .../md5/:
-    // - у монстров/пропсов при наличии собственных текстур в md5/ старые .pcx из ../ не подмешиваем;
-    // - у players/<model>/md5/ (и если md5/ пуста) добавляем скины из ../, сохраняя строгий приоритет файлов из md5/.
-    if (asset.format == ModelFormat::Md5 && (dir == "md5/" || dir.ends_with("/md5/"))) {
-        const std::string parent = ParentDirectoryOfDir(dir);
-        if (!parent.empty() && (by_stem.empty() || IsPlayerModelDirectory(parent))) {
-            scan_dir_into_map(parent, true);
-        }
-    }
-
-    if (asset.format == ModelFormat::Md2) {
-        for (const auto& mat : asset.materials) {
-            if (!mat.diffuse_texture_path.empty()) {
-                offer_texture(mat.diffuse_texture_path, true, false);
-            }
-        }
-    }
+    const auto extra_dirs = ResolveExternalSearchDirs(vfs, norm);
 
     std::vector<Q3SkinOption> out;
-    out.reserve(by_stem.size());
-    for (auto& [_, opt] : by_stem) {
-        out.push_back(std::move(opt));
+    std::unordered_set<std::string> locked_local_stems;
+    std::unordered_set<std::string> scanned_local_dirs;
+
+    if (asset.format == ModelFormat::Md3 ||
+        asset.format == ModelFormat::Mdc ||
+        asset.format == ModelFormat::Mds) {
+        out = Q3SkinParser::FindSkinsForModel(vfs, norm);
+        for (const auto& opt : out) {
+            locked_local_stems.insert(util::ToLowerAscii(opt.skin_name));
+        }
+    } else if (asset.format == ModelFormat::Md2 ||
+               asset.format == ModelFormat::Md5 ||
+               asset.format == ModelFormat::Iqm) {
+        std::map<std::string, Q3SkinOption> by_stem;
+
+        auto offer_texture = [&](const std::string& tex_vpath, bool from_builtin, bool respect_locks) {
+            if (tex_vpath.empty()) {
+                return;
+            }
+            const std::string stem = util::ToLowerAscii(util::FileStem(tex_vpath));
+            if (stem.empty()) {
+                return;
+            }
+            if (!from_builtin && IsAuxiliarySkinTextureStem(stem, is_weapon_model)) {
+                return;
+            }
+            if (respect_locks && locked_local_stems.contains(stem)) {
+                return;
+            }
+
+            const auto it = by_stem.find(stem);
+            if (it == by_stem.end()) {
+                by_stem.emplace(stem, Q3SkinOption{ stem, tex_vpath });
+            } else if (TextureFormatPriority(tex_vpath) > TextureFormatPriority(it->second.virtual_path)) {
+                it->second.virtual_path = tex_vpath;
+            }
+        };
+
+        auto scan_dir_into_map = [&](const std::string& sdir, bool respect_locks) {
+            static constexpr std::array<std::string_view, 6> kExts = { ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx" };
+            for (const auto ext : kExts) {
+                for (const auto& entry : vfs.FindInDirectory(sdir, ext, false)) {
+                    offer_texture(entry.virtual_path, false, respect_locks);
+                }
+            }
+            scanned_local_dirs.insert(util::ToLowerAscii(sdir));
+        };
+
+        if (!dir.empty()) {
+            scan_dir_into_map(dir, false);
+            for (const auto& [stem, _] : by_stem) {
+                locked_local_stems.insert(stem);
+            }
+        }
+
+        // Для MD5 в подпапке .../md5/:
+        // - у монстров/пропсов при наличии собственных текстур в md5/ старые .pcx из ../ не подмешиваем;
+        // - у players/<model>/md5/ (и если md5/ пуста) добавляем скины из ../, сохраняя строгий приоритет файлов из md5/.
+        if (asset.format == ModelFormat::Md5 && IsMd5Subdir(dir)) {
+            const std::string parent = ParentDirectoryOfDir(dir);
+            if (!parent.empty() && (by_stem.empty() || IsPlayerModelDirectory(parent))) {
+                scan_dir_into_map(parent, true);
+                for (const auto& [stem, _] : by_stem) {
+                    locked_local_stems.insert(stem);
+                }
+            }
+        }
+
+        if (asset.format == ModelFormat::Md2) {
+            for (const auto& mat : asset.materials) {
+                if (!mat.diffuse_texture_path.empty()) {
+                    offer_texture(mat.diffuse_texture_path, true, false);
+                }
+            }
+            for (const auto& [stem, _] : by_stem) {
+                locked_local_stems.insert(stem);
+            }
+        }
+
+        out.reserve(by_stem.size());
+        for (auto& [_, opt] : by_stem) {
+            out.push_back(std::move(opt));
+        }
     }
+
+    // Дополняем список скинами из внешних каталогов (extra_skin_dirs)
+    std::vector<std::pair<std::string, std::unordered_set<std::string>>> scanned_ext_stems;
+    std::unordered_set<std::string> seen_ext_paths;
+
+    for (const auto& ext_dir : extra_dirs.skin_dirs) {
+        const std::string ext_dir_low = util::ToLowerAscii(ext_dir);
+        if (scanned_local_dirs.contains(ext_dir_low)) {
+            continue;
+        }
+
+        const std::string dir_label = StripTrailingSlash(ext_dir);
+
+        // Для совместимости с Q3/RTCW-паками также подбираем внешние .skin-файлы
+        for (const auto& entry : vfs.FindInDirectory(ext_dir, ".skin", false)) {
+            if (!seen_ext_paths.insert(util::ToLowerAscii(entry.virtual_path)).second) {
+                continue;
+            }
+            const std::string stem = util::ToLowerAscii(util::FileStem(entry.virtual_path));
+            out.push_back(Q3SkinOption{ stem + " (" + dir_label + ")", entry.virtual_path });
+        }
+
+        const auto ext_tex = CollectDiffuseTexturesInDir(vfs, ext_dir, is_weapon_model);
+        if (ext_tex.empty()) {
+            continue;
+        }
+
+        // Сохраняем приоритет подпапки .../md5/ над её собственным родителем ../
+        std::unordered_set<std::string> blocked_stems = locked_local_stems;
+        for (const auto& [prev_dir, prev_stems] : scanned_ext_stems) {
+            if (IsMd5Subdir(prev_dir) && ParentDirectoryOfDir(prev_dir) == ext_dir_low) {
+                blocked_stems.insert(prev_stems.begin(), prev_stems.end());
+            }
+        }
+
+        std::unordered_set<std::string> cur_stems;
+        for (const auto& [stem, vpath] : ext_tex) {
+            if (blocked_stems.contains(stem)) {
+                continue;
+            }
+            if (!seen_ext_paths.insert(util::ToLowerAscii(vpath)).second) {
+                continue;
+            }
+            cur_stems.insert(stem);
+            out.push_back(Q3SkinOption{ stem + " (" + dir_label + ")", vpath });
+        }
+
+        scanned_ext_stems.emplace_back(ext_dir_low, std::move(cur_stems));
+    }
+
     return out;
 }
 

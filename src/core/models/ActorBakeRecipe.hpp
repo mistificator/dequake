@@ -96,6 +96,10 @@ struct ActorBakeRecipe {
     std::string head_skin_path;
     std::string weapon_skin_path;
 
+    // Дополнительные папки VFS для поиска скинов и оружия (сохраняются и в actor.dqmodel.json)
+    std::vector<std::string> extra_skin_dirs;
+    std::vector<std::string> extra_weapon_dirs;
+
     // Дополнительные скины (skinnum = 1..N) для одного tris.md2
     std::vector<ActorSkinVariant> skin_variants;
 

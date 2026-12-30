@@ -52,6 +52,14 @@ public:
     void RefreshAfterWorkspaceChange(const QString& affected_id = {}, bool is_folder = false);
     void OpenModel(const std::string& virtual_path);
 
+    // Открывает модель сущности из Map Viewer с учётом префикса карты, HD/MD5, скина и оружия
+    bool OpenModelFromEntity(const std::string& model_path,
+                             const std::string& map_prefix = {},
+                             bool prefer_hd = true,
+                             const std::string& player_skin = {},
+                             int skin_index = 0,
+                             const std::string& weapon_model_path = {});
+
 signals:
     void statusMessageRequested(const QString& message, int timeout_ms = 4000);
     void studioStatusUpdated(const QString& text);
@@ -63,6 +71,7 @@ signals:
                                       const QString& asset_dir,
                                       const QString& source_prefix,
                                       const TextureUvOverlay& uv_overlay);
+    void workspaceFilesChanged(const QString& reason);
     void workspaceResourceDeleted(const QString& id_or_folder,
                                   const QString& deleted_disk_path,
                                   bool is_folder);
@@ -71,6 +80,7 @@ private:
     struct SlotUi {
         QLabel* path_label = nullptr;
         QComboBox* skin_combo = nullptr;
+        QPushButton* skin_dirs_button = nullptr;
         QPushButton* edit_tex_button = nullptr;
         QPushButton* clear_button = nullptr;
         std::vector<models::Q3SkinOption> skin_options;
@@ -85,9 +95,11 @@ private:
     // --- Основной UI, сборка слотов, тесселяция и материалы (ModelStudioWidget.cpp) ---
     void BuildUi();
     void PopulateModelList();
+    void EnsureBrowserItemVisible(const std::string& virtual_path);
     std::string SelectedBrowserModelPath() const;
     std::string CurrentSlotSkinPath(ModelSlot slot) const;
     void SelectSlotSkinByPath(ModelSlot slot, std::string_view skin_virtual_path);
+    void RefreshSlotSkinOptions(ModelSlot slot, bool preserve_current_selection);
 
     std::shared_ptr<textures::TextureLoader> GetOrCreateTextureLoader(const std::string& prefix);
     std::shared_ptr<models::Q4AssemblyResolver> GetOrCreateQ4Resolver(const std::string& prefix);
@@ -113,6 +125,11 @@ private:
     void OnSlotSkinChanged(ModelSlot slot, int combo_index);
     void OnClearSlot(ModelSlot slot);
     void OnTessellationLevelChanged(int level);
+
+    void OnManageSkinSearchDirs(ModelSlot slot);
+    void OnManageWeaponSearchDirs();
+    std::vector<std::string> CollectCandidateSkinDirs() const;
+    std::vector<std::string> CollectCandidateWeaponDirs() const;
 
     TextureUvOverlay BuildUvOverlayForSlot(ModelSlot slot, int active_submesh_filter = -1) const;
     void OpenSlotTextureInStudio(ModelSlot slot, const std::string& explicit_tex_path = {}, int submesh_filter = -1);
@@ -193,6 +210,7 @@ private:
     QComboBox* head_variant_combo_ = nullptr;
     std::vector<HeadVariantOption> head_variant_options_;
     QComboBox* weapon_variant_combo_ = nullptr;
+    QPushButton* weapon_dirs_btn_ = nullptr;
     std::vector<models::WeaponAttachmentOption> weapon_variant_options_;
     QDoubleSpinBox* scale_spin_ = nullptr;
     QDoubleSpinBox* z_offset_spin_ = nullptr;

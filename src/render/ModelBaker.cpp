@@ -115,6 +115,52 @@ const char* SlotShortPrefix(BakeSlotKind kind) noexcept {
     }
 }
 
+bool IsMd5Subdir(std::string_view dir_with_slash) noexcept {
+    return dir_with_slash == "md5/" || dir_with_slash.ends_with("/md5/");
+}
+
+std::string ParentDirOfDir(std::string_view dir_with_slash) {
+    if (dir_with_slash.empty()) {
+        return {};
+    }
+    std::string_view trimmed = dir_with_slash;
+    if (trimmed.ends_with('/')) {
+        trimmed.remove_suffix(1U);
+    }
+    return util::ParentDir(trimmed);
+}
+
+bool DirHasSkinFiles(const vfs::VirtualFileSystem& vfs, std::string_view dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    static constexpr std::array<std::string_view, 7> kExts = {
+        ".png", ".tga", ".jpg", ".jpeg", ".dds", ".pcx", ".skin"
+    };
+    for (const auto ext : kExts) {
+        if (!vfs.FindInDirectory(dir, ext, false).empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DirHasVWeapFiles(const vfs::VirtualFileSystem& vfs, std::string_view dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    static constexpr std::array<std::string_view, 2> kExts = { ".md5mesh", ".md2" };
+    for (const auto ext : kExts) {
+        for (const auto& entry : vfs.FindInDirectory(dir, ext, false)) {
+            const std::string stem = util::ToLowerAscii(util::FileStem(entry.virtual_path));
+            if (stem.starts_with("w_") || stem == "weapon") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 RigidPose DecomposeRigid(const glm::mat4& m) noexcept {
     RigidPose out;
     out.pos = glm::vec3(m[3]);
@@ -1238,7 +1284,9 @@ ModelBakeResult ModelBaker::BakeActor(
     if (resolved.slots[kH].asset) body_slots.push_back(BakeSlotKind::Head);
 
     const bool has_weapon_asset = (resolved.slots[kW].asset != nullptr);
-    if (has_weapon_asset && recipe.weapon_mode == models::ActorWeaponExportMode::BakeIntoBody) {
+    const bool weapon_baked_into_body =
+        has_weapon_asset && (recipe.weapon_mode == models::ActorWeaponExportMode::BakeIntoBody);
+    if (weapon_baked_into_body) {
         body_slots.push_back(BakeSlotKind::Weapon);
     }
 
@@ -1497,12 +1545,116 @@ ModelBakeResult ModelBaker::BakeActor(
 
     result.total_frames = frame_cursor;
 
+    // Формируем внешние каталоги поиска скинов и оружия для actor.dqmodel.json и рецепта
+    const std::string source_primary = util::NormalizeVirtualPath(
+        !resolved.slots[kP].asset->source_virtual_path.empty()
+            ? resolved.slots[kP].asset->source_virtual_path
+            : recipe.primary_path);
+    const std::string source_weapon = util::NormalizeVirtualPath(
+        resolved.slots[kW].asset
+            ? resolved.slots[kW].asset->source_virtual_path
+            : recipe.weapon_path);
+
+    const std::string actor_vdir_low = util::ToLowerAscii(actor_vdir);
+    const std::string actor_md5_vdir_low = util::ToLowerAscii(actor_vdir + "md5/");
+
+    std::vector<std::string> resolved_extra_skin_dirs;
+    std::vector<std::string> resolved_extra_weapon_dirs;
+    std::unordered_set<std::string> seen_skin_dirs;
+    std::unordered_set<std::string> seen_weapon_dirs;
+
+    auto push_unique_dir = [&](std::vector<std::string>& dst,
+                               std::unordered_set<std::string>& seen,
+                               std::string_view raw_dir) {
+        std::string d = util::EnsureTrailingSlash(util::NormalizeVirtualPath(raw_dir));
+        if (d.empty()) {
+            return;
+        }
+        const std::string low = util::ToLowerAscii(d);
+        if (low == actor_vdir_low || low == actor_md5_vdir_low) {
+            return;
+        }
+        if (seen.insert(low).second) {
+            dst.push_back(std::move(d));
+        }
+    };
+
+    const models::ModelSearchDirs inherited_dirs = !source_primary.empty()
+                                                       ? models::ModelLoader::ResolveExternalSearchDirs(vfs, source_primary)
+                                                       : models::ModelSearchDirs{};
+
+    const bool single_body_bake = !resolved.slots[kU].asset && !resolved.slots[kH].asset;
+    const bool uvs_match_primary_1to1 =
+        single_body_bake && !weapon_baked_into_body && (body_topo.atlas.regions.size() == 1U);
+
+    for (const auto& d : recipe.extra_skin_dirs) {
+        push_unique_dir(resolved_extra_skin_dirs, seen_skin_dirs, d);
+    }
+    if (uvs_match_primary_1to1 && !source_primary.empty()) {
+        for (const auto& d : inherited_dirs.skin_dirs) {
+            push_unique_dir(resolved_extra_skin_dirs, seen_skin_dirs, d);
+        }
+        const std::string src_dir = util::ParentDir(source_primary);
+        const std::string src_parent = IsMd5Subdir(src_dir) ? ParentDirOfDir(src_dir) : std::string{};
+        if (DirHasSkinFiles(vfs, src_dir)) {
+            push_unique_dir(resolved_extra_skin_dirs, seen_skin_dirs, src_dir);
+        }
+        if (!src_parent.empty() && DirHasSkinFiles(vfs, src_parent)) {
+            push_unique_dir(resolved_extra_skin_dirs, seen_skin_dirs, src_parent);
+        }
+    }
+
+    if (!weapon_baked_into_body) {
+        for (const auto& d : recipe.extra_weapon_dirs) {
+            push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, d);
+        }
+        for (const auto& d : inherited_dirs.weapon_dirs) {
+            push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, d);
+        }
+        if (!source_primary.empty()) {
+            const std::string src_dir = util::ParentDir(source_primary);
+            const bool src_in_md5 = IsMd5Subdir(src_dir);
+            const std::string src_parent = src_in_md5 ? ParentDirOfDir(src_dir) : std::string{};
+
+            if (result.has_md5 && !src_in_md5) {
+                const std::string md5_sub = src_dir + "md5/";
+                if (DirHasVWeapFiles(vfs, md5_sub)) {
+                    push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, md5_sub);
+                }
+            }
+            if (DirHasVWeapFiles(vfs, src_dir)) {
+                push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, src_dir);
+            }
+            if (!src_parent.empty() && DirHasVWeapFiles(vfs, src_parent)) {
+                push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, src_parent);
+            }
+        }
+        if (!source_weapon.empty()) {
+            const std::string wep_dir = util::ParentDir(source_weapon);
+            push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, wep_dir);
+            if (IsMd5Subdir(wep_dir)) {
+                const std::string wep_parent = ParentDirOfDir(wep_dir);
+                if (DirHasVWeapFiles(vfs, wep_parent)) {
+                    push_unique_dir(resolved_extra_weapon_dirs, seen_weapon_dirs, wep_parent);
+                }
+            }
+        }
+    }
+
     nlohmann::json manifest;
     manifest["schema_version"] = 1;
     manifest["actor_id"] = result.actor_id;
     manifest["classname"] = "misc_actor_" + result.actor_id;
     manifest["display_name"] = recipe.display_name.empty() ? result.actor_id : recipe.display_name;
     manifest["model"] = actor_vdir + "tris.md2";
+    if (!source_primary.empty()) {
+        manifest["source_model"] = source_primary;
+    }
+    if (!source_weapon.empty()) {
+        manifest["source_weapon"] = source_weapon;
+    }
+    manifest["extra_skin_dirs"] = resolved_extra_skin_dirs;
+    manifest["extra_weapon_dirs"] = resolved_extra_weapon_dirs;
     if (recipe.tessellation_level > 0) {
         manifest["tessellation_level"] = recipe.tessellation_level;
     }
@@ -1561,6 +1713,8 @@ ModelBakeResult ModelBaker::BakeActor(
 
     models::ActorBakeRecipe saved_recipe = recipe;
     saved_recipe.actor_id = result.actor_id;
+    saved_recipe.extra_skin_dirs = resolved_extra_skin_dirs;
+    saved_recipe.extra_weapon_dirs = resolved_extra_weapon_dirs;
     saved_recipe.SaveToFile(result.recipe_path);
 
     return result;
