@@ -1,21 +1,25 @@
 #pragma once
 
+#include "panels/ColorPalettePanel.hpp"
 #include "panels/ResourceBrowserWidget.hpp"
 #include "panels/TextureCanvasWidget.hpp"
 #include "textures/ImageData.hpp"
 #include "textures/Palette.hpp"
 #include "textures/TextureLoader.hpp"
 #include "textures/TextureProcessor.hpp"
+#include "textures/TextureUndoHistory.hpp"
 #include "vfs/VirtualFileSystem.hpp"
 
-#include <deque>
+#include <array>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
@@ -29,6 +33,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTimer>
+#include <QToolButton>
 #include <QWidget>
 
 namespace dequake::app {
@@ -69,6 +74,9 @@ signals:
     void statusMessageRequested(const QString& message, int timeout_ms = 4000);
     void studioStatusUpdated(const QString& text);
 
+protected:
+    void keyPressEvent(QKeyEvent* event) override;
+
 private:
     enum class TargetKind : std::uint8_t {
         GenericVfs = 0,
@@ -81,12 +89,6 @@ private:
         std::string virtual_path;
         std::string source_id;
         std::string category; // "world", "model", "ui", "other"
-    };
-
-    struct HistorySnapshot {
-        textures::RgbaImage base_image;
-        textures::TextureFilterParams filters;
-        QString label;
     };
 
     void BuildUi();
@@ -106,23 +108,33 @@ private:
         const QString& display_title);
     void ClearDocument();
 
+    void SetActiveTool(TextureCanvasTool tool);
+    void UpdateToolOptionsBar();
+    void StepBrushSize(int delta);
+    void UpdateFloatingBarVisible(bool active);
+    bool IsTextInputFocused() const;
+
     void RecomputeProcessedImage(bool immediate_live_push = false);
     void PushLiveOverlayNow();
     void SyncFilterControlsFromParams();
     textures::TextureFilterParams ReadFilterParamsFromUi() const;
     void ResetFilterParamsUi();
 
-    void PushUndoState(const QString& label);
+    void OnPaintCommitted(
+        const textures::RgbaImage& before,
+        const textures::RgbaImage& after,
+        const textures::PixelRect& dirty_rect,
+        const QString& label);
     void OnUndo();
     void OnRedo();
     void UpdateHistoryButtons();
     void UpdateHeaderInfo();
     void UpdateUvControlsUi();
-    void UpdateBrushColorButton();
 
     // Операции буфера обмена, импорта/экспорта и внешних редакторов
     void OnCopyToClipboard();
-    void OnPasteFromClipboard();
+    void OnCutToClipboard();
+    void OnPasteFromClipboard(bool replace_whole_base = false);
     void OnImportFromFile();
     void OnExportToFile();
     void OnSaveToModOverride();
@@ -176,10 +188,7 @@ private:
     textures::RgbaImage base_image_;      // Текущий базовый слой (после кистей/импорта/геометрии)
     textures::RgbaImage processed_image_; // Итог после недеструктивного стека фильтров
     textures::TextureFilterParams filter_params_;
-
-    std::deque<HistorySnapshot> undo_stack_;
-    std::deque<HistorySnapshot> redo_stack_;
-    static constexpr std::size_t kMaxHistoryDepth = 20U;
+    textures::TextureUndoHistory undo_history_;
 
     // Таймер дебаунса живого превью в 3D
     QTimer* live_debounce_timer_ = nullptr;
@@ -200,7 +209,34 @@ private:
     ResourceBrowserWidget* tex_browser_ = nullptr;
     QLabel* catalog_thumb_label_ = nullptr;
 
-    // --- Центральная панель: тулбар + холст + строка состояния ---
+    // --- Центральная панель: левая полоса инструментов + полоса опций + холст ---
+    QButtonGroup* tool_btn_group_ = nullptr;
+    std::array<QToolButton*, 10> tool_buttons_{};
+
+    QWidget* tool_options_bar_ = nullptr;
+    QLabel* tool_mode_label_ = nullptr;
+    QWidget* opt_size_group_ = nullptr;
+    QSpinBox* brush_size_spin_ = nullptr;
+    QWidget* opt_shape_group_ = nullptr;
+    QComboBox* brush_shape_combo_ = nullptr;
+    QWidget* opt_hardness_group_ = nullptr;
+    QDoubleSpinBox* brush_hardness_spin_ = nullptr;
+    QWidget* opt_opacity_group_ = nullptr;
+    QLabel* brush_opacity_label_ = nullptr;
+    QDoubleSpinBox* brush_opacity_spin_ = nullptr;
+    QWidget* opt_kernel_group_ = nullptr;
+    QComboBox* filter_kernel_combo_ = nullptr;
+    QCheckBox* pixel_perfect_check_ = nullptr;
+    QCheckBox* lock_alpha_check_ = nullptr;
+    QWidget* opt_fill_group_ = nullptr;
+    QSpinBox* fill_tol_spin_ = nullptr;
+    QCheckBox* fill_contiguous_check_ = nullptr;
+    QCheckBox* seamless_paint_check_ = nullptr;
+    QLabel* selection_info_label_ = nullptr;
+
+    QWidget* floating_bar_ = nullptr;
+    QDoubleSpinBox* floating_opacity_spin_ = nullptr;
+
     TextureCanvasWidget* canvas_ = nullptr;
     QLabel* doc_info_label_ = nullptr;
     QLabel* cursor_info_label_ = nullptr;
@@ -209,10 +245,22 @@ private:
     QPushButton* redo_btn_ = nullptr;
     QPushButton* live_badge_btn_ = nullptr;
 
-    // --- Правая панель: вкладки Enhance | Tools & UV | AI & PBR ---
+    // --- Правая панель: Draw & UV | Enhance | AI & Export ---
     QTabWidget* right_tabs_ = nullptr;
 
-    // Вкладка 1: Enhance (Upscale / Sharpen / Color)
+    // Вкладка 1: Draw & Color + Geometry + Model UV
+    ColorPalettePanel* color_panel_ = nullptr;
+    QLabel* uv_status_label_ = nullptr;
+    QCheckBox* uv_mesh_check_ = nullptr;
+    QCheckBox* uv_verts_check_ = nullptr;
+    QComboBox* uv_submesh_combo_ = nullptr;
+    QSlider* uv_opacity_slider_ = nullptr;
+    QPushButton* uv_color_btn_ = nullptr;
+    QPushButton* export_uv_btn_ = nullptr;
+    QPushButton* copy_uv_btn_ = nullptr;
+    QPushButton* clear_uv_btn_ = nullptr;
+
+    // Вкладка 2: Enhance (Upscale / Sharpen / Color)
     QComboBox* upscale_method_combo_ = nullptr;
     QComboBox* upscale_factor_combo_ = nullptr;
     QCheckBox* seamless_filter_check_ = nullptr;
@@ -233,25 +281,6 @@ private:
     QCheckBox* auto_levels_check_ = nullptr;
     QCheckBox* invert_rgb_check_ = nullptr;
     QCheckBox* quantize_q2_check_ = nullptr;
-
-    // Вкладка 2: Tools & UV
-    QComboBox* tool_combo_ = nullptr;
-    QPushButton* brush_color_btn_ = nullptr;
-    QSpinBox* brush_radius_spin_ = nullptr;
-    QDoubleSpinBox* brush_opacity_spin_ = nullptr;
-    QSpinBox* fill_tol_spin_ = nullptr;
-    QCheckBox* seamless_paint_check_ = nullptr;
-    QColor current_brush_color_{ 255, 255, 255, 255 };
-
-    QLabel* uv_status_label_ = nullptr;
-    QCheckBox* uv_mesh_check_ = nullptr;
-    QCheckBox* uv_verts_check_ = nullptr;
-    QComboBox* uv_submesh_combo_ = nullptr;
-    QSlider* uv_opacity_slider_ = nullptr;
-    QPushButton* uv_color_btn_ = nullptr;
-    QPushButton* export_uv_btn_ = nullptr;
-    QPushButton* copy_uv_btn_ = nullptr;
-    QPushButton* clear_uv_btn_ = nullptr;
 
     // Вкладка 3: AI & PBR + Export
     QLineEdit* ai_exe_edit_ = nullptr;

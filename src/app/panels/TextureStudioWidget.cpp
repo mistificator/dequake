@@ -1,4 +1,5 @@
 #include "TextureStudioWidget.hpp"
+#include "panels/ResourceStatusStyle.hpp"
 #include "textures/DdsLoader.hpp"
 #include "textures/LiveTextureOverlay.hpp"
 #include "textures/PcxLoader.hpp"
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <set>
 
+#include <QAbstractSpinBox>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -29,14 +31,17 @@
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPixmap>
+#include <QPlainTextEdit>
 #include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTextEdit>
 #include <QToolBar>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -102,6 +107,22 @@ std::string CategorizeVfsPath(std::string_view vpath) {
     return "other";
 }
 
+QString ToolFriendlyName(TextureCanvasTool tool) {
+    switch (tool) {
+    case TextureCanvasTool::Pan:        return QStringLiteral("Pan (V)");
+    case TextureCanvasTool::SelectRect: return QStringLiteral("Select (M)");
+    case TextureCanvasTool::Pencil:     return QStringLiteral("Pencil (P)");
+    case TextureCanvasTool::Brush:      return QStringLiteral("Brush (B)");
+    case TextureCanvasTool::Eraser:     return QStringLiteral("Eraser (E)");
+    case TextureCanvasTool::Eyedropper: return QStringLiteral("Picker (I)");
+    case TextureCanvasTool::FillBucket: return QStringLiteral("Fill (G)");
+    case TextureCanvasTool::CloneStamp: return QStringLiteral("Clone (S)");
+    case TextureCanvasTool::Blur:       return QStringLiteral("Blur (R)");
+    case TextureCanvasTool::Unsharp:    return QStringLiteral("Unsharp (U)");
+    default:                            return QStringLiteral("Tool");
+    }
+}
+
 } // namespace
 
 TextureStudioWidget::TextureStudioWidget(QWidget* parent)
@@ -121,10 +142,10 @@ TextureStudioWidget::TextureStudioWidget(QWidget* parent)
     connect(ext_reload_timer_, &QTimer::timeout, this, &TextureStudioWidget::OnExternalFileChanged);
 
     BuildUi();
+    SetActiveTool(TextureCanvasTool::Pencil);
     UpdateHeaderInfo();
     UpdateHistoryButtons();
     UpdateUvControlsUi();
-    UpdateBrushColorButton();
 }
 
 TextureStudioWidget::~TextureStudioWidget() {
@@ -160,15 +181,19 @@ void TextureStudioWidget::BuildUi() {
     toolbar->addSeparator();
 
     auto* copy_act = toolbar->addAction("Copy");
-    copy_act->setToolTip("Copy processed texture to clipboard (Ctrl+C)");
+    copy_act->setToolTip("Copy selection or full texture to clipboard (Ctrl+C)");
     connect(copy_act, &QAction::triggered, this, &TextureStudioWidget::OnCopyToClipboard);
 
+    auto* cut_act = toolbar->addAction("Cut");
+    cut_act->setToolTip("Cut selection to clipboard (Ctrl+X)");
+    connect(cut_act, &QAction::triggered, this, &TextureStudioWidget::OnCutToClipboard);
+
     auto* paste_act = toolbar->addAction("Paste");
-    paste_act->setToolTip("Paste image from clipboard into base layer (Ctrl+V)");
-    connect(paste_act, &QAction::triggered, this, &TextureStudioWidget::OnPasteFromClipboard);
+    paste_act->setToolTip("Paste clipboard image as floating layer (Ctrl+V; Ctrl+Shift+V replaces whole base)");
+    connect(paste_act, &QAction::triggered, this, [this]() { OnPasteFromClipboard(false); });
 
     auto* drag_out_act = toolbar->addAction("Drag Out");
-    drag_out_act->setToolTip("Drag current texture directly into Photoshop / Krita / GIMP / Explorer");
+    drag_out_act->setToolTip("Drag current texture or selection into Photoshop / Krita / GIMP / Explorer");
     connect(drag_out_act, &QAction::triggered, this, [this]() {
         if (has_document_) {
             canvas_->StartDragOut(QString::fromStdString(std::string(util::FileStem(mod_rel_stem_))));
@@ -183,12 +208,12 @@ void TextureStudioWidget::BuildUi() {
     toolbar->addSeparator();
 
     undo_btn_ = new QPushButton("Undo", toolbar);
-    undo_btn_->setToolTip("Undo last base change (Ctrl+Z)");
+    undo_btn_->setToolTip("Undo (Ctrl+Z)");
     toolbar->addWidget(undo_btn_);
     connect(undo_btn_, &QPushButton::clicked, this, &TextureStudioWidget::OnUndo);
 
     redo_btn_ = new QPushButton("Redo", toolbar);
-    redo_btn_->setToolTip("Redo (Ctrl+Y)");
+    redo_btn_->setToolTip("Redo (Ctrl+Y / Ctrl+Shift+Z)");
     toolbar->addWidget(redo_btn_);
     connect(redo_btn_, &QPushButton::clicked, this, &TextureStudioWidget::OnRedo);
 
@@ -218,7 +243,7 @@ void TextureStudioWidget::BuildUi() {
     channel_combo_->addItem("G", static_cast<int>(TextureChannelView::Green));
     channel_combo_->addItem("B", static_cast<int>(TextureChannelView::Blue));
     channel_combo_->addItem("Alpha", static_cast<int>(TextureChannelView::Alpha));
-    channel_combo_->setFixedWidth(68);
+    channel_combo_->setMinimumWidth(84);
     toolbar->addWidget(channel_combo_);
     connect(channel_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         canvas_->SetChannelView(static_cast<TextureChannelView>(channel_combo_->currentData().toInt()));
@@ -248,7 +273,6 @@ void TextureStudioWidget::BuildUi() {
         } else if (!checked) {
             if (textures::LiveTextureOverlay::Global().Remove(active_key_)) {
                 emit liveTextureChanged(QString::fromStdString(active_key_));
-                UpdateHeaderInfo();
                 PopulateCatalog();
             }
         }
@@ -275,7 +299,7 @@ void TextureStudioWidget::BuildUi() {
 
     source_filter_combo_ = new QComboBox(tex_browser_);
     source_filter_combo_->addItem("All Sources", "");
-    source_filter_combo_->setFixedWidth(98);
+    source_filter_combo_->setMinimumWidth(104);
     tex_browser_->AddTopFilterWidget(source_filter_combo_);
 
     category_filter_combo_ = new QComboBox(tex_browser_);
@@ -284,7 +308,7 @@ void TextureStudioWidget::BuildUi() {
     category_filter_combo_->addItem("Models", "model");
     category_filter_combo_->addItem("UI / Pics", "ui");
     category_filter_combo_->addItem("Live Unsaved", "live");
-    category_filter_combo_->setFixedWidth(88);
+    category_filter_combo_->setMinimumWidth(96);
     tex_browser_->AddCountBarWidget(category_filter_combo_);
 
     left_lay->addWidget(tex_browser_, 1);
@@ -306,222 +330,280 @@ void TextureStudioWidget::BuildUi() {
     thumb_row->addLayout(cat_btns_col, 1);
     left_lay->addLayout(thumb_row);
 
-    // --- 2. ЦЕНТРАЛЬНАЯ ПАНЕЛЬ: Холст + нижняя строка координат ---
+    // --- 2. ЦЕНТРАЛЬНАЯ ПАНЕЛЬ: Инфо + Полоса опций + [Вертикальная панель инструментов | Холст] + Статус ---
     auto* center_panel = new QWidget(splitter);
     auto* center_lay = new QVBoxLayout(center_panel);
     center_lay->setContentsMargins(0, 0, 0, 0);
     center_lay->setSpacing(0);
 
     doc_info_label_ = new QLabel("No texture open", center_panel);
-    doc_info_label_->setStyleSheet("QLabel { background: #181c24; color: #cbd5e1; padding: 5px 8px; }");
+    doc_info_label_->setObjectName("TextureDocInfo");
+    doc_info_label_->setStyleSheet(
+        "#TextureDocInfo { background: #181c24; color: #cbd5e1; padding: 5px 8px; border-bottom: 1px solid #262e3d; }");
     center_lay->addWidget(doc_info_label_);
 
-    canvas_ = new TextureCanvasWidget(center_panel);
-    center_lay->addWidget(canvas_, 1);
+    // Двухстрочная контекстная полоса параметров активного инструмента (изолированный стиль по #ObjectName)
+    tool_options_bar_ = new QWidget(center_panel);
+    tool_options_bar_->setObjectName("ToolOptionsBar");
+    tool_options_bar_->setAttribute(Qt::WA_StyledBackground, true);
+    tool_options_bar_->setStyleSheet(
+        "#ToolOptionsBar { background: #1e2430; border-bottom: 1px solid #2d3748; }");
+    auto* opt_vbox = new QVBoxLayout(tool_options_bar_);
+    opt_vbox->setContentsMargins(8, 5, 8, 5);
+    opt_vbox->setSpacing(4);
 
-    cursor_info_label_ = new QLabel("LMB: Tool / Pan | RMB: Pick Color | Wheel: Zoom | Space+LMB: Pan", center_panel);
-    cursor_info_label_->setStyleSheet(
-        "QLabel { background: #181c24; color: #94a3b8; padding: 4px 8px; font-family: Consolas, monospace; font-size: 11px; }");
-    center_lay->addWidget(cursor_info_label_);
+    auto* opt_row1 = new QHBoxLayout();
+    opt_row1->setContentsMargins(0, 0, 0, 0);
+    opt_row1->setSpacing(10);
 
-    // --- 3. ПРАВАЯ ПАНЕЛЬ: Enhance | Tools & UV | AI & PBR ---
-    right_tabs_ = new QTabWidget(splitter);
+    tool_mode_label_ = new QLabel("Pencil (P)", tool_options_bar_);
+    tool_mode_label_->setStyleSheet("font-weight: bold; color: #38e0d2;");
+    tool_mode_label_->setMinimumWidth(92);
+    opt_row1->addWidget(tool_mode_label_);
 
-    // === Вкладка 1: Enhance (Upscale / Sharpen / Color) ===
-    auto* enh_scroll = new QScrollArea(right_tabs_);
-    enh_scroll->setWidgetResizable(true);
-    auto* enh_widget = new QWidget(enh_scroll);
-    auto* enh_lay = new QVBoxLayout(enh_widget);
-    enh_lay->setContentsMargins(6, 6, 6, 6);
-    enh_lay->setSpacing(8);
+    opt_size_group_ = new QWidget(tool_options_bar_);
+    auto* size_lay = new QHBoxLayout(opt_size_group_);
+    size_lay->setContentsMargins(0, 0, 0, 0);
+    size_lay->setSpacing(4);
+    brush_size_spin_ = new QSpinBox(opt_size_group_);
+    brush_size_spin_->setRange(1, 128);
+    brush_size_spin_->setValue(1);
+    brush_size_spin_->setSuffix(" px");
+    brush_size_spin_->setMinimumWidth(108);
+    brush_size_spin_->setToolTip("Brush / Pencil diameter in pixels ([ / ] to adjust)");
+    size_lay->addWidget(new QLabel("Size:", opt_size_group_));
+    size_lay->addWidget(brush_size_spin_);
+    opt_row1->addWidget(opt_size_group_);
 
-    // Блок апскейла
-    auto* up_group = new QGroupBox("Upscale & Resize (Non-Destructive)", enh_widget);
-    auto* up_form = new QFormLayout(up_group);
+    opt_shape_group_ = new QWidget(tool_options_bar_);
+    auto* shape_lay = new QHBoxLayout(opt_shape_group_);
+    shape_lay->setContentsMargins(0, 0, 0, 0);
+    shape_lay->setSpacing(4);
+    brush_shape_combo_ = new QComboBox(opt_shape_group_);
+    brush_shape_combo_->addItem("Round", static_cast<int>(textures::BrushShape::Round));
+    brush_shape_combo_->addItem("Square", static_cast<int>(textures::BrushShape::Square));
+    brush_shape_combo_->addItem("Grunge", static_cast<int>(textures::BrushShape::Grunge));
+    brush_shape_combo_->setMinimumWidth(96);
+    shape_lay->addWidget(new QLabel("Shape:", opt_shape_group_));
+    shape_lay->addWidget(brush_shape_combo_);
+    opt_row1->addWidget(opt_shape_group_);
 
-    upscale_method_combo_ = new QComboBox(up_group);
-    upscale_method_combo_->addItem("None (Original Size)", static_cast<int>(textures::UpscaleMethod::None));
-    upscale_method_combo_->addItem("xBR Edge-Directed 2x (Retro)", static_cast<int>(textures::UpscaleMethod::EdgeXbr2x));
-    upscale_method_combo_->addItem("xBR Edge-Directed 3x (Retro)", static_cast<int>(textures::UpscaleMethod::EdgeXbr3x));
-    upscale_method_combo_->addItem("xBR Edge-Directed 4x (Retro)", static_cast<int>(textures::UpscaleMethod::EdgeXbr4x));
-    upscale_method_combo_->addItem("Catmull-Rom (Sharp Cubic)", static_cast<int>(textures::UpscaleMethod::CatmullRom));
-    upscale_method_combo_->addItem("Mitchell (Smooth Cubic)", static_cast<int>(textures::UpscaleMethod::Mitchell));
-    upscale_method_combo_->addItem("Bilinear", static_cast<int>(textures::UpscaleMethod::Bilinear));
-    upscale_method_combo_->addItem("Nearest (Crisp Pixels)", static_cast<int>(textures::UpscaleMethod::Nearest));
-    up_form->addRow("Method:", upscale_method_combo_);
+    opt_hardness_group_ = new QWidget(tool_options_bar_);
+    auto* hard_lay = new QHBoxLayout(opt_hardness_group_);
+    hard_lay->setContentsMargins(0, 0, 0, 0);
+    hard_lay->setSpacing(4);
+    brush_hardness_spin_ = new QDoubleSpinBox(opt_hardness_group_);
+    brush_hardness_spin_->setRange(0.0, 1.0);
+    brush_hardness_spin_->setSingleStep(0.1);
+    brush_hardness_spin_->setDecimals(2);
+    brush_hardness_spin_->setValue(0.85);
+    brush_hardness_spin_->setMinimumWidth(94);
+    hard_lay->addWidget(new QLabel("Hard:", opt_hardness_group_));
+    hard_lay->addWidget(brush_hardness_spin_);
+    opt_row1->addWidget(opt_hardness_group_);
 
-    upscale_factor_combo_ = new QComboBox(up_group);
-    upscale_factor_combo_->addItem("1x", 1);
-    upscale_factor_combo_->addItem("2x", 2);
-    upscale_factor_combo_->addItem("3x", 3);
-    upscale_factor_combo_->addItem("4x", 4);
-    upscale_factor_combo_->setCurrentIndex(1);
-    up_form->addRow("Scale:", upscale_factor_combo_);
-
-    seamless_filter_check_ = new QCheckBox("Seamless Wrap Edges (for tiling walls)", up_group);
-    seamless_filter_check_->setChecked(true);
-    up_form->addRow(seamless_filter_check_);
-
-    enh_lay->addWidget(up_group);
-
-    // Блок резкости
-    auto* shp_group = new QGroupBox("Sharpening (FidelityFX CAS & Unsharp)", enh_widget);
-    auto* shp_form = new QFormLayout(shp_group);
-
-    auto* cas_row = new QHBoxLayout();
-    cas_slider_ = new QSlider(Qt::Horizontal, shp_group);
-    cas_slider_->setRange(0, 100);
-    cas_spin_ = new QDoubleSpinBox(shp_group);
-    cas_spin_->setRange(0.0, 1.0);
-    cas_spin_->setSingleStep(0.05);
-    cas_spin_->setDecimals(2);
-    cas_spin_->setFixedWidth(64);
-    cas_row->addWidget(cas_slider_, 1);
-    cas_row->addWidget(cas_spin_);
-    shp_form->addRow("CAS Strength:", cas_row);
-
-    unsharp_amt_spin_ = new QDoubleSpinBox(shp_group);
-    unsharp_amt_spin_->setRange(0.0, 2.5);
-    unsharp_amt_spin_->setSingleStep(0.1);
-    unsharp_amt_spin_->setDecimals(2);
-    shp_form->addRow("Unsharp Amount:", unsharp_amt_spin_);
-
-    unsharp_rad_spin_ = new QDoubleSpinBox(shp_group);
-    unsharp_rad_spin_->setRange(0.5, 5.0);
-    unsharp_rad_spin_->setSingleStep(0.2);
-    unsharp_rad_spin_->setDecimals(1);
-    unsharp_rad_spin_->setValue(1.2);
-    shp_form->addRow("Unsharp Radius:", unsharp_rad_spin_);
-
-    unsharp_thr_spin_ = new QSpinBox(shp_group);
-    unsharp_thr_spin_->setRange(0, 64);
-    unsharp_thr_spin_->setValue(0);
-    shp_form->addRow("Unsharp Thresh:", unsharp_thr_spin_);
-
-    enh_lay->addWidget(shp_group);
-
-    // Блок цветокоррекции
-    auto* col_group = new QGroupBox("Color & Palette", enh_widget);
-    auto* col_form = new QFormLayout(col_group);
-
-    bright_spin_ = new QDoubleSpinBox(col_group);
-    bright_spin_->setRange(-1.0, 1.0);
-    bright_spin_->setSingleStep(0.05);
-    bright_spin_->setDecimals(2);
-    col_form->addRow("Brightness:", bright_spin_);
-
-    contrast_spin_ = new QDoubleSpinBox(col_group);
-    contrast_spin_->setRange(0.2, 3.0);
-    contrast_spin_->setSingleStep(0.05);
-    contrast_spin_->setDecimals(2);
-    contrast_spin_->setValue(1.0);
-    col_form->addRow("Contrast:", contrast_spin_);
-
-    gamma_spin_ = new QDoubleSpinBox(col_group);
-    gamma_spin_->setRange(0.2, 3.0);
-    gamma_spin_->setSingleStep(0.05);
-    gamma_spin_->setDecimals(2);
-    gamma_spin_->setValue(1.0);
-    col_form->addRow("Gamma:", gamma_spin_);
-
-    sat_spin_ = new QDoubleSpinBox(col_group);
-    sat_spin_->setRange(0.0, 2.5);
-    sat_spin_->setSingleStep(0.05);
-    sat_spin_->setDecimals(2);
-    sat_spin_->setValue(1.0);
-    col_form->addRow("Saturation:", sat_spin_);
-
-    hue_spin_ = new QDoubleSpinBox(col_group);
-    hue_spin_->setRange(-180.0, 180.0);
-    hue_spin_->setSingleStep(5.0);
-    hue_spin_->setDecimals(0);
-    hue_spin_->setSuffix(QString::fromUtf8("°"));
-    col_form->addRow("Hue Shift:", hue_spin_);
-
-    auto* tint_row = new QHBoxLayout();
-    auto make_tint = [&](QDoubleSpinBox*& sp) {
-        sp = new QDoubleSpinBox(col_group);
-        sp->setRange(0.0, 2.0);
-        sp->setSingleStep(0.05);
-        sp->setDecimals(2);
-        sp->setValue(1.0);
-        tint_row->addWidget(sp);
-    };
-    make_tint(tint_r_spin_);
-    make_tint(tint_g_spin_);
-    make_tint(tint_b_spin_);
-    col_form->addRow("RGB Tint:", tint_row);
-
-    auto_levels_check_ = new QCheckBox("Auto-Levels (1%..99%)", col_group);
-    invert_rgb_check_ = new QCheckBox("Invert RGB", col_group);
-    quantize_q2_check_ = new QCheckBox("Preview Quake II Palette (256 colors)", col_group);
-    col_form->addRow(auto_levels_check_);
-    col_form->addRow(invert_rgb_check_);
-    col_form->addRow(quantize_q2_check_);
-
-    enh_lay->addWidget(col_group);
-
-    auto* stack_btns = new QHBoxLayout();
-    auto* bake_filters_btn = new QPushButton("Bake Filters to Base", enh_widget);
-    bake_filters_btn->setToolTip("Apply current filter stack permanently into base pixels and reset sliders");
-    auto* reset_filters_btn = new QPushButton("Reset Filters", enh_widget);
-    stack_btns->addWidget(bake_filters_btn);
-    stack_btns->addWidget(reset_filters_btn);
-    enh_lay->addLayout(stack_btns);
-
-    enh_lay->addStretch(1);
-    enh_scroll->setWidget(enh_widget);
-    right_tabs_->addTab(enh_scroll, "Enhance");
-
-    // === Вкладка 2: Tools, Geometry & Model UV ===
-    auto* tools_scroll = new QScrollArea(right_tabs_);
-    tools_scroll->setWidgetResizable(true);
-    auto* tools_widget = new QWidget(tools_scroll);
-    auto* tools_lay = new QVBoxLayout(tools_widget);
-    tools_lay->setContentsMargins(6, 6, 6, 6);
-    tools_lay->setSpacing(8);
-
-    auto* paint_group = new QGroupBox("Basic Paint & Retouch Tools", tools_widget);
-    auto* paint_form = new QFormLayout(paint_group);
-
-    tool_combo_ = new QComboBox(paint_group);
-    tool_combo_->addItem("View / Pan", static_cast<int>(TextureCanvasTool::Pan));
-    tool_combo_->addItem("Eyedropper (Pick Color)", static_cast<int>(TextureCanvasTool::Eyedropper));
-    tool_combo_->addItem("Brush", static_cast<int>(TextureCanvasTool::Brush));
-    tool_combo_->addItem("Eraser (Alpha)", static_cast<int>(TextureCanvasTool::Eraser));
-    tool_combo_->addItem("Fill Bucket", static_cast<int>(TextureCanvasTool::FillBucket));
-    tool_combo_->addItem("Clone Stamp (Alt+Click source)", static_cast<int>(TextureCanvasTool::CloneStamp));
-    paint_form->addRow("Active Tool:", tool_combo_);
-
-    brush_color_btn_ = new QPushButton("#FFFFFF", paint_group);
-    paint_form->addRow("Color:", brush_color_btn_);
-
-    brush_radius_spin_ = new QSpinBox(paint_group);
-    brush_radius_spin_->setRange(1, 64);
-    brush_radius_spin_->setValue(3);
-    brush_radius_spin_->setSuffix(" px");
-    paint_form->addRow("Brush Radius:", brush_radius_spin_);
-
-    brush_opacity_spin_ = new QDoubleSpinBox(paint_group);
+    opt_opacity_group_ = new QWidget(tool_options_bar_);
+    auto* opac_lay = new QHBoxLayout(opt_opacity_group_);
+    opac_lay->setContentsMargins(0, 0, 0, 0);
+    opac_lay->setSpacing(4);
+    brush_opacity_label_ = new QLabel("Opac:", opt_opacity_group_);
+    brush_opacity_spin_ = new QDoubleSpinBox(opt_opacity_group_);
     brush_opacity_spin_->setRange(0.05, 1.0);
     brush_opacity_spin_->setSingleStep(0.1);
     brush_opacity_spin_->setDecimals(2);
     brush_opacity_spin_->setValue(1.0);
-    paint_form->addRow("Opacity:", brush_opacity_spin_);
+    brush_opacity_spin_->setMinimumWidth(94);
+    opac_lay->addWidget(brush_opacity_label_);
+    opac_lay->addWidget(brush_opacity_spin_);
+    opt_row1->addWidget(opt_opacity_group_);
 
-    fill_tol_spin_ = new QSpinBox(paint_group);
-    fill_tol_spin_->setRange(0, 128);
+    opt_kernel_group_ = new QWidget(tool_options_bar_);
+    auto* kern_lay = new QHBoxLayout(opt_kernel_group_);
+    kern_lay->setContentsMargins(0, 0, 0, 0);
+    kern_lay->setSpacing(4);
+    filter_kernel_combo_ = new QComboBox(opt_kernel_group_);
+    filter_kernel_combo_->addItem("3x3", 1);
+    filter_kernel_combo_->addItem("5x5", 2);
+    filter_kernel_combo_->addItem("7x7", 3);
+    filter_kernel_combo_->setCurrentIndex(1);
+    filter_kernel_combo_->setMinimumWidth(84);
+    filter_kernel_combo_->setToolTip("Gaussian kernel size for Blur / Unsharp brush");
+    kern_lay->addWidget(new QLabel("Kernel:", opt_kernel_group_));
+    kern_lay->addWidget(filter_kernel_combo_);
+    opt_row1->addWidget(opt_kernel_group_);
+
+    opt_fill_group_ = new QWidget(tool_options_bar_);
+    auto* fill_lay = new QHBoxLayout(opt_fill_group_);
+    fill_lay->setContentsMargins(0, 0, 0, 0);
+    fill_lay->setSpacing(6);
+    fill_tol_spin_ = new QSpinBox(opt_fill_group_);
+    fill_tol_spin_->setRange(0, 255);
     fill_tol_spin_->setValue(20);
-    paint_form->addRow("Fill Tolerance:", fill_tol_spin_);
+    fill_tol_spin_->setMinimumWidth(92);
+    fill_contiguous_check_ = new QCheckBox("Contiguous", opt_fill_group_);
+    fill_contiguous_check_->setChecked(true);
+    fill_contiguous_check_->setToolTip("Uncheck (or hold Shift) to replace matching color across entire canvas");
+    fill_lay->addWidget(new QLabel("Tol:", opt_fill_group_));
+    fill_lay->addWidget(fill_tol_spin_);
+    fill_lay->addWidget(fill_contiguous_check_);
+    opt_row1->addWidget(opt_fill_group_);
 
-    seamless_paint_check_ = new QCheckBox("Seamless Wrap Painting", paint_group);
+    opt_row1->addStretch(1);
+    opt_vbox->addLayout(opt_row1);
+
+    auto* opt_row2 = new QHBoxLayout();
+    opt_row2->setContentsMargins(0, 0, 0, 0);
+    opt_row2->setSpacing(12);
+
+    pixel_perfect_check_ = new QCheckBox("Pixel-Perfect", tool_options_bar_);
+    pixel_perfect_check_->setChecked(true);
+    pixel_perfect_check_->setToolTip("Remove extra L-shaped corner pixels when drawing with 1px Pencil");
+    opt_row2->addWidget(pixel_perfect_check_);
+
+    lock_alpha_check_ = new QCheckBox("Lock Alpha", tool_options_bar_);
+    lock_alpha_check_->setChecked(false);
+    lock_alpha_check_->setToolTip("Preserve existing pixel alpha while painting or blurring RGB");
+    opt_row2->addWidget(lock_alpha_check_);
+
+    seamless_paint_check_ = new QCheckBox("Seamless Wrap", tool_options_bar_);
     seamless_paint_check_->setChecked(true);
-    paint_form->addRow(seamless_paint_check_);
+    seamless_paint_check_->setToolTip("Wrap brush strokes, blur/unsharp, fill and pastes seamlessly across edges");
+    opt_row2->addWidget(seamless_paint_check_);
 
-    tools_lay->addWidget(paint_group);
+    selection_info_label_ = new QLabel("", tool_options_bar_);
+    selection_info_label_->setStyleSheet("color: #93c5fd; font-size: 11px;");
+    opt_row2->addWidget(selection_info_label_);
+    opt_row2->addStretch(1);
+    opt_vbox->addLayout(opt_row2);
+
+    center_lay->addWidget(tool_options_bar_);
+
+    // Автоматическая панель управления плавающим фрагментом (появляется при Ctrl+V или перетаскивании выделения)
+    floating_bar_ = new QWidget(center_panel);
+    floating_bar_->setObjectName("FloatingFragmentBar");
+    floating_bar_->setAttribute(Qt::WA_StyledBackground, true);
+    floating_bar_->setStyleSheet(
+        "#FloatingFragmentBar { background: #172554; border-bottom: 1px solid #38bdf8; }");
+    auto* fl_lay = new QHBoxLayout(floating_bar_);
+    fl_lay->setContentsMargins(8, 4, 8, 4);
+    fl_lay->setSpacing(6);
+
+    auto* fl_lbl = new QLabel("Floating Fragment:", floating_bar_);
+    fl_lbl->setStyleSheet("color: #7dd3fc; font-weight: bold;");
+    fl_lay->addWidget(fl_lbl);
+
+    auto* fl_fh_btn = new QPushButton("Flip H", floating_bar_);
+    auto* fl_fv_btn = new QPushButton("Flip V", floating_bar_);
+    auto* fl_rot_btn = new QPushButton("Rot 90 CW", floating_bar_);
+    fl_lay->addWidget(fl_fh_btn);
+    fl_lay->addWidget(fl_fv_btn);
+    fl_lay->addWidget(fl_rot_btn);
+
+    floating_opacity_spin_ = new QDoubleSpinBox(floating_bar_);
+    floating_opacity_spin_->setRange(0.05, 1.0);
+    floating_opacity_spin_->setSingleStep(0.1);
+    floating_opacity_spin_->setDecimals(2);
+    floating_opacity_spin_->setValue(1.0);
+    floating_opacity_spin_->setMinimumWidth(94);
+    fl_lay->addWidget(new QLabel("Opac:", floating_bar_));
+    fl_lay->addWidget(floating_opacity_spin_);
+
+    fl_lay->addStretch(1);
+    auto* fl_ok_btn = new QPushButton("Commit (Enter)", floating_bar_);
+    fl_ok_btn->setStyleSheet("QPushButton { background: #15803d; color: #f0fdf4; font-weight: bold; padding: 3px 10px; }");
+    auto* fl_cancel_btn = new QPushButton("Cancel (Esc)", floating_bar_);
+    fl_lay->addWidget(fl_ok_btn);
+    fl_lay->addWidget(fl_cancel_btn);
+    floating_bar_->setVisible(false);
+    center_lay->addWidget(floating_bar_);
+
+    // Рабочая зона: [Вертикальная полоса инструментов | Холст]
+    auto* canvas_row = new QHBoxLayout();
+    canvas_row->setContentsMargins(0, 0, 0, 0);
+    canvas_row->setSpacing(0);
+
+    auto* tool_strip = new QWidget(center_panel);
+    tool_strip->setObjectName("ToolStrip");
+    tool_strip->setAttribute(Qt::WA_StyledBackground, true);
+    tool_strip->setFixedWidth(58);
+    tool_strip->setStyleSheet(
+        "#ToolStrip { background: #161b24; border-right: 1px solid #2d3748; }"
+        "#ToolStrip QToolButton { background: transparent; color: #cbd5e1; border: 1px solid transparent; "
+        "                         border-radius: 4px; padding: 4px 2px; font-size: 11px; }"
+        "#ToolStrip QToolButton:hover { background: #263042; }"
+        "#ToolStrip QToolButton:checked { background: #1e3a5f; color: #38e0d2; border: 1px solid #38bdf8; font-weight: bold; }");
+    auto* strip_lay = new QVBoxLayout(tool_strip);
+    strip_lay->setContentsMargins(4, 6, 4, 6);
+    strip_lay->setSpacing(4);
+
+    tool_btn_group_ = new QButtonGroup(this);
+    tool_btn_group_->setExclusive(true);
+
+    struct ToolDef {
+        TextureCanvasTool tool;
+        const char* label;
+        const char* tip;
+    };
+    static constexpr std::array<ToolDef, 10> kToolDefs = {{
+        { TextureCanvasTool::Pan,        "Pan",  "Pan / Navigate (V or hold Space)" },
+        { TextureCanvasTool::SelectRect, "Sel",  "Rectangular Selection (M)\nDrag inside to move, Ctrl+Drag to duplicate, Del to clear" },
+        { TextureCanvasTool::Pencil,     "Pen",  "Pixel Pencil (P)\nCrisp pixels + Pixel-Perfect mode, Shift+Click for straight line" },
+        { TextureCanvasTool::Brush,      "Brsh", "Brush (B)\nRound / Square / Grunge with Hardness & Opacity, Shift+Click for line" },
+        { TextureCanvasTool::Eraser,     "Ers",  "Eraser (E)\nErase alpha channel smoothly or crisply" },
+        { TextureCanvasTool::Eyedropper, "Pick", "Eyedropper (I or RMB / Alt+LMB anywhere)\nLive 7x7 pixel loupe" },
+        { TextureCanvasTool::FillBucket, "Fill", "Fill Bucket (G)\nFlood fill with tolerance (Shift+Click for global color replace)" },
+        { TextureCanvasTool::CloneStamp, "Cln",  "Clone Stamp (S)\nAlt+LMB sets source point, then paint to clone" },
+        { TextureCanvasTool::Blur,       "Blur", "Blur Brush (R)\nLocal alpha-weighted Gaussian blur (3x3 / 5x5 / 7x7), Shift+Click for line" },
+        { TextureCanvasTool::Unsharp,    "Shrp", "Unsharp Mask Brush (U)\nLocal edge sharpening (3x3 / 5x5 / 7x7), Shift+Click for line" }
+    }};
+
+    for (std::size_t i = 0; i < kToolDefs.size(); ++i) {
+        auto* btn = new QToolButton(tool_strip);
+        btn->setText(kToolDefs[i].label);
+        btn->setToolTip(kToolDefs[i].tip);
+        btn->setCheckable(true);
+        btn->setFixedSize(48, 30);
+        strip_lay->addWidget(btn);
+        tool_btn_group_->addButton(btn, static_cast<int>(kToolDefs[i].tool));
+        tool_buttons_[i] = btn;
+    }
+    strip_lay->addStretch(1);
+
+    canvas_row->addWidget(tool_strip);
+
+    canvas_ = new TextureCanvasWidget(center_panel);
+    canvas_row->addWidget(canvas_, 1);
+    center_lay->addLayout(canvas_row, 1);
+
+    cursor_info_label_ = new QLabel(
+        "V:Pan | M:Select | P:Pencil | B:Brush | E:Eraser | I/RMB:Pick | G:Fill | S:Clone | R:Blur | U:Sharp | [/]:Size",
+        center_panel);
+    cursor_info_label_->setObjectName("TextureCursorInfo");
+    cursor_info_label_->setStyleSheet(
+        "#TextureCursorInfo { background: #181c24; color: #94a3b8; padding: 4px 8px; "
+        "font-family: Consolas, monospace; font-size: 11px; border-top: 1px solid #262e3d; }");
+    center_lay->addWidget(cursor_info_label_);
+
+    // --- 3. ПРАВАЯ ПАНЕЛЬ: Draw & UV | Enhance | AI & Export ---
+    right_tabs_ = new QTabWidget(splitter);
+
+    // === Вкладка 1: Draw & Color + Geometry + Model UV ===
+    auto* draw_scroll = new QScrollArea(right_tabs_);
+    draw_scroll->setWidgetResizable(true);
+    auto* draw_widget = new QWidget(draw_scroll);
+    auto* draw_lay = new QVBoxLayout(draw_widget);
+    draw_lay->setContentsMargins(6, 6, 6, 6);
+    draw_lay->setSpacing(8);
+
+    auto* color_group = new QGroupBox("Color & Palette", draw_widget);
+    auto* color_lay = new QVBoxLayout(color_group);
+    color_lay->setContentsMargins(6, 6, 6, 6);
+    color_panel_ = new ColorPalettePanel(color_group);
+    color_lay->addWidget(color_panel_);
+    draw_lay->addWidget(color_group);
 
     // Геометрия базового слоя
-    auto* geom_group = new QGroupBox("Geometry & Seamless Transforms", tools_widget);
+    auto* geom_group = new QGroupBox("Geometry & Seamless Transforms", draw_widget);
     auto* geom_grid = new QGridLayout(geom_group);
     auto* flip_h_btn = new QPushButton("Flip H", geom_group);
     auto* flip_v_btn = new QPushButton("Flip V", geom_group);
@@ -535,13 +617,14 @@ void TextureStudioWidget::BuildUi() {
     geom_grid->addWidget(rot_ccw_btn, 1, 1);
     geom_grid->addWidget(offset_half_btn, 2, 0);
     geom_grid->addWidget(resize_exact_btn, 2, 1);
-    tools_lay->addWidget(geom_group);
+    draw_lay->addWidget(geom_group);
 
     // UV-оверлей модели
-    auto* uv_group = new QGroupBox("Model UV Overlay & Anchor Vertices", tools_widget);
+    auto* uv_group = new QGroupBox("Model UV Overlay & Anchor Vertices", draw_widget);
     auto* uv_form = new QFormLayout(uv_group);
 
-    uv_status_label_ = new QLabel("No model UV attached.\nOpen a texture from Model Studio to see UV anchors.", uv_group);
+    uv_status_label_ = new QLabel(
+        "No model UV attached.\nOpen a texture from Model Studio to see UV anchors.", uv_group);
     uv_status_label_->setWordWrap(true);
     uv_form->addRow(uv_status_label_);
 
@@ -574,10 +657,157 @@ void TextureStudioWidget::BuildUi() {
     uv_btn_row2->addWidget(export_uv_btn_);
     uv_form->addRow(uv_btn_row2);
 
-    tools_lay->addWidget(uv_group);
-    tools_lay->addStretch(1);
-    tools_scroll->setWidget(tools_widget);
-    right_tabs_->addTab(tools_scroll, "Tools & UV");
+    draw_lay->addWidget(uv_group);
+    draw_lay->addStretch(1);
+    draw_scroll->setWidget(draw_widget);
+    right_tabs_->addTab(draw_scroll, "Draw & UV");
+
+    // === Вкладка 2: Enhance (Upscale / Sharpen / Color) ===
+    auto* enh_scroll = new QScrollArea(right_tabs_);
+    enh_scroll->setWidgetResizable(true);
+    auto* enh_widget = new QWidget(enh_scroll);
+    auto* enh_lay = new QVBoxLayout(enh_widget);
+    enh_lay->setContentsMargins(6, 6, 6, 6);
+    enh_lay->setSpacing(8);
+
+    auto* up_group = new QGroupBox("Upscale & Resize (Non-Destructive)", enh_widget);
+    auto* up_form = new QFormLayout(up_group);
+
+    upscale_method_combo_ = new QComboBox(up_group);
+    upscale_method_combo_->addItem("None (Original Size)", static_cast<int>(textures::UpscaleMethod::None));
+    upscale_method_combo_->addItem("xBR Edge-Directed 2x (Retro)", static_cast<int>(textures::UpscaleMethod::EdgeXbr2x));
+    upscale_method_combo_->addItem("xBR Edge-Directed 3x (Retro)", static_cast<int>(textures::UpscaleMethod::EdgeXbr3x));
+    upscale_method_combo_->addItem("xBR Edge-Directed 4x (Retro)", static_cast<int>(textures::UpscaleMethod::EdgeXbr4x));
+    upscale_method_combo_->addItem("Catmull-Rom (Sharp Cubic)", static_cast<int>(textures::UpscaleMethod::CatmullRom));
+    upscale_method_combo_->addItem("Mitchell (Smooth Cubic)", static_cast<int>(textures::UpscaleMethod::Mitchell));
+    upscale_method_combo_->addItem("Bilinear", static_cast<int>(textures::UpscaleMethod::Bilinear));
+    upscale_method_combo_->addItem("Nearest (Crisp Pixels)", static_cast<int>(textures::UpscaleMethod::Nearest));
+    up_form->addRow("Method:", upscale_method_combo_);
+
+    upscale_factor_combo_ = new QComboBox(up_group);
+    upscale_factor_combo_->addItem("1x", 1);
+    upscale_factor_combo_->addItem("2x", 2);
+    upscale_factor_combo_->addItem("3x", 3);
+    upscale_factor_combo_->addItem("4x", 4);
+    upscale_factor_combo_->setCurrentIndex(1);
+    up_form->addRow("Scale:", upscale_factor_combo_);
+
+    seamless_filter_check_ = new QCheckBox("Seamless Wrap Edges (for tiling walls)", up_group);
+    seamless_filter_check_->setChecked(true);
+    up_form->addRow(seamless_filter_check_);
+    enh_lay->addWidget(up_group);
+
+    auto* shp_group = new QGroupBox("Sharpening (FidelityFX CAS & Unsharp)", enh_widget);
+    auto* shp_form = new QFormLayout(shp_group);
+
+    auto* cas_row = new QHBoxLayout();
+    cas_slider_ = new QSlider(Qt::Horizontal, shp_group);
+    cas_slider_->setRange(0, 100);
+    cas_spin_ = new QDoubleSpinBox(shp_group);
+    cas_spin_->setRange(0.0, 1.0);
+    cas_spin_->setSingleStep(0.05);
+    cas_spin_->setDecimals(2);
+    cas_spin_->setMinimumWidth(94);
+    cas_row->addWidget(cas_slider_, 1);
+    cas_row->addWidget(cas_spin_);
+    shp_form->addRow("CAS Strength:", cas_row);
+
+    unsharp_amt_spin_ = new QDoubleSpinBox(shp_group);
+    unsharp_amt_spin_->setRange(0.0, 2.5);
+    unsharp_amt_spin_->setSingleStep(0.1);
+    unsharp_amt_spin_->setDecimals(2);
+    unsharp_amt_spin_->setMinimumWidth(94);
+    shp_form->addRow("Unsharp Amount:", unsharp_amt_spin_);
+
+    unsharp_rad_spin_ = new QDoubleSpinBox(shp_group);
+    unsharp_rad_spin_->setRange(0.5, 5.0);
+    unsharp_rad_spin_->setSingleStep(0.2);
+    unsharp_rad_spin_->setDecimals(1);
+    unsharp_rad_spin_->setValue(1.2);
+    unsharp_rad_spin_->setMinimumWidth(94);
+    shp_form->addRow("Unsharp Radius:", unsharp_rad_spin_);
+
+    unsharp_thr_spin_ = new QSpinBox(shp_group);
+    unsharp_thr_spin_->setRange(0, 64);
+    unsharp_thr_spin_->setValue(0);
+    unsharp_thr_spin_->setMinimumWidth(94);
+    shp_form->addRow("Unsharp Thresh:", unsharp_thr_spin_);
+    enh_lay->addWidget(shp_group);
+
+    auto* col_group = new QGroupBox("Color & Palette", enh_widget);
+    auto* col_form = new QFormLayout(col_group);
+
+    bright_spin_ = new QDoubleSpinBox(col_group);
+    bright_spin_->setRange(-1.0, 1.0);
+    bright_spin_->setSingleStep(0.05);
+    bright_spin_->setDecimals(2);
+    bright_spin_->setMinimumWidth(94);
+    col_form->addRow("Brightness:", bright_spin_);
+
+    contrast_spin_ = new QDoubleSpinBox(col_group);
+    contrast_spin_->setRange(0.2, 3.0);
+    contrast_spin_->setSingleStep(0.05);
+    contrast_spin_->setDecimals(2);
+    contrast_spin_->setValue(1.0);
+    contrast_spin_->setMinimumWidth(94);
+    col_form->addRow("Contrast:", contrast_spin_);
+
+    gamma_spin_ = new QDoubleSpinBox(col_group);
+    gamma_spin_->setRange(0.2, 3.0);
+    gamma_spin_->setSingleStep(0.05);
+    gamma_spin_->setDecimals(2);
+    gamma_spin_->setValue(1.0);
+    gamma_spin_->setMinimumWidth(94);
+    col_form->addRow("Gamma:", gamma_spin_);
+
+    sat_spin_ = new QDoubleSpinBox(col_group);
+    sat_spin_->setRange(0.0, 2.5);
+    sat_spin_->setSingleStep(0.05);
+    sat_spin_->setDecimals(2);
+    sat_spin_->setValue(1.0);
+    sat_spin_->setMinimumWidth(94);
+    col_form->addRow("Saturation:", sat_spin_);
+
+    hue_spin_ = new QDoubleSpinBox(col_group);
+    hue_spin_->setRange(-180.0, 180.0);
+    hue_spin_->setSingleStep(5.0);
+    hue_spin_->setDecimals(0);
+    hue_spin_->setSuffix(QString::fromUtf8("°"));
+    hue_spin_->setMinimumWidth(104);
+    col_form->addRow("Hue Shift:", hue_spin_);
+
+    auto make_tint = [&](const char* label, QDoubleSpinBox*& sp) {
+        sp = new QDoubleSpinBox(col_group);
+        sp->setRange(0.0, 2.0);
+        sp->setSingleStep(0.05);
+        sp->setDecimals(2);
+        sp->setValue(1.0);
+        sp->setMinimumWidth(94);
+        col_form->addRow(label, sp);
+    };
+    make_tint("Tint Red:", tint_r_spin_);
+    make_tint("Tint Green:", tint_g_spin_);
+    make_tint("Tint Blue:", tint_b_spin_);
+
+    auto_levels_check_ = new QCheckBox("Auto-Levels (1%..99%)", col_group);
+    invert_rgb_check_ = new QCheckBox("Invert RGB", col_group);
+    quantize_q2_check_ = new QCheckBox("Preview Quake II Palette (256 colors)", col_group);
+    col_form->addRow(auto_levels_check_);
+    col_form->addRow(invert_rgb_check_);
+    col_form->addRow(quantize_q2_check_);
+    enh_lay->addWidget(col_group);
+
+    auto* stack_btns = new QHBoxLayout();
+    auto* bake_filters_btn = new QPushButton("Bake Filters to Base", enh_widget);
+    bake_filters_btn->setToolTip("Apply current filter stack permanently into base pixels and reset sliders");
+    auto* reset_filters_btn = new QPushButton("Reset Filters", enh_widget);
+    stack_btns->addWidget(bake_filters_btn);
+    stack_btns->addWidget(reset_filters_btn);
+    enh_lay->addLayout(stack_btns);
+
+    enh_lay->addStretch(1);
+    enh_scroll->setWidget(enh_widget);
+    right_tabs_->addTab(enh_scroll, "Enhance");
 
     // === Вкладка 3: AI Upscale, PBR Maps & Mod Save ===
     auto* ai_scroll = new QScrollArea(right_tabs_);
@@ -587,7 +817,6 @@ void TextureStudioWidget::BuildUi() {
     ai_lay->setContentsMargins(6, 6, 6, 6);
     ai_lay->setSpacing(8);
 
-    // Внешний CLI Real-ESRGAN
     auto* ai_group = new QGroupBox("AI Upscale (realesrgan-ncnn-vulkan CLI)", ai_widget);
     auto* ai_form = new QFormLayout(ai_group);
 
@@ -596,7 +825,8 @@ void TextureStudioWidget::BuildUi() {
     ai_exe_edit_ = new QLineEdit(settings.value("texture_studio/realesrgan_exe").toString(), ai_group);
     ai_exe_edit_->setPlaceholderText("Path to realesrgan-ncnn-vulkan.exe");
     auto* exe_browse_btn = new QPushButton("...", ai_group);
-    exe_browse_btn->setFixedWidth(28);
+    exe_browse_btn->setMinimumWidth(34);
+    exe_browse_btn->setMaximumWidth(38);
     exe_row->addWidget(ai_exe_edit_, 1);
     exe_row->addWidget(exe_browse_btn);
     ai_form->addRow("CLI Binary:", exe_row);
@@ -629,10 +859,8 @@ void TextureStudioWidget::BuildUi() {
     ai_status_label_->setWordWrap(true);
     ai_status_label_->setStyleSheet("color: #94a3b8; font-size: 11px;");
     ai_form->addRow(ai_status_label_);
-
     ai_lay->addWidget(ai_group);
 
-    // Генератор PBR-карт
     auto* pbr_group = new QGroupBox("Companion PBR Maps (Remaster / Q2RTX)", ai_widget);
     auto* pbr_form = new QFormLayout(pbr_group);
 
@@ -640,6 +868,7 @@ void TextureStudioWidget::BuildUi() {
     normal_str_spin_->setRange(0.2, 16.0);
     normal_str_spin_->setSingleStep(0.5);
     normal_str_spin_->setValue(2.5);
+    normal_str_spin_->setMinimumWidth(94);
     pbr_form->addRow("Normal Strength:", normal_str_spin_);
 
     normal_invert_y_check_ = new QCheckBox("Invert Y (DirectX Normal)", pbr_group);
@@ -649,12 +878,14 @@ void TextureStudioWidget::BuildUi() {
     rough_base_spin_->setRange(0.05, 1.0);
     rough_base_spin_->setSingleStep(0.05);
     rough_base_spin_->setValue(0.65);
+    rough_base_spin_->setMinimumWidth(94);
     pbr_form->addRow("Base Roughness:", rough_base_spin_);
 
     rough_contrast_spin_ = new QDoubleSpinBox(pbr_group);
     rough_contrast_spin_->setRange(0.1, 3.0);
     rough_contrast_spin_->setSingleStep(0.1);
     rough_contrast_spin_->setValue(1.0);
+    rough_contrast_spin_->setMinimumWidth(94);
     pbr_form->addRow("Rough Contrast:", rough_contrast_spin_);
 
     rough_invert_check_ = new QCheckBox("Invert Roughness", pbr_group);
@@ -668,10 +899,8 @@ void TextureStudioWidget::BuildUi() {
     pbr_btn_row->addWidget(gen_rough_btn);
     pbr_btn_row->addWidget(gen_height_btn);
     pbr_form->addRow(pbr_btn_row);
-
     ai_lay->addWidget(pbr_group);
 
-    // Сохранение в мод и откат
     auto* save_group = new QGroupBox("Mod Workspace Output", ai_widget);
     auto* save_lay = new QVBoxLayout(save_group);
 
@@ -692,22 +921,67 @@ void TextureStudioWidget::BuildUi() {
     ai_scroll->setWidget(ai_widget);
     right_tabs_->addTab(ai_scroll, "AI & Export");
 
-    splitter->setSizes({ 280, 760, 360 });
+    splitter->setSizes({ 275, 765, 380 });
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
     splitter->setStretchFactor(2, 0);
 
-    // === Горячие клавиши ===
+    // === Горячие клавиши с модификаторами (безопасны при фокусе в полях ввода) ===
     auto add_sc = [&](const QKeySequence& seq, auto fn) {
         auto* sc = new QShortcut(seq, this);
         sc->setContext(Qt::WidgetWithChildrenShortcut);
         connect(sc, &QShortcut::activated, this, fn);
     };
     add_sc(QKeySequence::Copy,  [this]() { OnCopyToClipboard(); });
-    add_sc(QKeySequence::Paste, [this]() { OnPasteFromClipboard(); });
+    add_sc(QKeySequence::Cut,   [this]() { OnCutToClipboard(); });
+    add_sc(QKeySequence::Paste, [this]() { OnPasteFromClipboard(false); });
+    add_sc(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V), [this]() { OnPasteFromClipboard(true); });
     add_sc(QKeySequence::Undo,  [this]() { OnUndo(); });
     add_sc(QKeySequence::Redo,  [this]() { OnRedo(); });
+    add_sc(QKeySequence(Qt::CTRL | Qt::Key_Y), [this]() { OnRedo(); });
     add_sc(QKeySequence::Save,  [this]() { OnSaveToModOverride(); });
+
+    // === Сигналы панели инструментов и контекстных опций ===
+    connect(tool_btn_group_, &QButtonGroup::idClicked, this, [this](int id) {
+        SetActiveTool(static_cast<TextureCanvasTool>(id));
+    });
+    connect(brush_size_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            canvas_, &TextureCanvasWidget::SetBrushSize);
+    connect(brush_shape_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        canvas_->SetBrushShape(static_cast<textures::BrushShape>(brush_shape_combo_->currentData().toInt()));
+    });
+    connect(brush_hardness_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, [this](double v) { canvas_->SetBrushHardness(static_cast<float>(v)); });
+    connect(brush_opacity_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, [this](double v) { canvas_->SetBrushOpacity(static_cast<float>(v)); });
+    connect(filter_kernel_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        canvas_->SetFilterRadius(filter_kernel_combo_->currentData().toInt());
+    });
+    connect(pixel_perfect_check_, &QCheckBox::toggled,
+            canvas_, &TextureCanvasWidget::SetPixelPerfect);
+    connect(lock_alpha_check_, &QCheckBox::toggled,
+            canvas_, &TextureCanvasWidget::SetLockAlpha);
+    connect(fill_tol_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            canvas_, &TextureCanvasWidget::SetFillTolerance);
+    connect(fill_contiguous_check_, &QCheckBox::toggled,
+            canvas_, &TextureCanvasWidget::SetFillContiguous);
+    connect(seamless_paint_check_, &QCheckBox::toggled,
+            canvas_, &TextureCanvasWidget::SetSeamlessPaint);
+
+    // Плавающий слой
+    connect(fl_fh_btn, &QPushButton::clicked, canvas_, &TextureCanvasWidget::FlipFloatingHorizontal);
+    connect(fl_fv_btn, &QPushButton::clicked, canvas_, &TextureCanvasWidget::FlipFloatingVertical);
+    connect(fl_rot_btn, &QPushButton::clicked, canvas_, &TextureCanvasWidget::RotateFloating90CW);
+    connect(floating_opacity_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, [this](double v) { canvas_->SetFloatingOpacity(static_cast<float>(v)); });
+    connect(fl_ok_btn, &QPushButton::clicked, canvas_, &TextureCanvasWidget::CommitFloatingLayer);
+    connect(fl_cancel_btn, &QPushButton::clicked, canvas_, &TextureCanvasWidget::CancelFloatingLayer);
+
+    // Панель цвета
+    connect(color_panel_, &ColorPalettePanel::foregroundColorChanged,
+            canvas_, &TextureCanvasWidget::SetBrushColor);
+    connect(color_panel_, &ColorPalettePanel::backgroundColorChanged,
+            canvas_, &TextureCanvasWidget::SetSecondaryColor);
 
     // === Подключение сигналов каталога ===
     connect(source_filter_combo_, &QComboBox::currentIndexChanged, this, [this](int) { PopulateCatalog(); });
@@ -721,6 +995,14 @@ void TextureStudioWidget::BuildUi() {
     connect(tex_browser_, &ResourceBrowserWidget::itemActivated, this, [this](const QString& id) {
         if (!id.isEmpty()) OpenVfsTexture(id.toStdString());
     });
+    connect(tex_browser_, &ResourceBrowserWidget::diskResourceDeleted,
+            this, [this](const QString& id, const QString& disk_path, bool is_folder) {
+                if (!is_folder) {
+                    const std::string id_str = id.toStdString();
+                    textures::LiveTextureOverlay::Global().Remove(id_str);
+                }
+                emit workspaceResourceDeleted(id, disk_path, is_folder);
+            });
     connect(tex_browser_, &ResourceBrowserWidget::selectionChanged, this, [this](const QString& id, bool is_folder) {
         if (is_folder || id.isEmpty() || !vfs_) {
             catalog_thumb_label_->setPixmap(QPixmap());
@@ -740,16 +1022,6 @@ void TextureStudioWidget::BuildUi() {
             catalog_thumb_label_->setText("N/A");
         }
     });
-    connect(tex_browser_, &ResourceBrowserWidget::diskResourceDeleted,
-            this, [this](const QString& id, const QString& disk_path, bool is_folder) {
-                if (!is_folder) {
-                    const std::string id_str = id.toStdString();
-                    if (textures::LiveTextureOverlay::Global().Remove(id_str)) {
-                        emit liveTextureChanged(id);
-                    }
-                }
-                emit workspaceResourceDeleted(id, disk_path, is_folder);
-            });
     connect(tex_browser_, &ResourceBrowserWidget::customContextMenuRequested,
             this, [this](QMenu* menu, const QString& id, bool is_folder, bool is_empty) {
                 if (is_empty || is_folder || id.isEmpty()) return;
@@ -777,7 +1049,7 @@ void TextureStudioWidget::BuildUi() {
             this, [this](int px, int py, const QColor& c, float u, float v, bool inside) {
                 if (!inside) {
                     cursor_info_label_->setText(
-                        QString("Zoom: %1%  |  LMB: Tool / Pan  |  RMB: Pick Color  |  Wheel: Zoom  |  Drag & Drop supported")
+                        QString("Zoom: %1%  |  V:Pan  M:Select  P:Pencil  B:Brush  E:Eraser  I/RMB:Pick  G:Fill  S:Clone  R:Blur  U:Sharp")
                             .arg(canvas_->ZoomFactor() * 100.0, 0, 'f', 0));
                     return;
                 }
@@ -791,30 +1063,24 @@ void TextureStudioWidget::BuildUi() {
             });
 
     connect(canvas_, &TextureCanvasWidget::colorPicked, this, [this](const QColor& c) {
-        current_brush_color_ = c;
-        UpdateBrushColorButton();
+        color_panel_->SetForegroundColor(c, true);
         emit statusMessageRequested(
             QString("Picked color %1 (R:%2 G:%3 B:%4 A:%5)")
                 .arg(c.name().toUpper()).arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha()),
             2500);
     });
 
-    connect(canvas_, &TextureCanvasWidget::paintStrokeFinished,
-            this, [this](const textures::RgbaImage& edited, const QString& label) {
-                if (!has_document_ || !edited.Valid()) return;
-                PushUndoState(label);
-                base_image_ = edited;
-                const bool keep_seamless = filter_params_.tile_seamless;
-                filter_params_ = textures::TextureFilterParams{};
-                filter_params_.tile_seamless = keep_seamless;
-                SyncFilterControlsFromParams();
-                processed_image_ = base_image_;
-                dirty_ = true;
-                UpdateHeaderInfo();
-                if (live_preview_enabled_) {
-                    live_debounce_timer_->start();
-                }
+    connect(canvas_, &TextureCanvasWidget::paintCommitted,
+            this, &TextureStudioWidget::OnPaintCommitted);
+
+    connect(canvas_, &TextureCanvasWidget::selectionChanged,
+            this, [this](bool has_sel, int x, int y, int w, int h) {
+                selection_info_label_->setText(
+                    has_sel ? QString("Sel: %1x%2 @ (%3,%4)").arg(w).arg(h).arg(x).arg(y) : QString{});
             });
+
+    connect(canvas_, &TextureCanvasWidget::floatingLayerChanged,
+            this, &TextureStudioWidget::UpdateFloatingBarVisible);
 
     connect(canvas_, &TextureCanvasWidget::fileDropped, this, [this](const QString& local_path, bool shift_held) {
         if (auto img = DecodeLocalImageFile(local_path); img && img->Valid()) {
@@ -882,34 +1148,15 @@ void TextureStudioWidget::BuildUi() {
 
     connect(bake_filters_btn, &QPushButton::clicked, this, &TextureStudioWidget::OnBakeFiltersIntoBase);
     connect(reset_filters_btn, &QPushButton::clicked, this, [this]() {
-        if (!has_document_) return;
-        PushUndoState("Reset Filters");
+        if (!has_document_ || filter_params_.IsIdentity()) return;
+        const textures::TextureFilterParams prev_filters = filter_params_;
         ResetFilterParamsUi();
+        undo_history_.PushFull("Reset Filters", base_image_, base_image_, prev_filters, filter_params_);
+        UpdateHistoryButtons();
         RecomputeProcessedImage(true);
     });
 
-    // === Сигналы кистей, геометрии и UV ===
-    connect(tool_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
-        canvas_->SetTool(static_cast<TextureCanvasTool>(tool_combo_->currentData().toInt()));
-    });
-    connect(brush_color_btn_, &QPushButton::clicked, this, [this]() {
-        const QColor c = QColorDialog::getColor(
-            current_brush_color_, this, "Pick Brush Color", QColorDialog::ShowAlphaChannel);
-        if (c.isValid()) {
-            current_brush_color_ = c;
-            canvas_->SetBrushColor(c);
-            UpdateBrushColorButton();
-        }
-    });
-    connect(brush_radius_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
-            canvas_, &TextureCanvasWidget::SetBrushRadius);
-    connect(brush_opacity_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-            this, [this](double v) { canvas_->SetBrushOpacity(static_cast<float>(v)); });
-    connect(fill_tol_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
-            canvas_, &TextureCanvasWidget::SetFillTolerance);
-    connect(seamless_paint_check_, &QCheckBox::toggled,
-            canvas_, &TextureCanvasWidget::SetSeamlessPaint);
-
+    // === Сигналы геометрии и UV ===
     connect(flip_h_btn, &QPushButton::clicked, this, [this]() {
         if (has_document_) ApplyBaseTransform("Flip H", textures::TextureProcessor::FlipHorizontal(base_image_));
     });
@@ -965,12 +1212,116 @@ void TextureStudioWidget::BuildUi() {
     connect(revert_btn_, &QPushButton::clicked, this, &TextureStudioWidget::OnRevertToOriginal);
 }
 
+bool TextureStudioWidget::IsTextInputFocused() const {
+    QWidget* fw = QApplication::focusWidget();
+    if (!fw) return false;
+    return qobject_cast<QLineEdit*>(fw) != nullptr ||
+           qobject_cast<QAbstractSpinBox*>(fw) != nullptr ||
+           qobject_cast<QPlainTextEdit*>(fw) != nullptr ||
+           qobject_cast<QTextEdit*>(fw) != nullptr;
+}
+
+void TextureStudioWidget::keyPressEvent(QKeyEvent* event) {
+    if (!IsTextInputFocused() && event->modifiers() == Qt::NoModifier) {
+        switch (event->key()) {
+        case Qt::Key_V: SetActiveTool(TextureCanvasTool::Pan);        event->accept(); return;
+        case Qt::Key_M: SetActiveTool(TextureCanvasTool::SelectRect); event->accept(); return;
+        case Qt::Key_P: SetActiveTool(TextureCanvasTool::Pencil);     event->accept(); return;
+        case Qt::Key_B: SetActiveTool(TextureCanvasTool::Brush);      event->accept(); return;
+        case Qt::Key_E: SetActiveTool(TextureCanvasTool::Eraser);     event->accept(); return;
+        case Qt::Key_I: SetActiveTool(TextureCanvasTool::Eyedropper); event->accept(); return;
+        case Qt::Key_G: SetActiveTool(TextureCanvasTool::FillBucket); event->accept(); return;
+        case Qt::Key_S: SetActiveTool(TextureCanvasTool::CloneStamp); event->accept(); return;
+        case Qt::Key_R: SetActiveTool(TextureCanvasTool::Blur);       event->accept(); return;
+        case Qt::Key_U: SetActiveTool(TextureCanvasTool::Unsharp);    event->accept(); return;
+        case Qt::Key_X: color_panel_->SwapColors();                   event->accept(); return;
+        case Qt::Key_D: color_panel_->ResetColors();                  event->accept(); return;
+        case Qt::Key_BracketLeft:  StepBrushSize(-1);                 event->accept(); return;
+        case Qt::Key_BracketRight: StepBrushSize(1);                  event->accept(); return;
+        default: break;
+        }
+    }
+    QWidget::keyPressEvent(event);
+}
+
+void TextureStudioWidget::SetActiveTool(TextureCanvasTool tool) {
+    if (tool_btn_group_) {
+        if (auto* btn = tool_btn_group_->button(static_cast<int>(tool))) {
+            QSignalBlocker b(tool_btn_group_);
+            btn->setChecked(true);
+        }
+    }
+
+    // При переходе на кисть/фильтр с 1px карандаша ставим удобный стартовый диаметр
+    if (tool == TextureCanvasTool::Pencil && brush_size_spin_->value() > 16) {
+        brush_size_spin_->setValue(1);
+    } else if ((tool == TextureCanvasTool::Brush || tool == TextureCanvasTool::CloneStamp) &&
+               brush_size_spin_->value() == 1) {
+        brush_size_spin_->setValue(6);
+    } else if ((tool == TextureCanvasTool::Blur || tool == TextureCanvasTool::Unsharp) &&
+               brush_size_spin_->value() < 4) {
+        brush_size_spin_->setValue(12);
+    }
+
+    canvas_->SetTool(tool);
+    UpdateToolOptionsBar();
+}
+
+void TextureStudioWidget::UpdateToolOptionsBar() {
+    const TextureCanvasTool tool = canvas_->Tool();
+    tool_mode_label_->setText(ToolFriendlyName(tool));
+
+    const bool is_pencil = (tool == TextureCanvasTool::Pencil);
+    const bool is_brush  = (tool == TextureCanvasTool::Brush);
+    const bool is_eraser = (tool == TextureCanvasTool::Eraser);
+    const bool is_clone  = (tool == TextureCanvasTool::CloneStamp);
+    const bool is_blur   = (tool == TextureCanvasTool::Blur);
+    const bool is_sharp  = (tool == TextureCanvasTool::Unsharp);
+    const bool is_filter = is_blur || is_sharp;
+    const bool is_fill   = (tool == TextureCanvasTool::FillBucket);
+    const bool is_draw   = is_pencil || is_brush || is_eraser || is_clone || is_filter;
+
+    opt_size_group_->setVisible(is_draw);
+    opt_shape_group_->setVisible(is_draw);
+    opt_hardness_group_->setVisible(is_brush || is_eraser || is_clone || is_filter);
+    opt_opacity_group_->setVisible(is_draw);
+    brush_opacity_label_->setText(is_filter ? QStringLiteral("Str:") : QStringLiteral("Opac:"));
+    brush_opacity_spin_->setToolTip(
+        is_filter
+            ? QStringLiteral("Filter strength per stroke (0.05..1.00)")
+            : QStringLiteral("Brush opacity per stroke (0.05..1.00)"));
+    opt_kernel_group_->setVisible(is_filter);
+    pixel_perfect_check_->setVisible(is_pencil);
+    lock_alpha_check_->setVisible(is_pencil || is_brush || is_clone || is_blur);
+    opt_fill_group_->setVisible(is_fill);
+    seamless_paint_check_->setVisible(is_draw || is_fill || tool == TextureCanvasTool::SelectRect);
+}
+
+void TextureStudioWidget::StepBrushSize(int delta) {
+    if (!brush_size_spin_) return;
+    const int cur = brush_size_spin_->value();
+    const int step = (cur >= 24) ? 4 : ((cur >= 10) ? 2 : 1);
+    brush_size_spin_->setValue(std::clamp(cur + delta * step, 1, 128));
+}
+
+void TextureStudioWidget::UpdateFloatingBarVisible(bool active) {
+    if (!floating_bar_) return;
+    floating_bar_->setVisible(active);
+    if (active && floating_opacity_spin_) {
+        QSignalBlocker b(floating_opacity_spin_);
+        floating_opacity_spin_->setValue(1.0);
+    }
+}
+
 void TextureStudioWidget::SetVfs(
     const vfs::VirtualFileSystem* vfs,
     std::filesystem::path workspace_output_dir) {
     vfs_ = vfs;
     workspace_output_dir_ = std::move(workspace_output_dir);
     loader_cache_.clear();
+    if (color_panel_) {
+        color_panel_->SetQuake2Palette(ActivePalette());
+    }
     RefreshCatalog();
 }
 
@@ -981,77 +1332,72 @@ void TextureStudioWidget::RefreshCatalog() {
 
 void TextureStudioWidget::RefreshAfterWorkspaceChange(const QString& affected_id, bool is_folder) {
     loader_cache_.clear();
+    if (color_panel_) {
+        color_panel_->SetQuake2Palette(ActivePalette());
+    }
     RefreshCatalog();
 
-    if (!has_document_) {
+    if (!has_document_ || !vfs_ || target_kind_ == TargetKind::Standalone) {
         return;
     }
 
-    bool doc_affected = affected_id.isEmpty();
-    if (!doc_affected) {
-        const std::string norm_aff = util::ToLowerAscii(util::NormalizeVirtualPath(affected_id.toStdString()));
+    const std::string norm_aff = util::ToLowerAscii(util::NormalizeVirtualPath(affected_id.toStdString()));
+    auto matches = [&](std::string_view key) -> bool {
+        if (norm_aff.empty()) return false;
+        const std::string norm_k = util::ToLowerAscii(util::NormalizeVirtualPath(key));
         if (is_folder) {
-            const std::string pref = norm_aff.empty() ? std::string{} : (norm_aff + "/");
-            if (!pref.empty() &&
-                (active_key_.starts_with(pref) || mod_rel_stem_.starts_with(pref))) {
-                doc_affected = true;
+            return norm_k == norm_aff || norm_k.starts_with(norm_aff + "/");
+        }
+        return norm_k == norm_aff || StripImageExt(norm_k) == StripImageExt(norm_aff);
+    };
+
+    bool active_touched = matches(active_key_) || matches(mod_rel_stem_);
+    if (!active_touched) {
+        for (const auto& al : active_aliases_) {
+            if (matches(al)) {
+                active_touched = true;
+                break;
             }
-        } else {
-            const std::string aff_canon = textures::LiveTextureOverlay::CanonicalKey(norm_aff);
-            if (aff_canon == active_key_ || aff_canon == mod_rel_stem_) {
-                doc_affected = true;
+        }
+    }
+    if (!active_touched) {
+        UpdateHeaderInfo();
+        return;
+    }
+
+    // Пробуем перечитать восстановленный оригинал из архивов VFS
+    std::optional<textures::RgbaImage> reloaded;
+    if (target_kind_ == TargetKind::WorldTexture && !q2_world_name_.empty()) {
+        reloaded = GetOrCreateLoader({})->LoadTexture(q2_world_name_, true, false);
+    }
+    if (!reloaded || !reloaded->Valid()) {
+        for (const auto& cand : active_aliases_) {
+            const std::string pref = vfs_->FindMountPrefix(cand);
+            auto loader = GetOrCreateLoader(pref);
+            reloaded = loader->LoadExactVfsTexture(cand, false);
+            if (!reloaded || !reloaded->Valid()) {
+                reloaded = loader->LoadAssetTexture(cand, {}, true, false);
+            }
+            if (reloaded && reloaded->Valid()) {
+                break;
             }
         }
     }
 
-    if (doc_affected && !dirty_ && vfs_) {
-        std::optional<textures::RgbaImage> reloaded;
-        auto loader = GetOrCreateLoader({});
-        if (target_kind_ == TargetKind::WorldTexture && !q2_world_name_.empty()) {
-            reloaded = loader->LoadTexture(q2_world_name_, true, false);
-        } else if (!active_key_.empty()) {
-            reloaded = loader->LoadAssetTexture(active_key_, {}, true, false);
-        }
-        if ((!reloaded || !reloaded->Valid()) && !mod_rel_stem_.empty()) {
-            reloaded = loader->LoadAssetTexture(mod_rel_stem_, {}, true, false);
-        }
-
-        if (reloaded && reloaded->Valid()) {
-            original_image_ = *reloaded;
-            base_image_ = *reloaded;
-            processed_image_ = *reloaded;
-            ResetFilterParamsUi();
-            canvas_->SetImages(original_image_, processed_image_, false);
-        } else {
-            ClearDocument();
-            return;
-        }
+    if (reloaded && reloaded->Valid()) {
+        StopExternalWatch();
+        undo_history_.Clear();
+        original_image_ = *reloaded;
+        base_image_ = *reloaded;
+        processed_image_ = *reloaded;
+        dirty_ = false;
+        ResetFilterParamsUi();
+        canvas_->SetImages(original_image_, processed_image_, false);
+        UpdateHistoryButtons();
+        UpdateHeaderInfo();
+    } else {
+        ClearDocument();
     }
-
-    UpdateHeaderInfo();
-}
-
-void TextureStudioWidget::ClearDocument() {
-    StopExternalWatch();
-    undo_stack_.clear();
-    redo_stack_.clear();
-    has_document_ = false;
-    dirty_ = false;
-    target_kind_ = TargetKind::Standalone;
-    active_key_.clear();
-    active_aliases_.clear();
-    mod_rel_stem_.clear();
-    q2_world_name_.clear();
-    document_title_.clear();
-    original_image_ = {};
-    base_image_ = {};
-    processed_image_ = {};
-    canvas_->Clear();
-    canvas_->ClearUvOverlay();
-    tex_browser_->SetActiveId({});
-    UpdateUvControlsUi();
-    UpdateHeaderInfo();
-    UpdateHistoryButtons();
 }
 
 std::shared_ptr<textures::TextureLoader> TextureStudioWidget::GetOrCreateLoader(const std::string& prefix) {
@@ -1120,6 +1466,7 @@ void TextureStudioWidget::ScanVfsTextures() {
 void TextureStudioWidget::PopulateCatalog() {
     const std::string src_filter = source_filter_combo_->currentData().toString().toStdString();
     const std::string cat_filter = category_filter_combo_->currentData().toString().toStdString();
+    const auto& overlay = textures::LiveTextureOverlay::Global();
     const std::filesystem::path ws_root = WorkspaceRootDir();
 
     std::vector<ResourceBrowserItem> items;
@@ -1127,24 +1474,30 @@ void TextureStudioWidget::PopulateCatalog() {
 
     for (const auto& ci : catalog_items_) {
         if (!src_filter.empty() && ci.source_id != src_filter) continue;
-        const ResourceModState mod_state =
-            ResourceStatusStyle::DetectVfsState(vfs_, ci.virtual_path, ci.source_id, true);
-
+        const bool is_live = overlay.Contains(ci.virtual_path);
         if (cat_filter == "live") {
-            if (mod_state != ResourceModState::LiveUnsaved) continue;
+            if (!is_live) continue;
         } else if (!cat_filter.empty() && ci.category != cat_filter) {
             continue;
+        }
+
+        ResourceModState st = ResourceStatusStyle::DetectVfsState(vfs_, ci.virtual_path, ci.source_id, true);
+        if (is_live) {
+            st = ResourceModState::LiveUnsaved;
         }
 
         ResourceBrowserItem item;
         item.id = ci.virtual_path;
         item.tree_path = ci.virtual_path;
         item.source_badge = ci.source_id;
-        item.mod_state = mod_state;
+        item.mod_state = st;
         item.tooltip = ci.virtual_path + " [" + ci.source_id + "]";
         const auto local_file = ws_root / Utf8ToPath(ci.virtual_path);
         if (util::IsExistingRegularFile(local_file)) {
             item.disk_path = local_file;
+            if (item.mod_state == ResourceModState::Original) {
+                item.mod_state = ResourceModState::ModOverride;
+            }
         }
         items.push_back(std::move(item));
     }
@@ -1194,6 +1547,9 @@ TextureStudioWidget::TargetKind TextureStudioWidget::DetectTargetKind(std::strin
 
 bool TextureStudioWidget::OpenVfsTexture(const std::string& virtual_path) {
     if (!vfs_ || virtual_path.empty()) return false;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     const std::string prefix = vfs_->FindMountPrefix(virtual_path);
     auto loader = GetOrCreateLoader(prefix);
@@ -1222,7 +1578,6 @@ bool TextureStudioWidget::OpenVfsTexture(const std::string& virtual_path) {
     LoadDocument(*orig, virtual_path, std::move(aliases), kind, rel_stem, q2_name,
                  QString::fromStdString(virtual_path));
 
-    // Если по этой текстуре уже есть живая несохранённая правка — подхватываем её в базовый слой
     if (auto live = textures::LiveTextureOverlay::Global().Find(virtual_path); live && live->Valid()) {
         base_image_ = *live;
         processed_image_ = base_image_;
@@ -1239,6 +1594,9 @@ bool TextureStudioWidget::OpenWorldTexture(
     const std::string& q2_texture_name,
     const std::string& map_prefix) {
     if (!vfs_ || q2_texture_name.empty()) return false;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     auto loader = GetOrCreateLoader(map_prefix);
     std::string resolved_vpath;
@@ -1254,7 +1612,9 @@ bool TextureStudioWidget::OpenWorldTexture(
     }
 
     const std::string norm_name = util::ToLowerAscii(util::NormalizeVirtualPath(q2_texture_name));
-    const std::string rel_stem = norm_name.starts_with("textures/") ? StripImageExt(norm_name) : ("textures/" + StripImageExt(norm_name));
+    const std::string rel_stem = norm_name.starts_with("textures/")
+                                     ? StripImageExt(norm_name)
+                                     : ("textures/" + StripImageExt(norm_name));
     const std::string q2_short = ExtractQ2WorldName(rel_stem);
     const std::string key = resolved_vpath.empty() ? rel_stem : resolved_vpath;
 
@@ -1288,6 +1648,9 @@ bool TextureStudioWidget::OpenModelTexture(
     const std::string& source_prefix,
     TextureUvOverlay uv_overlay) {
     if (!vfs_ || raw_texture_path.empty()) return false;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     auto loader = GetOrCreateLoader(source_prefix);
     std::string resolved_vpath;
@@ -1342,8 +1705,7 @@ void TextureStudioWidget::LoadDocument(
     const std::string& q2_world_name,
     const QString& display_title) {
     StopExternalWatch();
-    undo_stack_.clear();
-    redo_stack_.clear();
+    undo_history_.Clear();
 
     has_document_ = true;
     dirty_ = false;
@@ -1368,6 +1730,24 @@ void TextureStudioWidget::LoadDocument(
             .arg(document_title_)
             .arg(processed_image_.width)
             .arg(processed_image_.height));
+}
+
+void TextureStudioWidget::ClearDocument() {
+    StopExternalWatch();
+    undo_history_.Clear();
+    has_document_ = false;
+    dirty_ = false;
+    active_key_.clear();
+    active_aliases_.clear();
+    mod_rel_stem_.clear();
+    q2_world_name_.clear();
+    document_title_.clear();
+    original_image_ = {};
+    base_image_ = {};
+    processed_image_ = {};
+    canvas_->Clear();
+    UpdateHistoryButtons();
+    UpdateHeaderInfo();
 }
 
 void TextureStudioWidget::ResetFilterParamsUi() {
@@ -1461,54 +1841,121 @@ void TextureStudioWidget::PushLiveOverlayNow() {
     const bool was_live = textures::LiveTextureOverlay::Global().Contains(active_key_);
     textures::LiveTextureOverlay::Global().Set(active_key_, processed_image_, active_aliases_);
     emit liveTextureChanged(QString::fromStdString(active_key_));
-    UpdateHeaderInfo();
     if (!was_live) {
         PopulateCatalog();
     }
+    UpdateHeaderInfo();
 }
 
-void TextureStudioWidget::PushUndoState(const QString& label) {
-    if (!has_document_) return;
-    undo_stack_.push_back(HistorySnapshot{ base_image_, filter_params_, label });
-    while (undo_stack_.size() > kMaxHistoryDepth) {
-        undo_stack_.pop_front();
+void TextureStudioWidget::OnPaintCommitted(
+    const textures::RgbaImage& before,
+    const textures::RgbaImage& after,
+    const textures::PixelRect& dirty_rect,
+    const QString& label) {
+    if (!has_document_ || !after.Valid()) return;
+
+    if (filter_params_.IsIdentity()) {
+        undo_history_.PushPatch(
+            label.toStdString(),
+            before,
+            after,
+            dirty_rect,
+            filter_params_,
+            filter_params_);
+        base_image_ = after;
+    } else {
+        // Если поверх базы висели активные фильтры, атомарно запекаем их в этот шаг Undo
+        const textures::TextureFilterParams prev_filters = filter_params_;
+        const bool keep_seamless = filter_params_.tile_seamless;
+        filter_params_ = textures::TextureFilterParams{};
+        filter_params_.tile_seamless = keep_seamless;
+        SyncFilterControlsFromParams();
+
+        undo_history_.PushFull(
+            (label + " (baked filters)").toStdString(),
+            base_image_,
+            after,
+            prev_filters,
+            filter_params_);
+        base_image_ = after;
     }
-    redo_stack_.clear();
+
+    processed_image_ = base_image_;
+    dirty_ = true;
+
+    if (color_panel_ &&
+        (canvas_->Tool() == TextureCanvasTool::Pencil ||
+         canvas_->Tool() == TextureCanvasTool::Brush ||
+         canvas_->Tool() == TextureCanvasTool::FillBucket)) {
+        color_panel_->AddRecentColor(color_panel_->ForegroundColor());
+    }
+
     UpdateHistoryButtons();
+    UpdateHeaderInfo();
+    if (live_preview_enabled_) {
+        live_debounce_timer_->start();
+    }
 }
 
 void TextureStudioWidget::OnUndo() {
-    if (!has_document_ || undo_stack_.empty()) return;
-    redo_stack_.push_back(HistorySnapshot{ base_image_, filter_params_, "Redo" });
-    const HistorySnapshot snap = std::move(undo_stack_.back());
-    undo_stack_.pop_back();
+    if (!has_document_) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CancelFloatingLayer();
+        return;
+    }
+    if (!undo_history_.CanUndo()) return;
 
-    base_image_ = snap.base_image;
-    filter_params_ = snap.filters;
+    std::string label;
+    if (!undo_history_.Undo(base_image_, &filter_params_, &label)) {
+        return;
+    }
     SyncFilterControlsFromParams();
     dirty_ = true;
     RecomputeProcessedImage(true);
     UpdateHistoryButtons();
-    emit statusMessageRequested("Undo: " + snap.label, 2500);
+    emit statusMessageRequested("Undo: " + QString::fromStdString(label), 2500);
 }
 
 void TextureStudioWidget::OnRedo() {
-    if (!has_document_ || redo_stack_.empty()) return;
-    undo_stack_.push_back(HistorySnapshot{ base_image_, filter_params_, "Undo" });
-    const HistorySnapshot snap = std::move(redo_stack_.back());
-    redo_stack_.pop_back();
+    if (!has_document_) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
+    if (!undo_history_.CanRedo()) return;
 
-    base_image_ = snap.base_image;
-    filter_params_ = snap.filters;
+    std::string label;
+    if (!undo_history_.Redo(base_image_, &filter_params_, &label)) {
+        return;
+    }
     SyncFilterControlsFromParams();
     dirty_ = true;
     RecomputeProcessedImage(true);
     UpdateHistoryButtons();
+    emit statusMessageRequested("Redo: " + QString::fromStdString(label), 2500);
 }
 
 void TextureStudioWidget::UpdateHistoryButtons() {
-    undo_btn_->setEnabled(!undo_stack_.empty());
-    redo_btn_->setEnabled(!redo_stack_.empty());
+    const bool can_u = undo_history_.CanUndo();
+    const bool can_r = undo_history_.CanRedo();
+    undo_btn_->setEnabled(can_u);
+    redo_btn_->setEnabled(can_r);
+
+    if (can_u) {
+        undo_btn_->setToolTip(
+            QString("Undo: %1 (Ctrl+Z)\nHistory: %2 step(s), %3 KB")
+                .arg(ToQString(undo_history_.NextUndoLabel()))
+                .arg(undo_history_.UndoCount())
+                .arg((undo_history_.EstimatedMemoryBytes() + 1023U) / 1024U));
+    } else {
+        undo_btn_->setToolTip("Undo (Ctrl+Z)");
+    }
+
+    if (can_r) {
+        redo_btn_->setToolTip(
+            QString("Redo: %1 (Ctrl+Y / Ctrl+Shift+Z)").arg(ToQString(undo_history_.NextRedoLabel())));
+    } else {
+        redo_btn_->setToolTip("Redo (Ctrl+Y / Ctrl+Shift+Z)");
+    }
 }
 
 void TextureStudioWidget::UpdateHeaderInfo() {
@@ -1519,26 +1966,8 @@ void TextureStudioWidget::UpdateHeaderInfo() {
         return;
     }
 
-    ResourceModState mod_state = ResourceModState::Original;
-    if (!active_key_.empty()) {
-        if (textures::LiveTextureOverlay::Global().Contains(active_key_)) {
-            mod_state = ResourceModState::LiveUnsaved;
-        } else if (vfs_) {
-            bool is_ws = vfs_->IsWorkspaceOverride(active_key_);
-            if (!is_ws && !mod_rel_stem_.empty()) {
-                for (const char* ext : { ".png", ".tga", ".jpg", ".dds", ".wal", ".pcx" }) {
-                    if (vfs_->IsWorkspaceOverride(mod_rel_stem_ + ext)) {
-                        is_ws = true;
-                        break;
-                    }
-                }
-            }
-            if (is_ws) {
-                mod_state = ResourceModState::ModOverride;
-            }
-        }
-    }
-
+    const bool is_live = textures::LiveTextureOverlay::Global().Contains(active_key_);
+    const bool is_mod = vfs_ && !active_key_.empty() && vfs_->IsWorkspaceOverride(active_key_);
     QString dims = QString("%1x%2").arg(processed_image_.width).arg(processed_image_.height);
     if (processed_image_.width != original_image_.width || processed_image_.height != original_image_.height) {
         dims = QString("%1x%2 -> %3x%4")
@@ -1547,8 +1976,10 @@ void TextureStudioWidget::UpdateHeaderInfo() {
     }
 
     QString html = QString("<b>%1</b>  |  %2").arg(document_title_.toHtmlEscaped(), dims);
-    if (mod_state != ResourceModState::Original) {
-        html += "  " + ResourceStatusStyle::HtmlBadge(mod_state);
+    if (is_live) {
+        html += "  " + ResourceStatusStyle::HtmlBadge(ResourceModState::LiveUnsaved);
+    } else if (is_mod) {
+        html += "  " + ResourceStatusStyle::HtmlBadge(ResourceModState::ModOverride);
     } else if (dirty_) {
         html += "  <span style='color:#fbbf24;'><b>[Modified]</b></span>";
     }
@@ -1558,7 +1989,7 @@ void TextureStudioWidget::UpdateHeaderInfo() {
     doc_info_label_->setText(html);
 
     save_mod_btn_->setEnabled(true);
-    revert_btn_->setEnabled(dirty_ || mod_state == ResourceModState::LiveUnsaved);
+    revert_btn_->setEnabled(dirty_ || is_live);
 }
 
 void TextureStudioWidget::UpdateUvControlsUi() {
@@ -1604,27 +2035,50 @@ void TextureStudioWidget::UpdateUvControlsUi() {
             .arg(total_tris));
 }
 
-void TextureStudioWidget::UpdateBrushColorButton() {
-    const QString hex = current_brush_color_.name(QColor::HexArgb).toUpper();
-    const bool light_bg = (current_brush_color_.lightness() > 130);
-    brush_color_btn_->setText(hex);
-    brush_color_btn_->setStyleSheet(
-        QString("QPushButton { background: %1; color: %2; font-weight: bold; }")
-            .arg(current_brush_color_.name(), light_bg ? "#0f172a" : "#f8fafc"));
-}
-
 void TextureStudioWidget::OnCopyToClipboard() {
+    if (auto* le = qobject_cast<QLineEdit*>(QApplication::focusWidget())) {
+        le->copy();
+        return;
+    }
     if (!has_document_ || !processed_image_.Valid()) return;
+
+    const textures::RgbaImage region = canvas_->CopyActiveRegion();
+    if (!region.Valid()) return;
+
     if (auto* cb = QApplication::clipboard()) {
-        cb->setImage(TextureCanvasWidget::RgbaToQImage(processed_image_));
+        cb->setImage(TextureCanvasWidget::RgbaToQImage(region));
+        const bool is_partial = canvas_->HasSelection() || canvas_->HasFloatingLayer();
         emit statusMessageRequested(
-            QString("Copied %1x%2 texture to clipboard")
-                .arg(processed_image_.width).arg(processed_image_.height),
+            QString("Copied %1 (%2x%3) to clipboard")
+                .arg(is_partial ? "selection" : "texture")
+                .arg(region.width).arg(region.height),
             3000);
     }
 }
 
-void TextureStudioWidget::OnPasteFromClipboard() {
+void TextureStudioWidget::OnCutToClipboard() {
+    if (auto* le = qobject_cast<QLineEdit*>(QApplication::focusWidget())) {
+        le->cut();
+        return;
+    }
+    if (!has_document_ || !processed_image_.Valid()) return;
+
+    const auto cut_img = canvas_->CutActiveRegion();
+    if (!cut_img || !cut_img->Valid()) return;
+
+    if (auto* cb = QApplication::clipboard()) {
+        cb->setImage(TextureCanvasWidget::RgbaToQImage(*cut_img));
+        emit statusMessageRequested(
+            QString("Cut %1x%2 region to clipboard").arg(cut_img->width).arg(cut_img->height),
+            3000);
+    }
+}
+
+void TextureStudioWidget::OnPasteFromClipboard(bool replace_whole_base) {
+    if (auto* le = qobject_cast<QLineEdit*>(QApplication::focusWidget())) {
+        le->paste();
+        return;
+    }
     auto* cb = QApplication::clipboard();
     if (!cb) return;
     const QImage img = cb->image();
@@ -1633,9 +2087,18 @@ void TextureStudioWidget::OnPasteFromClipboard() {
         return;
     }
     const auto rgba = TextureCanvasWidget::QImageToRgba(img);
-    if (rgba.Valid()) {
-        ApplyImportedImage(rgba, "Paste Clipboard", !has_document_);
+    if (!rgba.Valid()) return;
+
+    if (!has_document_ || replace_whole_base) {
+        ApplyImportedImage(rgba, "Paste Replace Base", !has_document_);
+        return;
     }
+
+    canvas_->BeginFloatingPaste(rgba);
+    emit statusMessageRequested(
+        QString("Pasted %1x%2 floating fragment (drag / arrows, Enter to commit, Esc to cancel)")
+            .arg(rgba.width).arg(rgba.height),
+        4000);
 }
 
 std::optional<textures::RgbaImage> TextureStudioWidget::DecodeLocalImageFile(const QString& local_path) {
@@ -1661,6 +2124,9 @@ void TextureStudioWidget::ApplyImportedImage(
     const QString& label,
     bool as_new_standalone) {
     if (!img.Valid()) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CancelFloatingLayer();
+    }
 
     if (as_new_standalone || !has_document_) {
         LoadDocument(img, "custom_texture", {}, TargetKind::Standalone, "textures/custom_texture",
@@ -1672,12 +2138,16 @@ void TextureStudioWidget::ApplyImportedImage(
         return;
     }
 
-    PushUndoState(label);
+    const textures::RgbaImage prev_base = base_image_;
+    const textures::TextureFilterParams prev_filters = filter_params_;
     base_image_ = img;
     const bool keep_seamless = filter_params_.tile_seamless;
     filter_params_ = textures::TextureFilterParams{};
     filter_params_.tile_seamless = keep_seamless;
     SyncFilterControlsFromParams();
+
+    undo_history_.PushFull(label.toStdString(), prev_base, base_image_, prev_filters, filter_params_);
+    UpdateHistoryButtons();
     dirty_ = true;
     RecomputeProcessedImage(true);
     emit statusMessageRequested(
@@ -1701,6 +2171,9 @@ void TextureStudioWidget::OnImportFromFile() {
 
 void TextureStudioWidget::OnExportToFile() {
     if (!has_document_ || !processed_image_.Valid()) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     const QString default_name = SanitizeFilename(
                                      QString::fromStdString(std::string(util::FileStem(mod_rel_stem_)))) + ".png";
@@ -1737,6 +2210,9 @@ void TextureStudioWidget::OnExportToFile() {
 
 void TextureStudioWidget::OnSaveToModOverride() {
     if (!has_document_ || !processed_image_.Valid()) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     if (target_kind_ == TargetKind::Standalone || mod_rel_stem_.empty()) {
         OnExportToFile();
@@ -1771,7 +2247,6 @@ void TextureStudioWidget::OnSaveToModOverride() {
             }
         }
 
-        // Обновляем базу и снимаем временный живой оверлей, т.к. файл теперь на диске в моде
         original_image_ = processed_image_;
         base_image_ = processed_image_;
         ResetFilterParamsUi();
@@ -1782,9 +2257,9 @@ void TextureStudioWidget::OnSaveToModOverride() {
             textures::LiveTextureOverlay::Global().Remove(active_key_);
         }
 
+        UpdateHeaderInfo();
         emit textureSavedToMod(PathToQString(png_path), QString::fromStdString(active_key_));
         emit liveTextureChanged(QString::fromStdString(active_key_));
-        UpdateHeaderInfo();
         emit statusMessageRequested(
             QString("Saved mod override: %1%2").arg(PathToQString(png_path), extra_note), 5000);
     } catch (const std::exception& ex) {
@@ -1795,12 +2270,19 @@ void TextureStudioWidget::OnSaveToModOverride() {
 void TextureStudioWidget::OnRevertToOriginal() {
     if (!has_document_) return;
     StopExternalWatch();
-    PushUndoState("Revert to Original");
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CancelFloatingLayer();
+    }
 
+    const textures::RgbaImage prev_base = base_image_;
+    const textures::TextureFilterParams prev_filters = filter_params_;
     base_image_ = original_image_;
     ResetFilterParamsUi();
     processed_image_ = original_image_;
     dirty_ = false;
+
+    undo_history_.PushFull("Revert to Original", prev_base, base_image_, prev_filters, filter_params_);
+    UpdateHistoryButtons();
     canvas_->SetImages(original_image_, processed_image_, false);
 
     if (!active_key_.empty()) {
@@ -1815,12 +2297,20 @@ void TextureStudioWidget::OnRevertToOriginal() {
 
 void TextureStudioWidget::OnBakeFiltersIntoBase() {
     if (!has_document_ || filter_params_.IsIdentity()) return;
-    PushUndoState("Bake Filters");
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
+
+    const textures::RgbaImage prev_base = base_image_;
+    const textures::TextureFilterParams prev_filters = filter_params_;
     base_image_ = processed_image_;
     const bool keep_seamless = filter_params_.tile_seamless;
     filter_params_ = textures::TextureFilterParams{};
     filter_params_.tile_seamless = keep_seamless;
     SyncFilterControlsFromParams();
+
+    undo_history_.PushFull("Bake Filters", prev_base, base_image_, prev_filters, filter_params_);
+    UpdateHistoryButtons();
     dirty_ = true;
     UpdateHeaderInfo();
     emit statusMessageRequested("Baked filter stack into base layer", 3000);
@@ -1836,6 +2326,9 @@ void TextureStudioWidget::StopExternalWatch() {
 
 void TextureStudioWidget::OnEditExternally() {
     if (!has_document_ || !processed_image_.Valid()) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     StopExternalWatch();
     const QString temp_dir = QDir::tempPath() + "/dequake_studio_ext";
@@ -1886,8 +2379,14 @@ void TextureStudioWidget::OnExternalFileChanged() {
 
 void TextureStudioWidget::ApplyBaseTransform(const QString& label, const textures::RgbaImage& transformed) {
     if (!has_document_ || !transformed.Valid()) return;
-    PushUndoState(label);
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
+
+    const textures::RgbaImage prev_base = base_image_;
     base_image_ = transformed;
+    undo_history_.PushFull(label.toStdString(), prev_base, base_image_, filter_params_, filter_params_);
+    UpdateHistoryButtons();
     dirty_ = true;
     RecomputeProcessedImage(true);
     emit statusMessageRequested("Applied: " + label, 2500);
@@ -1903,9 +2402,11 @@ void TextureStudioWidget::OnResizeBaseDialog() {
     auto* w_spin = new QSpinBox(&dlg);
     w_spin->setRange(16, 4096);
     w_spin->setValue(static_cast<int>(base_image_.width));
+    w_spin->setMinimumWidth(108);
     auto* h_spin = new QSpinBox(&dlg);
     h_spin->setRange(16, 4096);
     h_spin->setValue(static_cast<int>(base_image_.height));
+    h_spin->setMinimumWidth(108);
 
     auto* method_combo = new QComboBox(&dlg);
     method_combo->addItem("Catmull-Rom", static_cast<int>(textures::UpscaleMethod::CatmullRom));
@@ -1937,6 +2438,9 @@ void TextureStudioWidget::OnResizeBaseDialog() {
 
 void TextureStudioWidget::OnGeneratePbrMap(int map_kind) {
     if (!has_document_ || !processed_image_.Valid()) return;
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
+    }
 
     textures::RgbaImage generated;
     std::string suffix;
@@ -2046,6 +2550,10 @@ void TextureStudioWidget::OnRunAiUpscale() {
             "Specify the path to realesrgan-ncnn-vulkan.exe first.\n"
             "You can download the prebuilt Vulkan CLI binary from GitHub (xinntao/Real-ESRGAN-ncnn-vulkan).");
         return;
+    }
+
+    if (canvas_->HasFloatingLayer()) {
+        canvas_->CommitFloatingLayer();
     }
 
     const QString model = ai_model_combo_->currentText().trimmed();

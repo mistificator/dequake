@@ -110,6 +110,10 @@ add_library(dequake_core STATIC
     textures/TextureProcessor.cpp
     textures/WalWriter.hpp
     textures/WalWriter.cpp
+    textures/TexturePaintEngine.hpp
+    textures/TexturePaintEngine.cpp
+    textures/TextureUndoHistory.hpp
+    textures/TextureUndoHistory.cpp
     patches/TexturePatchSet.hpp
     patches/TexturePatchSet.cpp
     patches/BspTextureExporter.hpp
